@@ -1,0 +1,70 @@
+from pathlib import Path
+import time
+
+import numpy as np
+
+from unmosaic.lm import LanguageModel
+from unmosaic.paths import resolve_font
+from unmosaic.raster import build_glyph_bank, get_alphabet, get_variants, render_line
+
+
+def test_alphabet_and_variants_delegate_to_mosaic_lens():
+    common = get_alphabet("common")
+    assert len(common) == 3755
+    assert "明" in common and "天" in common
+    ascii_set = get_alphabet("ascii")
+    assert "a" in ascii_set and "Z" in ascii_set and "0" in ascii_set
+    full = get_alphabet("full")
+    assert len(full) == 20992
+    v = get_variants("發票")
+    assert len(v) >= 1
+    assert any(item["char"] == "發" and "发" in item["simplified"] for item in v)
+
+
+def test_render_line_all_three_backends():
+    zh_font = resolve_font("zh")
+    for backend in ("freetype", "pillow", "directwrite"):
+        img = render_line(
+            "明天",
+            zh_font,
+            size=32,
+            width=96,
+            height=48,
+            x=8.0,
+            baseline=36.0,
+            advance=32.0,
+            fg=0,
+            bg=255,
+            backend=backend,
+        )
+        assert img.shape == (48, 96)
+        assert img.dtype == np.float32
+        # Background white, strokes dark
+        assert float(img[0, 0]) > 240.0
+        assert float(img.min()) < 100.0
+
+
+def test_build_glyph_bank_caches_locally():
+    zh_font = resolve_font("zh")
+    chars = "明天去公园你好世界"
+    kept1, bank1 = build_glyph_bank(
+        chars, zh_font, size=32, cell_w=36, cell_h=40, x_off=2.0, baseline=32.0, backend="freetype", use_cache=True
+    )
+    assert kept1 == list(chars)
+    assert bank1.shape == (len(chars), 40, 36)
+    t0 = time.perf_counter()
+    kept2, bank2 = build_glyph_bank(
+        chars, zh_font, size=32, cell_w=36, cell_h=40, x_off=2.0, baseline=32.0, backend="freetype", use_cache=True
+    )
+    dt = time.perf_counter() - t0
+    assert kept2 == kept1
+    assert np.array_equal(bank1, bank2)
+    assert dt < 0.5
+
+
+def test_language_model_zh_and_en():
+    zh_lm = LanguageModel("zh")
+    assert zh_lm.score_sequence("明天去公园") > zh_lm.score_sequence("㬼齾爩麤龗")
+
+    en_lm = LanguageModel("en")
+    assert en_lm.score_sequence("the quick") > en_lm.score_sequence("qxj kzvpq")
