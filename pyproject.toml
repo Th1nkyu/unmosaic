@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "unmosaic"
+version = "0.1.0"
+description = "Unified probabilistic text de-redaction operator combining unpixel, mosaic-lens, and wechat-mosaic."
+requires-python = ">=3.10"
+dependencies = [
+    "Pillow>=10.3",
+    "numpy>=1.24",
+    "freetype-py>=2.5",
+    "fonttools>=4.40",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+unmosaic = "unmosaic.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["unmosaic*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
