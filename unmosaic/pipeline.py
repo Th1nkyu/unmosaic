@@ -35,6 +35,8 @@ from unmosaic.schema import (
     UnmosaicReport,
 )
 from unmosaic.stochastic import (
+    _box_mean_sprites,
+    _dp_gmm_perturbed_dfa,
     _dp_point_sample_dfa,
     _extract_active_alpha_grids_with_coords,
     _is_subseq,
@@ -299,12 +301,16 @@ def solve(
         prepared.append((orig_idx, box, spec, wm_row))
 
     def _is_proportional_target(s: DegradationSpec, wm_row: dict[str, Any]) -> bool:
+        if advance is not None or count is not None:
+            return False
         has_wm = bool(wm_row and wm_row.get("text") and wm_row.get("status") not in ("unmatched", "error"))
         if has_wm:
             return False
-        if s.kind not in ("point_sample", "stochastic_point"):
-            return False
-        return bool(charset) or lang in ("en", "mixed", "auto")
+        if s.kind in ("point_sample", "stochastic_point"):
+            return bool(charset) or lang in ("en", "mixed", "auto")
+        if s.kind in ("jittered_mean", "pixel_scatter"):
+            return bool(charset)
+        return False
 
     # Multi-line long-to-short calibration: solve the widest line first to anchor font/size/b_orig/sx0
     prop_indices = [i for i, (_, _b, s, w) in enumerate(prepared) if _is_proportional_target(s, w)]
@@ -313,6 +319,14 @@ def solve(
     prop_cals: dict[int, dict[str, Any]] = {}
     prop_meta: dict[int, tuple[str, list[Path] | None, str]] = {}
     results_by_orig: dict[int, RegionResult] = {}
+
+    def _with_sx_shift(cal: dict[str, Any] | None, box_x: int) -> dict[str, Any] | None:
+        if cal is None or "anchor_x" not in cal:
+            return cal
+        bx_ref = max(1.0, float(cal.get("anchor_bx", 1.0)))
+        bo_ref = int(round(float(cal.get("b_orig", bx_ref))))
+        shift = int(round((box_x - int(cal["anchor_x"])) / bx_ref)) * bo_ref
+        return {**cal, "sx_shift": shift}
 
     for idx_in_prep in solve_order:
         orig_idx, box, spec, wm_row = prepared[idx_in_prep]
@@ -360,7 +374,7 @@ def solve(
                     use_charset = "0123456789abcdef" if lang == "mixed" else "abcdefghijklmnopqrstuvwxyz0123456789 "
             use_fonts = [resolve_font("en" if lang == "en" else "zh", explicit=font)] if font is not None else None
             use_lang = "en" if lang in ("en", "auto", "mixed") else "zh"
-            is_ml_constrained = len(prop_indices) == 2 and bool(subseq or not_substr) and spec.kind == "point_sample"
+            is_ml_constrained = len(prop_indices) == 2 and bool(subseq or not_substr)
             is_single_prop = len(prop_indices) == 1
             use_subseq = subseq if (is_single_prop or is_ml_constrained) else ""
             use_not_substr = not_substr if (is_single_prop or is_ml_constrained) else ""
@@ -371,7 +385,7 @@ def solve(
                 charset=use_charset,
                 font_paths=use_fonts,
                 size=size,
-                calibration=shared_cal,
+                calibration=_with_sx_shift(shared_cal, box.x),
                 lang=use_lang,
                 lm_weight=use_lm_weight,
                 margin=margin,
@@ -391,6 +405,8 @@ def solve(
                         "no_hint": cal.get("no_hint", False),
                         "sx0": cal["sx0"],
                         "free_baseline": True,
+                        "anchor_x": box.x,
+                        "anchor_bx": 4.0 if spec.kind == "pixel_scatter" else float(spec.block_x),
                     }
                 else:
                     shared_cal = cal
@@ -584,74 +600,250 @@ def solve(
         en_reg.region_id = rid
         results_by_orig[orig_idx] = en_reg
 
-    # Re-align shorter sibling line to joint winner and enforce cross-line --subseq / --not-substr
-    prop_ordered = sorted(prop_indices, key=lambda i: prepared[i][0])
-    if len(prop_ordered) == 2:
-        i1, i2 = prop_ordered[0], prop_ordered[1]
-        o1, b1, s1, _ = prepared[i1]
-        o2, b2, s2, _ = prepared[i2]
-        if s1.kind == "point_sample" and s2.kind == "point_sample" and o1 in prop_cals and o2 in prop_cals:
-            # Anchor font/size/no_hint/sx0 from the longer line (more statistical power)
-            long_o, short_o = (o1, o2) if b1.w >= b2.w else (o2, o1)
-            lc, sc = prop_cals[long_o], prop_cals[short_o]
-            if (
-                Path(lc["font_path"]) != Path(sc["font_path"])
-                or float(lc["size"]) != float(sc["size"])
-                or float(lc.get("b_orig", s1.block_x)) != float(sc.get("b_orig", s2.block_x))
-                or bool(lc.get("no_hint", False)) != bool(sc.get("no_hint", False))
-            ):
-                s_idx = i2 if short_o == o2 else i1
-                _, sb, ss_spec, _ = prepared[s_idx]
-                s_frames = [rgb[sb.y : sb.y + sb.h, sb.x : sb.x + sb.w] for rgb in all_rgb]
-                s_cs, s_fonts, s_lang = prop_meta[short_o]
-                locked = {
-                    "font_path": lc["font_path"],
-                    "size": lc["size"],
-                    "b_orig": lc.get("b_orig", ss_spec.block_x),
-                    "no_hint": lc.get("no_hint", False),
-                    "sx0": lc["sx0"],
-                    "free_baseline": True,
-                }
-                res_s, cal_s = solve_proportional_line(
-                    s_frames, ss_spec, charset=s_cs, font_paths=s_fonts, size=lc["size"],
-                    calibration=locked, lang=s_lang, lm_weight=use_lm_weight, margin=margin, min_gap=min_gap,
-                    subseq=subseq if (subseq or not_substr) else "", not_substr=not_substr,
-                    accept_partial_subseq=bool(subseq or not_substr),
-                )
-                res_s.region_id = short_o + 1
-                res_s.box = sb
-                results_by_orig[short_o] = res_s
-                prop_cals[short_o] = cal_s
+    def _is_gmm_spec(s: DegradationSpec) -> bool:
+        bx_s = 4.0 if s.kind == "pixel_scatter" else float(s.block_x)
+        by_s = 4.0 if s.kind == "pixel_scatter" else float(s.block_y)
+        return (s.kind == "stochastic_point" and 0.0 < float(s.jitter_radius) < min(bx_s, by_s) * 0.5) or s.kind in ("jittered_mean", "pixel_scatter")
 
-            if subseq or not_substr:
-                c1, c2 = prop_cals[o1], prop_cals[o2]
-                l1_cs = prop_meta[o1][0]
-                l2_cs = prop_meta[o2][0]
-                bo1 = float(c1.get("b_orig", s1.block_x))
-                bo2 = float(c2.get("b_orig", s2.block_x))
-                crop1 = all_rgb[0][b1.y : b1.y + b1.h, b1.x : b1.x + b1.w]
-                crop2 = all_rgb[0][b2.y : b2.y + b2.h, b2.x : b2.x + b2.w]
-                oa1_l, xr1, yr1 = _extract_active_alpha_grids_with_coords([crop1], s1)
-                oa2_l, xr2, yr2 = _extract_active_alpha_grids_with_coords([crop2], s2)
-                oa1 = oa1_l[0]
-                oa2 = oa2_l[0]
-                same1 = abs(bo1 - s1.block_x) <= 1e-4
-                same2 = abs(bo2 - s2.block_x) <= 1e-4
-                n1, n2 = float(oa1.size), float(oa2.size)
-                # Ensure line 1 has exact per-subseq-state pools
-                sp1, adv1, hg1, wg1, by1, xp1 = _render_proportional_sprites(
-                    Path(c1["font_path"]), float(c1["size"]), l1_cs, no_hint=bool(c1.get("no_hint", False))
-                )
-                sp2, adv2, hg2, wg2, by2, xp2 = _render_proportional_sprites(
-                    Path(c2["font_path"]), float(c2["size"]), l2_cs, no_hint=bool(c2.get("no_hint", False))
-                )
+    def _rerank_and_join_two_prop(
+        i1: int,
+        i2: int,
+        specs_override: dict[int, DegradationSpec] | None = None,
+        *,
+        allow_rerank: bool = True,
+    ) -> float | None:
+        """Jointly re-rank top-K fonts on (long, short) lines and enforce cross-line DFA constraints."""
+        o1, b1, s1_0, _ = prepared[i1]
+        o2, b2, s2_0, _ = prepared[i2]
+        s1 = specs_override[o1] if (specs_override and o1 in specs_override) else s1_0
+        s2 = specs_override[o2] if (specs_override and o2 in specs_override) else s2_0
+        is_gmm1, is_gmm2 = _is_gmm_spec(s1), _is_gmm_spec(s2)
+        if not ((s1.kind == "point_sample" and s2.kind == "point_sample") or (is_gmm1 and is_gmm2)):
+            return None
+        if o1 not in prop_cals or o2 not in prop_cals:
+            return None
+        is_gmm = is_gmm1 and is_gmm2
+        long_o, short_o = (o1, o2) if b1.w >= b2.w else (o2, o1)
+        long_b, short_b = (b1, b2) if b1.w >= b2.w else (b2, b1)
+        long_s, short_s = (s1, s2) if b1.w >= b2.w else (s2, s1)
+        lc, sc = prop_cals[long_o], prop_cals[short_o]
+
+        def _lock_cal(c_ref: dict[str, Any], s_ref: DegradationSpec, sx_shift: int = 0) -> dict[str, Any]:
+            return {
+                "font_path": c_ref["font_path"],
+                "size": c_ref["size"],
+                "b_orig": c_ref.get("b_orig", s_ref.block_x),
+                "no_hint": c_ref.get("no_hint", False),
+                "sx0": c_ref["sx0"],
+                "free_baseline": True,
+                "sx_shift": sx_shift,
+            }
+
+        def _eval_short(c_ref: dict[str, Any]) -> tuple[RegionResult, dict[str, Any]]:
+            s_frames = [rgb[short_b.y : short_b.y + short_b.h, short_b.x : short_b.x + short_b.w] for rgb in all_rgb]
+            s_cs, s_fonts, s_lang = prop_meta[short_o]
+            s_bx_ref = 4.0 if long_s.kind == "pixel_scatter" else float(long_s.block_x)
+            s_shift = int(round((short_b.x - long_b.x) / max(1.0, s_bx_ref))) * int(round(float(c_ref.get("b_orig", s_bx_ref))))
+            return solve_proportional_line(
+                s_frames, short_s, charset=s_cs, font_paths=s_fonts, size=c_ref["size"],
+                calibration=_lock_cal(c_ref, short_s, sx_shift=s_shift), lang=s_lang, lm_weight=use_lm_weight,
+                margin=margin, min_gap=min_gap,
+                subseq=subseq if (subseq or not_substr) else "", not_substr=not_substr,
+                accept_partial_subseq=bool(subseq or not_substr),
+            )
+
+        def _same_font_cfg(ca: dict[str, Any], cb: dict[str, Any]) -> bool:
+            return (
+                Path(ca["font_path"]).resolve() == Path(cb["font_path"]).resolve()
+                and float(ca["size"]) == float(cb["size"])
+                and float(ca.get("b_orig", long_s.block_x)) == float(cb.get("b_orig", short_s.block_x))
+                and bool(ca.get("no_hint", False)) == bool(cb.get("no_hint", False))
+            )
+
+        # Ensure short line matches current long winner first
+        if not _same_font_cfg(lc, sc):
+            was_esc_s = results_by_orig[short_o].escalated_to_stochastic
+            res_s, cal_s = _eval_short(lc)
+            res_s.region_id = short_o + 1
+            res_s.box = short_b
+            res_s.escalated_to_stochastic = was_esc_s
+            results_by_orig[short_o] = res_s
+            prop_cals[short_o] = cal_s
+            sc = cal_s
+
+        # Joint top-4 font re-ranking to prevent single-line overfitting (e.g. L1 low / L2 blowup)
+        if allow_rerank and font is None:
+            top_cands = lc.get("top_cals") or []
+            if len(top_cands) > 1:
+                def _line_score(c_d: dict[str, Any], reg_d: RegionResult) -> float:
+                    if is_gmm:
+                        return float(c_d.get("nll", -(reg_d.metrics.log_likelihood or -9999.0)))
+                    return float(reg_d.metrics.rmse) / 255.0
+
+                n_long_est = max(1.0, float(lc.get("n_cols", 1) * 4))
+                n_short_est = max(1.0, float(sc.get("n_cols", 1) * 5))
+                cur_ls = _line_score(lc, results_by_orig[long_o])
+                cur_ss = _line_score(sc, results_by_orig[short_o])
+                cur_joint = (cur_ls + cur_ss) if is_gmm else math.sqrt((cur_ls * cur_ls * n_long_est + cur_ss * cur_ss * n_short_est) / (n_long_est + n_short_est))
+                best_tc = None
+                best_tc_s = None
+                best_joint_val = cur_joint
+                if is_gmm or cur_joint >= 0.008:
+                    for tc in top_cands[:4]:
+                        if _same_font_cfg(tc, lc) or "score" not in tc:
+                            continue
+                        tc_ls = float(tc["score"])
+                        res_t, cal_t = _eval_short(tc)
+                        tc_ss = _line_score(cal_t, res_t)
+                        j_val = (tc_ls + tc_ss) if is_gmm else math.sqrt((tc_ls * tc_ls * n_long_est + tc_ss * tc_ss * n_short_est) / (n_long_est + n_short_est))
+                        if j_val + (0.5 if is_gmm else 0.0005) < best_joint_val:
+                            best_joint_val = j_val
+                            best_tc = tc
+                            best_tc_s = (res_t, cal_t)
+                if best_tc is not None and best_tc_s is not None:
+                    was_esc_l = results_by_orig[long_o].escalated_to_stochastic
+                    was_esc_s = results_by_orig[short_o].escalated_to_stochastic
+                    l_frames = [rgb[long_b.y : long_b.y + long_b.h, long_b.x : long_b.x + long_b.w] for rgb in all_rgb]
+                    l_cs, l_fonts, l_lang = prop_meta[long_o]
+                    res_l, cal_l = solve_proportional_line(
+                        l_frames, long_s, charset=l_cs, font_paths=l_fonts, size=best_tc["size"],
+                        calibration=_lock_cal(best_tc, long_s), lang=l_lang, lm_weight=use_lm_weight,
+                        margin=margin, min_gap=min_gap,
+                        subseq=subseq if (subseq or not_substr) else "", not_substr=not_substr,
+                        accept_partial_subseq=bool(subseq or not_substr),
+                    )
+                    res_l.region_id = long_o + 1
+                    res_l.box = long_b
+                    res_l.escalated_to_stochastic = was_esc_l
+                    results_by_orig[long_o] = res_l
+                    prop_cals[long_o] = cal_l
+                    res_t, cal_t = best_tc_s
+                    res_t.region_id = short_o + 1
+                    res_t.box = short_b
+                    res_t.escalated_to_stochastic = was_esc_s
+                    results_by_orig[short_o] = res_t
+                    prop_cals[short_o] = cal_t
+
+        best_fit_alpha: float | None = None
+        if not is_gmm:
+            n_l = max(1.0, float(prop_cals[o1].get("n_cols", 1) * 4))
+            n_r = max(1.0, float(prop_cals[o2].get("n_cols", 1) * 5))
+            r1_a = float(results_by_orig[o1].metrics.rmse) / 255.0
+            r2_a = float(results_by_orig[o2].metrics.rmse) / 255.0
+            best_fit_alpha = math.sqrt((r1_a * r1_a * n_l + r2_a * r2_a * n_r) / (n_l + n_r))
+
+        if subseq or not_substr:
+            c1, c2 = prop_cals[o1], prop_cals[o2]
+            l1_cs = prop_meta[o1][0]
+            l2_cs = prop_meta[o2][0]
+            bo1 = float(c1.get("b_orig", s1.block_x))
+            bo2 = float(c2.get("b_orig", s2.block_x))
+            crops1 = [rgb[b1.y : b1.y + b1.h, b1.x : b1.x + b1.w] for rgb in all_rgb]
+            crops2 = [rgb[b2.y : b2.y + b2.h, b2.x : b2.x + b2.w] for rgb in all_rgb]
+            oa1_l, xr1, yr1 = _extract_active_alpha_grids_with_coords(crops1, s1)
+            oa2_l, xr2, yr2 = _extract_active_alpha_grids_with_coords(crops2, s2)
+            oa1_st = np.stack(oa1_l, axis=0).astype(np.float32)
+            oa2_st = np.stack(oa2_l, axis=0).astype(np.float32)
+            oa1, oa2 = oa1_l[0], oa2_l[0]
+            bx1 = 4.0 if s1.kind == "pixel_scatter" else float(s1.block_x)
+            bx2 = 4.0 if s2.kind == "pixel_scatter" else float(s2.block_x)
+            by1_s = 4.0 if s1.kind == "pixel_scatter" else float(s1.block_y)
+            by2_s = 4.0 if s2.kind == "pixel_scatter" else float(s2.block_y)
+            same1 = abs(bo1 - bx1) <= 1e-4
+            same2 = abs(bo2 - bx2) <= 1e-4
+            n1, n2 = float(oa1.size), float(oa2.size)
+            sp1, adv1, hg1, wg1, by1, xp1 = _render_proportional_sprites(
+                Path(c1["font_path"]), float(c1["size"]), l1_cs, no_hint=bool(c1.get("no_hint", False))
+            )
+            sp2, adv2, hg2, wg2, by2, xp2 = _render_proportional_sprites(
+                Path(c2["font_path"]), float(c2["size"]), l2_cs, no_hint=bool(c2.get("no_hint", False))
+            )
+            if is_gmm:
+                pr1 = int(c1.get("pert_r", 1))
+                pr2 = int(c2.get("pert_r", 1))
+                sa1 = float(c1.get("sigma_alpha", 0.04))
+                sa2 = float(c2.get("sigma_alpha", 0.04))
+                im1 = bool(c1.get("is_mean", False))
+                im2 = bool(c2.get("is_mean", False))
+                if im1:
+                    sp1 = _box_mean_sprites(sp1, max(1, int(round(by1_s if same1 else bo1))), max(1, int(round(bo1))))
+                if im2:
+                    sp2 = _box_mean_sprites(sp2, max(1, int(round(by2_s if same2 else bo2))), max(1, int(round(bo2))))
+                pools1 = c1.get("state_pools")
+                if not pools1:
+                    _, pools1 = _dp_gmm_perturbed_dfa(
+                        oa1_st, bx1, by1_s, sp1, adv1, hg1, wg1, by1, xp1,
+                        l1_cs, float(c1["sx0"]), float(c1["base_rel"]),
+                        pert_r=pr1, sigma_alpha=sa1, subseq=subseq, not_substr=not_substr,
+                        top_k=32, accept_any_subseq_state=True,
+                        step_x=bo1, step_y=(by1_s if same1 else bo1), q=4,
+                        xs_rel=(xr1 if same1 else None), ys_rel=(yr1 if same1 else None), is_mean=im1,
+                    )
+                g_pairs: list[tuple[float, float, float, str, str]] = []
+                for ss, items1 in (pools1 or {}).items():
+                    if not items1:
+                        continue
+                    rem_sub = subseq[ss:] if ss <= len(subseq) else ""
+                    pool2_g, _ = _dp_gmm_perturbed_dfa(
+                        oa2_st, bx2, by2_s, sp2, adv2, hg2, wg2, by2, xp2,
+                        l2_cs, float(c2["sx0"]), float(c2["base_rel"]),
+                        pert_r=pr2, sigma_alpha=sa2, subseq=rem_sub, not_substr=not_substr,
+                        top_k=16, accept_any_subseq_state=False,
+                        step_x=bo2, step_y=(by2_s if same2 else bo2), q=4,
+                        xs_rel=(xr2 if same2 else None), ys_rel=(yr2 if same2 else None), is_mean=im2,
+                    )
+                    for nll1, t1 in items1[:16]:
+                        for nll2, t2 in pool2_g[:16]:
+                            joined = t1 + t2
+                            if subseq and not _is_subseq(subseq, joined):
+                                continue
+                            if not_substr and not_substr in joined:
+                                continue
+                            g_pairs.append((nll1 + nll2, nll1, nll2, t1, t2))
+                if g_pairs:
+                    g_pairs.sort(key=lambda t: t[0])
+                    best_jn, bn1, bn2, bt1, bt2 = g_pairs[0]
+                    nlls_arr = np.array([p[0] for p in g_pairs[:32]], dtype=np.float64)
+                    probs = np.exp(-np.clip(nlls_arr - nlls_arr[0], 0.0, 80.0))
+                    probs /= np.sum(probs)
+                    cum = np.cumsum(probs)
+                    k_cred = max(1, int(np.searchsorted(cum, 0.95) + 1))
+                    cred_pairs = g_pairs[: min(k_cred, len(nlls_arr))]
+                    for reg_o, b_txt, b_n, p_idx in ((o1, bt1, bn1, 3), (o2, bt2, bn2, 4)):
+                        reg = results_by_orig[reg_o]
+                        reg.best_text = b_txt
+                        reg.phys_only_text = b_txt
+                        pos_list_g: list[PositionInfo] = []
+                        h_chars_g: list[str] = []
+                        for ci, ch in enumerate(b_txt):
+                            alts = list(dict.fromkeys(p[p_idx][ci] for p in cred_pairs if ci < len(p[p_idx])))
+                            pos_prob = float(sum(probs[k] for k in range(len(probs)) if ci < len(g_pairs[k][p_idx]) and g_pairs[k][p_idx][ci] == ch))
+                            is_u = len(alts) > 1 or pos_prob < 0.80
+                            disp = "□" if is_u else ch
+                            h_chars_g.append(disp)
+                            pos_list_g.append(PositionInfo(
+                                index=ci, best_char=ch, phys_char=ch, display_char=disp,
+                                tied_best=max(1, len(alts)),
+                                local_gap=round(float(nlls_arr[1] - nlls_arr[0]) if len(nlls_arr) > 1 else 10.0, 4),
+                                is_uncertain=is_u, credible_set_95=alts[:16],
+                            ))
+                        reg.positions = pos_list_g
+                        reg.honest_text = "".join(h_chars_g)
+                        reg.metrics.log_likelihood = round(-float(b_n), 4)
+                        uniq_l = list(dict.fromkeys(p[p_idx] for p in g_pairs))[:8]
+                        reg.candidates = [CandidateResult(text=t, score=round(-b_n, 4), engine=reg.engine, is_log_lik=True) for t in uniq_l]
+                        reg.notes.append(f"joined_nll={best_jn:.2f}")
+                    report.notes.append(f"joined_constraint=ok (cred_pairs={len(cred_pairs)})")
+                else:
+                    report.notes.append("joined_constraint=unsatisfied")
+            else:
                 pools1 = c1.get("state_pools")
                 if not pools1:
                     _, pools1 = _dp_point_sample_dfa(
-                        oa1, float(s1.block_x), float(s1.block_y), sp1, adv1, hg1, wg1, by1, xp1,
+                        oa1, bx1, by1_s, sp1, adv1, hg1, wg1, by1, xp1,
                         l1_cs, float(c1["sx0"]), float(c1["base_rel"]),
                         subseq=subseq, not_substr=not_substr, top_k=32, accept_any_subseq_state=True,
-                        step_x=bo1, step_y=(s1.block_y if same1 else bo1), q=4,
+                        step_x=bo1, step_y=(by1_s if same1 else bo1), q=4,
                         xs_rel=(xr1 if same1 else None), ys_rel=(yr1 if same1 else None),
                     )
                 pairs: list[tuple[float, float, float, str, str]] = []
@@ -660,10 +852,10 @@ def solve(
                         continue
                     rem_sub = subseq[ss:] if ss <= len(subseq) else ""
                     pool2, _ = _dp_point_sample_dfa(
-                        oa2, float(s2.block_x), float(s2.block_y), sp2, adv2, hg2, wg2, by2, xp2,
+                        oa2, bx2, by2_s, sp2, adv2, hg2, wg2, by2, xp2,
                         l2_cs, float(c2["sx0"]), float(c2["base_rel"]),
                         subseq=rem_sub, not_substr=not_substr, top_k=16, accept_any_subseq_state=False,
-                        step_x=bo2, step_y=(s2.block_y if same2 else bo2), q=4,
+                        step_x=bo2, step_y=(by2_s if same2 else bo2), q=4,
                         xs_rel=(xr2 if same2 else None), ys_rel=(yr2 if same2 else None),
                     )
                     for r1, t1 in items1[:16]:
@@ -678,6 +870,7 @@ def solve(
                 if pairs:
                     pairs.sort(key=lambda t: t[0])
                     best_j, br1, br2, bt1, bt2 = pairs[0]
+                    best_fit_alpha = best_j
                     eff_m = max(float(margin), 0.05 * best_j, 0.02)
                     tied = [p for p in pairs if p[0] <= best_j + eff_m]
                     for reg_o, b_txt, b_r, p_idx in ((o1, bt1, br1, 3), (o2, bt2, br2, 4)):
@@ -708,6 +901,114 @@ def solve(
                     report.notes.append(f"joined_constraint=ok (tied_pairs={len(tied)})")
                 else:
                     report.notes.append("joined_constraint=unsatisfied")
+        return best_fit_alpha
+
+    # Joint multi-line re-ranking, cross-line DFA join, and true mode="auto" escalation
+    prop_ordered = sorted(prop_indices, key=lambda i: prepared[i][0])
+    fit_alpha_det: float | None = None
+    if len(prop_ordered) == 2:
+        fit_alpha_det = _rerank_and_join_two_prop(prop_ordered[0], prop_ordered[1])
+    elif len(prop_ordered) == 1:
+        o_only = prepared[prop_ordered[0]][0]
+        s_only = prepared[prop_ordered[0]][2]
+        if s_only.kind == "point_sample" and o_only in results_by_orig:
+            fit_alpha_det = float(results_by_orig[o_only].metrics.rmse) / 255.0
+
+    # Auto-escalate deterministic point_sample -> jittered GMM perturbation DP when residual proves mismatch.
+    long_i_det = max(prop_ordered, key=lambda i: prepared[i][1].w) if prop_ordered else -1
+    long_o_det_chk = prepared[long_i_det][0] if long_i_det >= 0 else -1
+    long_alpha_det = (
+        float(results_by_orig[long_o_det_chk].metrics.rmse) / 255.0
+        if long_o_det_chk in results_by_orig
+        else (fit_alpha_det or 0.0)
+    )
+    if (
+        mode == "auto"
+        and jitter is None
+        and fit_alpha_det is not None
+        and fit_alpha_det > 0.020
+        and long_alpha_det > 0.015
+        and len(prop_ordered) in (1, 2)
+        and all(prepared[i][2].kind == "point_sample" for i in prop_ordered)
+    ):
+        long_i = long_i_det
+        long_o_det = long_o_det_chk
+        lc_det = prop_cals.get(long_o_det, {})
+        if font is not None:
+            esc_fonts: list[Path] = [resolve_font("en" if lang == "en" else "zh", explicit=font)]
+        else:
+            esc_seen: set[Path] = set()
+            esc_fonts = []
+            for fp_s in [lc_det.get("font_path"), *[tc.get("font_path") for tc in (lc_det.get("top_cals") or [])]]:
+                if not fp_s:
+                    continue
+                fp_p = Path(fp_s)
+                if fp_p.is_file() and fp_p.resolve() not in esc_seen:
+                    esc_seen.add(fp_p.resolve())
+                    esc_fonts.append(fp_p)
+                if len(esc_fonts) >= 3:
+                    break
+        esc_sizes: list[int] | None = None
+        if size is None and lc_det.get("size") is not None:
+            l_bx_det = max(1.0, float(prepared[long_i][2].block_x))
+            l_bo_det = max(1.0, float(lc_det.get("b_orig", l_bx_det)))
+            est_sz = int(round(float(lc_det["size"]) * l_bx_det / l_bo_det))
+            esc_sizes = sorted({max(16, est_sz + d) for d in (-2, 0, 2)})
+        if esc_fonts:
+            esc_specs: dict[int, DegradationSpec] = {}
+            esc_order = sorted(prop_ordered, key=lambda i: -prepared[i][1].w)
+            esc_shared: dict[str, Any] | None = None
+            is_ml_esc = len(esc_order) == 2 and bool(subseq or not_substr)
+            for idx_e in esc_order:
+                eo, eb, es_0, _ = prepared[idx_e]
+                e_spec = DegradationSpec(
+                    kind="stochastic_point",
+                    block_x=es_0.block_x,
+                    block_y=es_0.block_y,
+                    offset_x=es_0.offset_x,
+                    offset_y=es_0.offset_y,
+                    sample_dx=es_0.sample_dx,
+                    sample_dy=es_0.sample_dy,
+                    jitter_radius=1.0,
+                    noise_std=es_0.noise_std,
+                    dither_bound=es_0.dither_bound,
+                    fg=es_0.fg,
+                    bg=es_0.bg,
+                )
+                esc_specs[eo] = e_spec
+                e_cs, _e_f, e_lang = prop_meta[eo]
+                e_frames = [rgb[eb.y : eb.y + eb.h, eb.x : eb.x + eb.w] for rgb in all_rgb]
+                e_reg, e_cal = solve_proportional_line(
+                    e_frames, e_spec, charset=e_cs, font_paths=esc_fonts, size=size, sizes=esc_sizes,
+                    calibration=_with_sx_shift(esc_shared, eb.x), lang=e_lang, lm_weight=use_lm_weight,
+                    margin=margin, min_gap=min_gap,
+                    subseq=subseq if (len(esc_order) == 1 or is_ml_esc) else "",
+                    not_substr=not_substr if (len(esc_order) == 1 or is_ml_esc) else "",
+                    accept_partial_subseq=is_ml_esc,
+                )
+                e_reg.region_id = eo + 1
+                e_reg.box = eb
+                e_reg.escalated_to_stochastic = True
+                e_reg.notes.append(f"det_alpha_rmse={fit_alpha_det:.4f}")
+                e_reg.notes.append("auto_escalated=jitter_r1")
+                results_by_orig[eo] = e_reg
+                prop_cals[eo] = e_cal
+                if esc_shared is None and len(esc_order) > 1:
+                    esc_shared = {
+                        "font_path": e_cal["font_path"],
+                        "size": e_cal["size"],
+                        "b_orig": e_cal.get("b_orig", e_spec.block_x),
+                        "no_hint": e_cal.get("no_hint", False),
+                        "sx0": e_cal["sx0"],
+                        "free_baseline": True,
+                        "anchor_x": eb.x,
+                        "anchor_bx": float(e_spec.block_x),
+                    }
+            # Clear prior deterministic joined_constraint note before recording escalated result
+            report.notes = [n for n in report.notes if not n.startswith("joined_constraint=")]
+            if len(prop_ordered) == 2:
+                _rerank_and_join_two_prop(prop_ordered[0], prop_ordered[1], specs_override=esc_specs)
+            report.notes.append("auto_escalated=jitter_r1")
 
     report.regions = [results_by_orig[i] for i in sorted(results_by_orig)]
 
