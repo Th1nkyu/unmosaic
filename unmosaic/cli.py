@@ -12,10 +12,12 @@ from pathlib import Path
 from unmosaic.detect import detect_regions
 from unmosaic.paths import (
     ENGINES_DIR,
+    LOCAL_FONTS_DIR,
     MOSAIC_LENS_DIR,
     UNPIXEL_BIN,
     UNPIXEL_MCP_BIN,
     WECHAT_MOSAIC_DIR,
+    list_proportional_fonts,
     resolve_font,
 )
 from unmosaic.pipeline import solve, verify
@@ -83,6 +85,10 @@ def _cmd_check() -> int:
             checks.append((f"font:{lang}", True, str(fp)))
         except FileNotFoundError as exc:
             checks.append((f"font:{lang}", False, str(exc)))
+    prop_fonts = list_proportional_fonts("0123456789abcdef")
+    local_root = LOCAL_FONTS_DIR.resolve() if LOCAL_FONTS_DIR.is_dir() else None
+    n_local = sum(1 for fp in prop_fonts if local_root is not None and fp.parent == local_root)
+    checks.append(("fonts:proportional", len(prop_fonts) > 0, f"{len(prop_fonts)} total ({n_local} local, {len(prop_fonts) - n_local} system/user)"))
 
     all_ok = True
     for name, ok, info in checks:

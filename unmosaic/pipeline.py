@@ -306,9 +306,9 @@ def solve(
             return False
         return bool(charset) or lang in ("en", "mixed", "auto")
 
-    # Multi-line short-to-long calibration: solve the narrowest line first to calibrate font/size/offset
+    # Multi-line long-to-short calibration: solve the widest line first to anchor font/size/b_orig/sx0
     prop_indices = [i for i, (_, _b, s, w) in enumerate(prepared) if _is_proportional_target(s, w)]
-    solve_order = sorted(prop_indices, key=lambda i: prepared[i][1].w) + [i for i in range(len(prepared)) if i not in prop_indices]
+    solve_order = sorted(prop_indices, key=lambda i: -prepared[i][1].w) + [i for i in range(len(prepared)) if i not in prop_indices]
     shared_cal: dict[str, Any] | None = None
     prop_cals: dict[int, dict[str, Any]] = {}
     prop_meta: dict[int, tuple[str, list[Path] | None, str]] = {}
@@ -383,7 +383,17 @@ def solve(
             prop_cals[orig_idx] = cal
             prop_meta[orig_idx] = (use_charset, use_fonts, use_lang)
             if shared_cal is None and len(prop_indices) > 1:
-                shared_cal = cal
+                if int(cal.get("n_cols", 0)) > 12:
+                    shared_cal = {
+                        "font_path": cal["font_path"],
+                        "size": cal["size"],
+                        "b_orig": cal.get("b_orig", spec.block_x),
+                        "no_hint": cal.get("no_hint", False),
+                        "sx0": cal["sx0"],
+                        "free_baseline": True,
+                    }
+                else:
+                    shared_cal = cal
             p_reg.region_id = rid
             p_reg.box = box
             results_by_orig[orig_idx] = p_reg

@@ -156,3 +156,45 @@ def test_exact_probabilistic_dp_stochastic_and_jittered_hex():
     assert "01f4" not in res_j.best_text, f"got {res_j.best_text}"
     acc_j = sum(1 for a, b in zip(res_j.best_text, truth_j) if a == b) / len(truth_j)
     assert acc_j >= 0.75 or any(c.text == truth_j for c in res_j.candidates), f"got {res_j.best_text}"
+
+
+def test_expanded_font_bank_discovers_system_and_popular_fonts_and_resolves_hints():
+    import time
+    from unmosaic.paths import list_proportional_fonts
+
+    fonts = list_proportional_fonts("0123456789abcdef")
+    names = {p.name for p in fonts}
+    assert len(fonts) >= 40, f"expected >=40 fonts, got {len(fonts)}"
+    for expected in ("msyh.ttc", "segoeui.ttf", "calibri.ttf", "consola.ttf", "arial.ttf"):
+        assert expected in names, f"missing system font {expected}"
+    for expected in ("HarmonyOS_Sans_Regular.ttf", "OPPOSans-Regular.ttf", "vivoSans-Regular.ttf", "Roboto-Regular.ttf", "NotoSans-Regular.ttf", "JetBrainsMono-Regular.ttf"):
+        assert expected in names, f"missing popular font {expected}"
+
+    assert resolve_font(explicit="harmonyos").name == "HarmonyOS_Sans_Regular.ttf"
+    assert resolve_font(family_hint="OPPO Sans").name == "OPPOSans-Regular.ttf"
+    assert resolve_font(family_hint="Calibri").name.lower() == "calibri.ttf"
+
+    # Full auto-font Stage-1 + Stage-2 search across the entire ~60-font bank on synthetic HarmonyOS Sans
+    h_fp = resolve_font(explicit="harmonyos")
+    truth = "4a7f2b90c1e5d836f0a2"
+    bx, by, ix, iy = 15.2087, 15.2295, 67.162, 58.538
+    clean_a = _render_ft_alpha(truth, h_fp, 44, 620, 180, 64.0, 94.0)
+    rgb = _apply_float_point_sample_jpeg(clean_a, bx, by, ix, iy, quality=75)
+    spec = DegradationSpec(
+        kind="point_sample",
+        block_x=bx,
+        block_y=by,
+        offset_x=ix % bx,
+        offset_y=iy % by,
+        sample_dx=0.5,
+        sample_dy=0.5,
+        fg=24,
+        bg=195,
+    )
+    t0 = time.perf_counter()
+    res, _ = solve_proportional_line(
+        [rgb], spec, charset="0123456789abcdef", font_paths=None, size=44, beam_width=24,
+    )
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 30.0, f"auto-font 60+ search took {elapsed:.1f}s"
+    assert res.metrics.rmse < 2.0, f"rmse={res.metrics.rmse} notes={res.notes}"

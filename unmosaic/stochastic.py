@@ -997,6 +997,8 @@ def _dp_point_sample_dfa(
     q: int = 4,
     xs_rel: np.ndarray | None = None,
     ys_rel: np.ndarray | None = None,
+    open_right: bool = False,
+    fast_score_only: bool = False,
 ) -> tuple[list[tuple[float, str, np.ndarray]], dict[int, list[tuple[float, str]]]]:
     """Fast vectorized exact integer-pixel bucketed float-pen DFA DP."""
     n_rows, n_cols = obs_alpha.shape
@@ -1014,8 +1016,12 @@ def _dp_point_sample_dfa(
     k_start = int(np.searchsorted(xs_int, 0))
     init_err = float(cum_zero[k_start])
     max_adv = int(math.ceil(float(np.max(advances))))
-    max_x = max(1, int(xs_int[-1]))
-    min_end = max(0.5 * mean_adv, float(xs_int[-2] - 2)) if n_cols >= 2 else 1.0
+    if open_right:
+        max_x = max(1, int(xs_int[-1]) + 1)
+        min_end = float(xs_int[-1]) + 0.5
+    else:
+        max_x = max(1, int(xs_int[-1]))
+        min_end = max(0.5 * mean_adv, float(xs_int[-2] - 2)) if n_cols >= 2 else 1.0
 
     # Precompute exact column-range squared error table cost_mat[delta+1, p_int, ci] ONCE in NumPy.
     # delta in (-1, 0, 1) accounts for float pen rounding crossing a sample column vs round(adv).
@@ -1136,6 +1142,13 @@ def _dp_point_sample_dfa(
                     if prev is None or nsse < prev[0]:
                         buckets_d[nb][nst] = (nsse, np_x, txt + ch)
 
+    if fast_score_only and n_sub == 0 and n_forb == 0:
+        term_u = by_ss_raw[0]
+        if not term_u:
+            return [], {}
+        best_sse, best_txt = min(term_u, key=lambda t: t[0])
+        return [(math.sqrt(max(0.0, best_sse) / max(1, obs_alpha.size)), best_txt, np.empty(0, dtype=np.float32))], {}
+
     by_ss_exact: dict[int, list[tuple[float, str]]] = {}
     full_pool: list[tuple[float, str, np.ndarray]] = []
     seen_full: set[str] = set()
@@ -1176,30 +1189,62 @@ def _candidate_native_blocks(bx: float, size: float | None) -> list[float]:
     return [float(round(bx)), float(bx)]
 
 
-def _default_proportional_fonts() -> list[Path]:
-    from unmosaic.paths import FONTS_DIR, ROOT, resolve_font
+def _default_proportional_fonts(charset: str = "") -> list[Path]:
+    from unmosaic.paths import list_proportional_fonts
 
-    cands: list[Path] = []
-    seen: set[Path] = set()
-    local_dir = ROOT / "fonts"
-    if local_dir.is_dir():
-        for fp in sorted(local_dir.iterdir()):
-            if fp.is_file() and fp.suffix.lower() in (".ttf", ".otf"):
-                rp = fp.resolve()
-                if rp not in seen:
-                    seen.add(rp)
-                    cands.append(fp)
-    for fn in ("MiSans-Regular.otf", "msyh.ttc", "arial.ttf", "segoeui.ttf", "consola.ttf"):
-        fp = FONTS_DIR / fn
-        if fp.is_file():
-            rp = fp.resolve()
-            if rp not in seen:
-                seen.add(rp)
-                cands.append(fp)
-    if not cands:
-        cands.append(resolve_font("zh"))
-        cands.append(resolve_font("en"))
-    return cands
+    return list_proportional_fonts(charset=charset)
+
+
+def _spread_order(seq: list[tuple[float, float, float, int, int]]) -> list[tuple[float, float, float, int, int]]:
+    """Reorder a tied slice by binary bisection so sx samples span the full range."""
+    if len(seq) <= 2:
+        return seq
+    out: list[tuple[float, float, float, int, int]] = []
+    q: list[tuple[int, int]] = [(0, len(seq) - 1)]
+    while q:
+        lo, hi = q.pop(0)
+        mid = (lo + hi) // 2
+        out.append(seq[mid])
+        if lo <= mid - 1:
+            q.append((lo, mid - 1))
+        if mid + 1 <= hi:
+            q.append((mid + 1, hi))
+    return out
+
+
+def _interleave_c1_pairs(
+    c1_pairs: list[tuple[float, float, float, int, int]],
+    limit: int,
+) -> list[tuple[float, float, float, int, int]]:
+    """Round-robin pick sorted c1_pairs across distinct base_rel rows up to limit, spreading sx ties."""
+    by_br: dict[int, list[tuple[float, float, float, int, int]]] = {}
+    for item in c1_pairs:
+        by_br.setdefault(item[4], []).append(item)
+    groups: list[list[tuple[float, float, float, int, int]]] = []
+    for raw_g in by_br.values():
+        spread_g: list[tuple[float, float, float, int, int]] = []
+        i = 0
+        while i < len(raw_g):
+            j = i + 1
+            while j < len(raw_g) and raw_g[j][0] == raw_g[i][0] and raw_g[j][1] == raw_g[i][1]:
+                j += 1
+            spread_g.extend(_spread_order(raw_g[i:j]))
+            i = j
+        groups.append(spread_g)
+    out: list[tuple[float, float, float, int, int]] = []
+    idx = 0
+    while len(out) < limit:
+        added = False
+        for g in groups:
+            if idx < len(g):
+                out.append(g[idx])
+                added = True
+                if len(out) >= limit:
+                    break
+        if not added:
+            break
+        idx += 1
+    return out
 
 
 def _dp_proportional_stochastic(
@@ -1669,7 +1714,7 @@ def solve_proportional_line(
         br_g = None if (br_c is None or calibration.get("free_baseline")) else [round(float(br_c) + d, 1) for d in (-2.0, -1.0, 0.0, 1.0, 2.0)]
         cfg_specs.append((fp_c, sz_c, nh_c, bo_c, sx_g, br_g))
     else:
-        cand_fonts = list(font_paths) if font_paths else _default_proportional_fonts()
+        cand_fonts = list(font_paths) if font_paths else _default_proportional_fonts(charset)
         cand_bos = [bx] if use_box_cal else _candidate_native_blocks(bx, size)
         for bo in cand_bos:
             sc = bo / bx if bx > 0 else 1.0
@@ -1712,6 +1757,34 @@ def solve_proportional_line(
     cal_bw = (2 * max(1, int(round(spec.jitter_radius))) + 1) if spec.jitter_radius > 0.0 else int(round(bx))
 
     if use_box_cal:
+        # Stage-1 fast prefix screen when searching a large auto font bank
+        if calibration is None and len(cfg_specs) > 40:
+            sc_cols = min(10, obs_alpha.shape[1])
+            sc_alpha = cal_alpha[:, :sc_cols]
+            seen_s1_box: dict[tuple[Path, float], tuple[float, tuple[Path, bool, float]]] = {}
+            by_fb_box: dict[tuple[Path, bool, float], list[tuple[Path, float, bool, float, list[int] | list[float], list[int] | list[float] | None]]] = {}
+            for spec_item in cfg_specs:
+                by_fb_box.setdefault((spec_item[0].resolve(), spec_item[2], spec_item[3]), []).append(spec_item)
+            for (rp, nh, bo), grp in by_fb_box.items():
+                mid = grp[len(grp) // 2]
+                fp_s, sz_s = mid[0], mid[1]
+                sp_s, adv_s, hg_s, wg_s, by_s, xp_s = _render_proportional_sprites(fp_s, sz_s, charset, no_hint=nh)
+                cal_sp_s = _box_mean_sprites(sp_s, cal_bh, cal_bw)
+                br_s = [float(v) for v in range(max(8, int(sz_s * 0.42)), max(18, int(sz_s * 0.92)), 4)]
+                sx_s = [float(v) for v in range(-2, max(2, int(round(bx)) + 3), 3)]
+                best_s1 = 999.0
+                for sx_v in sx_s:
+                    for br_v in br_s:
+                        pl = _beam_point_sample_cfg(
+                            sc_alpha, bx, by, cal_sp_s, adv_s, hg_s, wg_s, by_s, xp_s, charset,
+                            sx_v, br_v, beam_width=8, additive=True,
+                        )
+                        if pl and pl[0][0] < best_s1:
+                            best_s1 = pl[0][0]
+                seen_s1_box[(rp, bo)] = (best_s1, (rp, nh, bo))
+            keep_fb_box = {v[1] for v in sorted(seen_s1_box.values(), key=lambda t: t[0])[:6]}
+            cfg_specs = [c for c in cfg_specs if (c[0].resolve(), c[2], c[3]) in keep_fb_box]
+
         for fp, sz, nh, bo, sx_grid, br_grid in cfg_specs:
             sprites, advances, h_g, w_g, base_y, x_pad = _render_proportional_sprites(fp, sz, charset, no_hint=nh)
             cal_sprites = _box_mean_sprites(sprites, cal_bh, cal_bw)
@@ -1743,6 +1816,95 @@ def solve_proportional_line(
         has_col1_signal = obs_alpha.shape[1] >= 2 and float(obs_alpha[:, 1].max()) > 0.1
         c1_obs = obs_alpha[:, 1] if has_col1_signal else None
         obs_row_max = obs_alpha.max(axis=1)
+
+        # Stage-1 fast prefix screen when searching a large auto font bank
+        if calibration is None and len(cfg_specs) > 24:
+            screen_cols = min(obs_alpha.shape[1], 14)
+            is_prefix = screen_cols < obs_alpha.shape[1]
+            screen_obs = obs_alpha[:, :screen_cols]
+            screen_rm = screen_obs.max(axis=1)
+            screen_c1 = screen_obs[:, 1] if (screen_cols >= 2 and float(screen_obs[:, 1].max()) > 0.1) else None
+            screen_blank = (
+                screen_obs.shape[0] >= 3
+                and float(screen_obs[0].max()) < 0.04
+                and float(screen_obs[-1].max()) < 0.04
+            )
+            by_fbo: dict[tuple[Path, bool, float], list[tuple[Path, float, bool, float, list[int] | list[float], list[int] | list[float] | None]]] = {}
+            for spec_item in cfg_specs:
+                by_fbo.setdefault((spec_item[0].resolve(), spec_item[2], spec_item[3]), []).append(spec_item)
+            s1_rank: list[tuple[float, float, tuple[Path, bool, float]]] = []
+            for key_fbo, grp in by_fbo.items():
+                fp_rp, nh_g, bo_g = key_fbo
+                rep_grp = [grp[0], grp[len(grp) // 2], grp[-1]] if len(grp) >= 4 else grp
+                same_g = abs(bo_g - bx) <= 1e-4
+                sc_xr = xs_rel[:screen_cols] if same_g else None
+                sc_yr = ys_rel if same_g else None
+                sc_sy = by if same_g else bo_g
+                best_g_r = 999.0
+                best_g_sx = 0.0
+                for fp_s, sz_s, nh_s, bo_s, sx_g_s, _ in rep_grp:
+                    sp_s, adv_s, hg_s, wg_s, by_s, xp_s = _render_proportional_sprites(fp_s, sz_s, charset, no_hint=nh_s)
+                    br_lo_s = max(8, int(round(sz_s * 0.42)))
+                    br_hi_s = max(br_lo_s + 1, int(round(sz_s * 0.88)))
+                    rm_sp = sp_s.max(axis=(0, 2))
+                    cbrs: list[int] = []
+                    for br_i in range(br_lo_s, br_hi_s + 1):
+                        ys_br = (by_s - br_i + sc_yr) if sc_yr is not None else np.round(by_s - br_i + (np.arange(screen_obs.shape[0], dtype=np.float32) - 1.0) * sc_sy).astype(np.int32)
+                        ok_br = True
+                        if screen_blank:
+                            ym1, yp2 = int(ys_br[0]), int(ys_br[-1])
+                            ok_br = (ym1 < 0 or float(rm_sp[ym1]) < 0.08) and (yp2 >= hg_s or float(rm_sp[yp2]) < 0.08)
+                        if ok_br:
+                            for ri_o in range(screen_obs.shape[0]):
+                                if float(screen_rm[ri_o]) > 0.5:
+                                    yr_o = int(ys_br[ri_o])
+                                    if yr_o < 0 or yr_o >= hg_s or float(rm_sp[yr_o]) <= 0.35:
+                                        ok_br = False
+                                        break
+                        if ok_br:
+                            cbrs.append(br_i)
+                    if not cbrs:
+                        cbrs = list(range(br_lo_s, br_hi_s + 1))
+                    sx_a_s = np.array([int(round(float(v))) for v in sx_g_s], dtype=np.int32)
+                    br_c_s = sz_s * 0.65
+                    p_s: list[tuple[float, float, float, int, int]] = []
+                    for br_i in cbrs:
+                        if screen_c1 is not None and sx_a_s.size > 0:
+                            ys_i = (by_s - br_i + sc_yr) if sc_yr is not None else np.round(by_s - br_i + (np.arange(screen_obs.shape[0], dtype=np.float32) - 1.0) * bo_s).astype(np.int32)
+                            gs = sp_s[:, np.clip(ys_i, 0, hg_s - 1), :] * ((ys_i >= 0) & (ys_i < hg_s))[None, :, None]
+                            errs_s = ((gs[:, :, np.clip(sx_a_s + xp_s, 0, wg_s - 1)] - screen_c1[None, :, None]) ** 2).sum(axis=1).min(axis=0)
+                            kp = np.where(errs_s < 0.08)[0]
+                            if kp.size == 0:
+                                kp = np.argsort(errs_s)[: min(3, errs_s.size)]
+                            for ki in kp:
+                                p_s.append((round(float(errs_s[ki]), 3), 0.0, abs(float(br_i) - br_c_s), int(sx_a_s[ki]), br_i))
+                        else:
+                            for sx_v in sx_a_s:
+                                p_s.append((0.0, 0.0, abs(float(br_i) - br_c_s), int(sx_v), br_i))
+                    p_s.sort()
+                    for _, _, _, sx_i, br_i in _interleave_c1_pairs(p_s, 8):
+                        pl_s, _ = _dp_point_sample_dfa(
+                            screen_obs, bx, by, sp_s, adv_s, hg_s, wg_s, by_s, xp_s, charset,
+                            float(sx_i), float(br_i), top_k=1, step_x=bo_s, step_y=sc_sy, q=2,
+                            xs_rel=sc_xr, ys_rel=sc_yr, open_right=is_prefix, fast_score_only=True,
+                        )
+                        if pl_s and pl_s[0][0] < best_g_r:
+                            best_g_r = pl_s[0][0]
+                            best_g_sx = float(sx_i)
+                        if best_g_r < 0.008:
+                            break
+                s1_rank.append((best_g_r, best_g_sx, key_fbo))
+            s1_rank.sort(key=lambda t: t[0])
+            new_cfgs: list[tuple[Path, float, bool, float, list[int] | list[float], list[int] | list[float] | None]] = []
+            for r_s1, sx_s1, key_fbo in s1_rank[:6]:
+                for fp_s, sz_s, nh_s, bo_s, sx_g_s, br_g_s in by_fbo[key_fbo]:
+                    if r_s1 <= 0.008:
+                        sx_i0 = int(round(sx_s1))
+                        use_sx_g: list[int] | list[float] = list(range(max(0, sx_i0 - 3), sx_i0 + 4))
+                    else:
+                        use_sx_g = sx_g_s
+                    new_cfgs.append((fp_s, sz_s, nh_s, bo_s, use_sx_g, br_g_s))
+            cfg_specs = new_cfgs
 
         coarse_q = 4 if obs_alpha.shape[1] > 16 else 2
         for fp, sz, nh, bo, sx_grid, br_grid in cfg_specs:
@@ -1812,7 +1974,42 @@ def solve_proportional_line(
                 max_eval = 28 if len(cfg_specs) <= 6 else 20
             else:
                 max_eval = 24 if obs_alpha.shape[1] <= 12 else 20
-            for _, _, _, sx_i, br_i in c1_pairs[:max_eval]:
+            if obs_alpha.shape[1] > 16 and len(c1_pairs) > max_eval:
+                used_stride2 = len(c1_pairs) > 90
+                if used_stride2:
+                    pre_base = [p for p in c1_pairs if p[3] % 2 == 0] or c1_pairs
+                else:
+                    pre_base = c1_pairs
+                pre_pairs = _interleave_c1_pairs(pre_base, 140)
+                pre_obs = obs_alpha[:, :12]
+                pre_xr = use_xr[:12] if use_xr is not None else None
+                pre_scored: list[tuple[float, int, int]] = []
+                for _, _, _, sx_p, br_p in pre_pairs:
+                    pl_p, _ = _dp_point_sample_dfa(
+                        pre_obs, bx, by, sprites, advances, h_g, w_g, base_y, x_pad, charset,
+                        float(sx_p), float(br_p), top_k=1, step_x=bo, step_y=sy_step, q=2,
+                        xs_rel=pre_xr, ys_rel=use_yr, open_right=True, fast_score_only=True,
+                    )
+                    if pl_p:
+                        pre_scored.append((pl_p[0][0], sx_p, br_p))
+                        if pl_p[0][0] < 0.006:
+                            break
+                pre_scored.sort()
+                eval_pairs: list[tuple[int, int]] = []
+                seen_ep: set[tuple[int, int]] = set()
+                for _, sx_p, br_p in pre_scored[:6]:
+                    if (sx_p, br_p) not in seen_ep:
+                        seen_ep.add((sx_p, br_p))
+                        eval_pairs.append((sx_p, br_p))
+                if used_stride2:
+                    for _, sx_p, br_p in pre_scored[:2]:
+                        for sx_n in (max(0, sx_p - 1), sx_p + 1):
+                            if (sx_n, br_p) not in seen_ep:
+                                seen_ep.add((sx_n, br_p))
+                                eval_pairs.append((sx_n, br_p))
+            else:
+                eval_pairs = [(p[3], p[4]) for p in _interleave_c1_pairs(c1_pairs, max_eval)]
+            for sx_i, br_i in eval_pairs:
                 pool, _ = _dp_point_sample_dfa(
                     obs_alpha, bx, by, sprites, advances, h_g, w_g, base_y, x_pad, charset,
                     float(sx_i), float(br_i), top_k=4, step_x=bo, step_y=sy_step, q=coarse_q,
