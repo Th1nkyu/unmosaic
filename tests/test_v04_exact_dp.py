@@ -167,12 +167,14 @@ def test_expanded_font_bank_discovers_system_and_popular_fonts_and_resolves_hint
     assert len(fonts) >= 40, f"expected >=40 fonts, got {len(fonts)}"
     for expected in ("msyh.ttc", "segoeui.ttf", "calibri.ttf", "consola.ttf", "arial.ttf"):
         assert expected in names, f"missing system font {expected}"
-    for expected in ("HarmonyOS_Sans_Regular.ttf", "OPPOSans-Regular.ttf", "vivoSans-Regular.ttf", "Roboto-Regular.ttf", "NotoSans-Regular.ttf", "JetBrainsMono-Regular.ttf"):
+    for expected in ("HarmonyOS_Sans_Regular.ttf", "OPPOSans-Regular.ttf", "vivoSans-Regular.ttf", "Roboto-Regular.ttf", "NotoSans-Regular.ttf", "JetBrainsMono-Regular.ttf", "WeChatSansStd-Regular.ttf", "PingFangSC-Regular.otf"):
         assert expected in names, f"missing popular font {expected}"
 
     assert resolve_font(explicit="harmonyos").name == "HarmonyOS_Sans_Regular.ttf"
     assert resolve_font(family_hint="OPPO Sans").name == "OPPOSans-Regular.ttf"
     assert resolve_font(family_hint="Calibri").name.lower() == "calibri.ttf"
+    assert resolve_font(explicit="wechatsans").name == "WeChatSansStd-Regular.ttf"
+    assert resolve_font(explicit="pingfang").name == "PingFangSC-Regular.otf"
 
     # Full auto-font Stage-1 + Stage-2 search across the entire ~60-font bank on synthetic HarmonyOS Sans
     h_fp = resolve_font(explicit="harmonyos")
