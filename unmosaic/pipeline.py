@@ -36,7 +36,7 @@ from unmosaic.schema import (
 )
 from unmosaic.stochastic import (
     _dp_point_sample_dfa,
-    _extract_active_alpha_grids,
+    _extract_active_alpha_grids_with_coords,
     _is_subseq,
     _render_proportional_sprites,
     estimate_stochastic_spec,
@@ -275,8 +275,9 @@ def solve(
         return report
 
     detected = detect_regions(primary, rect=rect, scan_all=scan_all, mode_override=mode)
-    primary_arr = _load_luma(primary)
-    all_arrs = [_load_luma(p) for p in image_paths]
+    all_rgb = [np.asarray(Image.open(p).convert("RGB")) for p in image_paths]
+    all_arrs = [to_luma(rgb) for rgb in all_rgb]
+    primary_arr = all_arrs[0]
 
     # Apply explicit CLI overrides up front so multi-line calibration ordering sees final specs
     prepared: list[tuple[int, RegionBox, DegradationSpec, dict[str, Any]]] = []
@@ -363,8 +364,9 @@ def solve(
             is_single_prop = len(prop_indices) == 1
             use_subseq = subseq if (is_single_prop or is_ml_constrained) else ""
             use_not_substr = not_substr if (is_single_prop or is_ml_constrained) else ""
+            rgb_crop_frames = [rgb[box.y : box.y + box.h, box.x : box.x + box.w] for rgb in all_rgb]
             p_reg, cal = solve_proportional_line(
-                crop_frames,
+                rgb_crop_frames,
                 spec,
                 charset=use_charset,
                 font_paths=use_fonts,
@@ -585,15 +587,17 @@ def solve(
             if (
                 Path(lc["font_path"]) != Path(sc["font_path"])
                 or float(lc["size"]) != float(sc["size"])
+                or float(lc.get("b_orig", s1.block_x)) != float(sc.get("b_orig", s2.block_x))
                 or bool(lc.get("no_hint", False)) != bool(sc.get("no_hint", False))
             ):
                 s_idx = i2 if short_o == o2 else i1
                 _, sb, ss_spec, _ = prepared[s_idx]
-                s_frames = [a[sb.y : sb.y + sb.h, sb.x : sb.x + sb.w] for a in all_arrs]
+                s_frames = [rgb[sb.y : sb.y + sb.h, sb.x : sb.x + sb.w] for rgb in all_rgb]
                 s_cs, s_fonts, s_lang = prop_meta[short_o]
                 locked = {
                     "font_path": lc["font_path"],
                     "size": lc["size"],
+                    "b_orig": lc.get("b_orig", ss_spec.block_x),
                     "no_hint": lc.get("no_hint", False),
                     "sx0": lc["sx0"],
                     "free_baseline": True,
@@ -613,10 +617,16 @@ def solve(
                 c1, c2 = prop_cals[o1], prop_cals[o2]
                 l1_cs = prop_meta[o1][0]
                 l2_cs = prop_meta[o2][0]
-                crop1 = primary_arr[b1.y : b1.y + b1.h, b1.x : b1.x + b1.w]
-                crop2 = primary_arr[b2.y : b2.y + b2.h, b2.x : b2.x + b2.w]
-                oa1 = _extract_active_alpha_grids([crop1], s1)[0]
-                oa2 = _extract_active_alpha_grids([crop2], s2)[0]
+                bo1 = float(c1.get("b_orig", s1.block_x))
+                bo2 = float(c2.get("b_orig", s2.block_x))
+                crop1 = all_rgb[0][b1.y : b1.y + b1.h, b1.x : b1.x + b1.w]
+                crop2 = all_rgb[0][b2.y : b2.y + b2.h, b2.x : b2.x + b2.w]
+                oa1_l, xr1, yr1 = _extract_active_alpha_grids_with_coords([crop1], s1)
+                oa2_l, xr2, yr2 = _extract_active_alpha_grids_with_coords([crop2], s2)
+                oa1 = oa1_l[0]
+                oa2 = oa2_l[0]
+                same1 = abs(bo1 - s1.block_x) <= 1e-4
+                same2 = abs(bo2 - s2.block_x) <= 1e-4
                 n1, n2 = float(oa1.size), float(oa2.size)
                 # Ensure line 1 has exact per-subseq-state pools
                 sp1, adv1, hg1, wg1, by1, xp1 = _render_proportional_sprites(
@@ -631,6 +641,8 @@ def solve(
                         oa1, float(s1.block_x), float(s1.block_y), sp1, adv1, hg1, wg1, by1, xp1,
                         l1_cs, float(c1["sx0"]), float(c1["base_rel"]),
                         subseq=subseq, not_substr=not_substr, top_k=32, accept_any_subseq_state=True,
+                        step_x=bo1, step_y=(s1.block_y if same1 else bo1), q=4,
+                        xs_rel=(xr1 if same1 else None), ys_rel=(yr1 if same1 else None),
                     )
                 pairs: list[tuple[float, float, float, str, str]] = []
                 for ss, items1 in (pools1 or {}).items():
@@ -641,6 +653,8 @@ def solve(
                         oa2, float(s2.block_x), float(s2.block_y), sp2, adv2, hg2, wg2, by2, xp2,
                         l2_cs, float(c2["sx0"]), float(c2["base_rel"]),
                         subseq=rem_sub, not_substr=not_substr, top_k=16, accept_any_subseq_state=False,
+                        step_x=bo2, step_y=(s2.block_y if same2 else bo2), q=4,
+                        xs_rel=(xr2 if same2 else None), ys_rel=(yr2 if same2 else None),
                     )
                     for r1, t1 in items1[:16]:
                         for r2, t2, _ in pool2[:16]:

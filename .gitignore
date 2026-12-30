@@ -8,3 +8,4 @@ __pycache__/
 bench_out/
 *.pyc
 .DS_Store
+fonts/
