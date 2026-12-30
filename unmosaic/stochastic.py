@@ -655,10 +655,53 @@ def _empirical_bit_budget(obs_alpha: np.ndarray) -> tuple[float, float, int]:
     return h_blk, h_blk * vals.size, int(vals.size)
 
 
+def _is_subseq(sub: str, text: str) -> bool:
+    """Return True if sub is a subsequence of text (always True when sub is empty)."""
+    if not sub:
+        return True
+    it = iter(text)
+    return all(ch in it for ch in sub)
+
+
+def _subseq_progress(sub: str, text: str) -> int:
+    """Return length of longest prefix of sub matched as a subsequence of text."""
+    if not sub:
+        return 0
+    si = 0
+    n = len(sub)
+    for ch in text:
+        if ch == sub[si]:
+            si += 1
+            if si == n:
+                return n
+    return si
+
+
+def _kmp_table(pattern: str, charset: str) -> list[list[int]]:
+    """Return KMP transition table for forbidding contiguous substring pattern."""
+    n = len(pattern)
+    if n == 0:
+        return [[0] * len(charset)]
+    table: list[list[int]] = []
+    for st in range(n):
+        row: list[int] = []
+        prefix = pattern[:st]
+        for ch in charset:
+            s = prefix + ch
+            ns = min(len(s), n)
+            while ns > 0 and not s.endswith(pattern[:ns]):
+                ns -= 1
+            row.append(ns)
+        table.append(row)
+    return table
+
+
 def _render_proportional_sprites(
     font_path: Path,
-    size: int,
+    size: float,
     charset: str,
+    *,
+    no_hint: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, int, int, int, int]:
     """Render proportional FreeType alpha sprites for charset.
 
@@ -667,19 +710,26 @@ def _render_proportional_sprites(
     import freetype as ft
 
     face = ft.Face(str(font_path))
-    face.set_pixel_sizes(0, int(size))
-    h_g = max(48, int(size) + 28)
-    w_g = max(40, int(size) + 18)
+    sz_f = float(size)
+    if no_hint or not sz_f.is_integer():
+        face.set_char_size(0, int(round(sz_f * 64.0)), 72, 72)
+    else:
+        face.set_pixel_sizes(0, int(sz_f))
+    sz_ceil = int(math.ceil(sz_f))
+    h_g = max(48, sz_ceil + 32)
+    w_g = max(40, sz_ceil + 24)
     base_y = int(round(h_g * 0.72))
-    x_pad = 8
+    x_pad = 10
     n = len(charset)
+    flags = ft.FT_LOAD_RENDER | (ft.FT_LOAD_NO_HINTING if no_hint else ft.FT_LOAD_TARGET_NORMAL)
     sprites = np.zeros((n, h_g, w_g), dtype=np.float32)
     advances = np.zeros(n, dtype=np.float32)
     for idx, ch in enumerate(charset):
-        face.load_char(ch, ft.FT_LOAD_RENDER | ft.FT_LOAD_TARGET_NORMAL)
+        face.load_char(ch, flags)
         g = face.glyph
         bmp = g.bitmap
-        advances[idx] = max(1.0, float(g.advance.x) / 64.0)
+        adv = (float(g.linearHoriAdvance) / 65536.0) if no_hint else (float(g.advance.x) / 64.0)
+        advances[idx] = max(1.0, adv)
         if bmp.rows > 0 and bmp.width > 0:
             buf = np.array(bmp.buffer, dtype=np.float32).reshape(bmp.rows, bmp.pitch)[:, : bmp.width] / 255.0
             gx0 = int(round(x_pad + g.bitmap_left))
@@ -729,11 +779,13 @@ def _beam_point_sample_cfg(
     active_w = max(mean_adv, float(max(1, n_cols - 2)) * bx)
     # Place text origin relative to col 1 sample x (col 0 is blank margin col)
     xs = sx0 + (np.arange(n_cols, dtype=np.float32) - 1.0) * bx
-    # Align r=1 (first inked row, since r=0 is blank margin row) with y = base_y - base_rel
+    # Align r=1 (first inked row, since r=0 is blank margin row) with y = base_y - base_rel using bilinear vertical interp
     ys_f = base_y - base_rel + (np.arange(n_rows, dtype=np.float32) - 1.0) * by
-    ys = np.round(ys_f).astype(np.int32)
-    valid_y = (ys >= 0) & (ys < h_g)
-    g_rows = sprites[:, np.clip(ys, 0, h_g - 1), :] * valid_y[None, :, None]  # (N, R, W_g)
+    y0 = np.floor(ys_f).astype(np.int32)
+    fy = (ys_f - y0).astype(np.float32)
+    s0 = sprites[:, np.clip(y0, 0, h_g - 1), :] * ((y0 >= 0) & (y0 < h_g))[None, :, None]
+    s1 = sprites[:, np.clip(y0 + 1, 0, h_g - 1), :] * ((y0 + 1 >= 0) & (y0 + 1 < h_g))[None, :, None]
+    g_rows = s0 * (1.0 - fy)[None, :, None] + s1 * fy[None, :, None]  # (N, R, W_g)
 
     beams_s = [""]
     beams_pen = np.array([0.0], dtype=np.float32)
@@ -750,11 +802,15 @@ def _beam_point_sample_cfg(
         new_a = np.repeat(beams_a, n_c, axis=0)
         new_pen = np.repeat(beams_pen, n_c) + np.tile(advances, b_cnt)
         for b in range(b_cnt):
-            ix = np.round(xs - beams_pen[b] + x_pad).astype(np.int32)
-            ok = (ix >= 0) & (ix < w_g)
+            xf = xs - beams_pen[b] + x_pad
+            x0 = np.floor(xf).astype(np.int32)
+            fx = (xf - x0).astype(np.float32)
+            ok = (x0 >= 0) & (x0 + 1 < w_g)
             if np.any(ok):
                 cols = np.where(ok)[0]
-                patch = g_rows[:, :, ix[ok]]
+                x0c = x0[cols]
+                fxc = fx[cols]
+                patch = g_rows[:, :, x0c] * (1.0 - fxc)[None, None, :] + g_rows[:, :, x0c + 1] * fxc[None, None, :]
                 sl = new_a[b * n_c : (b + 1) * n_c, :, :]
                 if additive:
                     sl[:, :, cols] = np.minimum(1.0, sl[:, :, cols] + patch)
@@ -806,11 +862,188 @@ def _beam_point_sample_cfg(
     return dedup
 
 
+def _render_point_sample_rmse(
+    text: str,
+    obs_alpha: np.ndarray,
+    bx: float,
+    by: float,
+    sprites: np.ndarray,
+    advances: np.ndarray,
+    h_g: int,
+    w_g: int,
+    base_y: int,
+    x_pad: int,
+    charset: str,
+    sx0: float,
+    base_rel: float,
+) -> tuple[float, np.ndarray]:
+    """Exact full-string bilinear point-sample render and RMSE using float glyph advances."""
+    n_rows, n_cols = obs_alpha.shape
+    xs = sx0 + (np.arange(n_cols, dtype=np.float32) - 1.0) * bx
+    ys_f = base_y - base_rel + (np.arange(n_rows, dtype=np.float32) - 1.0) * by
+    y0 = np.floor(ys_f).astype(np.int32)
+    fy = (ys_f - y0).astype(np.float32)
+    s0 = sprites[:, np.clip(y0, 0, h_g - 1), :] * ((y0 >= 0) & (y0 < h_g))[None, :, None]
+    s1 = sprites[:, np.clip(y0 + 1, 0, h_g - 1), :] * ((y0 + 1 >= 0) & (y0 + 1 < h_g))[None, :, None]
+    g_rows = s0 * (1.0 - fy)[None, :, None] + s1 * fy[None, :, None]
+
+    pred = np.zeros_like(obs_alpha, dtype=np.float32)
+    pen = 0.0
+    cmap = {ch: i for i, ch in enumerate(charset)}
+    for ch in text:
+        ci = cmap[ch]
+        xf = xs - pen + x_pad
+        x0 = np.floor(xf).astype(np.int32)
+        fx = (xf - x0).astype(np.float32)
+        ok = (x0 >= 0) & (x0 + 1 < w_g)
+        if np.any(ok):
+            cols = np.where(ok)[0]
+            x0c = x0[cols]
+            fxc = fx[cols]
+            p_c = g_rows[ci, :, x0c] * (1.0 - fxc)[:, None] + g_rows[ci, :, x0c + 1] * fxc[:, None]
+            pred[:, cols] = np.maximum(pred[:, cols], p_c.T)
+        pen += float(advances[ci])
+    rmse = math.sqrt(float(np.mean((pred - obs_alpha) ** 2)))
+    return rmse, pred
+
+
+def _dp_point_sample_dfa(
+    obs_alpha: np.ndarray,
+    bx: float,
+    by: float,
+    sprites: np.ndarray,
+    advances: np.ndarray,
+    h_g: int,
+    w_g: int,
+    base_y: int,
+    x_pad: int,
+    charset: str,
+    sx0: float,
+    base_rel: float,
+    *,
+    subseq: str = "",
+    not_substr: str = "",
+    top_k: int = 32,
+    accept_any_subseq_state: bool = False,
+) -> tuple[list[tuple[float, str, np.ndarray]], dict[int, list[tuple[float, str]]]]:
+    """Bucketed exact-float-pen DFA DP for proportional point-sample decoding."""
+    n_rows, n_cols = obs_alpha.shape
+    n_c = len(charset)
+    mean_adv = float(np.mean(advances))
+    xs = sx0 + (np.arange(n_cols, dtype=np.float32) - 1.0) * bx
+    ys_f = base_y - base_rel + (np.arange(n_rows, dtype=np.float32) - 1.0) * by
+    y0 = np.floor(ys_f).astype(np.int32)
+    fy = (ys_f - y0).astype(np.float32)
+    s0 = sprites[:, np.clip(y0, 0, h_g - 1), :] * ((y0 >= 0) & (y0 < h_g))[None, :, None]
+    s1 = sprites[:, np.clip(y0 + 1, 0, h_g - 1), :] * ((y0 + 1 >= 0) & (y0 + 1 < h_g))[None, :, None]
+    g_rows = s0 * (1.0 - fy)[None, :, None] + s1 * fy[None, :, None]
+    g_pad = np.concatenate([g_rows, np.zeros((n_c, n_rows, 1), dtype=np.float32)], axis=2)
+
+    n_sub = len(subseq)
+    n_forb = len(not_substr)
+    nf = max(1, n_forb)
+    kmp = _kmp_table(not_substr, charset)
+
+    zero_col_err = (obs_alpha ** 2).sum(axis=0)
+    cum_zero = np.concatenate([[0.0], np.cumsum(zero_col_err)])
+    k_start = int(np.searchsorted(xs, 0.0))
+    init_err = float(cum_zero[k_start])
+    max_x = float(xs[-1] + bx)
+    min_end = max(0.5 * mean_adv, float(xs[-2] - 2.0))
+    max_b = int(math.ceil(max_x * 2.0)) + 20
+
+    buckets: list[dict[int, tuple[float, float, str]]] = [{} for _ in range(max_b + 1)]
+    buckets[0][0] = (init_err, 0.0, "")
+    by_ss_raw: dict[int, list[tuple[float, str]]] = {s: [] for s in range(n_sub + 1)}
+
+    for b in range(max_b):
+        st_map = buckets[b]
+        if not st_map:
+            continue
+        min_b_sse = min(v[0] for v in st_map.values())
+        pen_cache: dict[float, list[float]] = {}
+        prune_active = len(st_map) > 1
+        for st, (sse, pen, txt) in st_map.items():
+            if prune_active and sse > min_b_sse + 2.5:
+                continue
+            ss = st // nf
+            ks = st % nf
+            if pen >= min_end:
+                k_end = int(np.searchsorted(xs, pen))
+                tot = sse + float(cum_zero[n_cols] - cum_zero[k_end])
+                by_ss_raw[ss].append((tot, txt))
+            if pen >= max_x:
+                continue
+            pk = round(pen, 2)
+            costs = pen_cache.get(pk)
+            if costs is None:
+                k0 = int(np.searchsorted(xs, pen))
+                costs = []
+                for ci in range(n_c):
+                    k1 = int(np.searchsorted(xs, pen + float(advances[ci])))
+                    if k1 <= k0:
+                        costs.append(0.0)
+                    else:
+                        xf = xs[k0:k1] - pen + x_pad
+                        x0 = np.floor(xf).astype(np.int32)
+                        fx = (xf - x0).astype(np.float32)
+                        x0c = np.where((x0 >= 0) & (x0 < w_g), x0, w_g)
+                        x1c = np.where((x0 + 1 >= 0) & (x0 + 1 < w_g), x0 + 1, w_g)
+                        pred = g_pad[ci, :, x0c] * (1.0 - fx)[:, None] + g_pad[ci, :, x1c] * fx[:, None]
+                        diff = pred.T - obs_alpha[:, k0:k1]
+                        costs.append(float((diff * diff).sum()))
+                pen_cache[pk] = costs
+            for ci, ch in enumerate(charset):
+                if n_forb > 0:
+                    nks = kmp[ks][ci]
+                    if nks == n_forb:
+                        continue
+                else:
+                    nks = 0
+                nss = ss + 1 if (n_sub > 0 and ss < n_sub and ch == subseq[ss]) else ss
+                nst = nss * nf + nks
+                np_x = pen + float(advances[ci])
+                nb = int(round(np_x * 2.0))
+                if nb > max_b:
+                    continue
+                nsse = sse + costs[ci]
+                prev = buckets[nb].get(nst)
+                if prev is None or nsse < prev[0]:
+                    buckets[nb][nst] = (nsse, np_x, txt + ch)
+
+    by_ss_exact: dict[int, list[tuple[float, str]]] = {}
+    full_pool: list[tuple[float, str, np.ndarray]] = []
+    seen_full: set[str] = set()
+    for ss, items in by_ss_raw.items():
+        if not items:
+            continue
+        items.sort(key=lambda t: t[0])
+        exact_list: list[tuple[float, str]] = []
+        seen_ss: set[str] = set()
+        for _, txt in items:
+            if txt in seen_ss:
+                continue
+            seen_ss.add(txt)
+            r, pred_a = _render_point_sample_rmse(
+                txt, obs_alpha, bx, by, sprites, advances, h_g, w_g, base_y, x_pad, charset, sx0, base_rel
+            )
+            exact_list.append((r, txt))
+            if (accept_any_subseq_state or ss == n_sub) and txt not in seen_full:
+                seen_full.add(txt)
+                full_pool.append((r, txt, pred_a))
+            if len(exact_list) >= top_k:
+                break
+        exact_list.sort(key=lambda t: t[0])
+        by_ss_exact[ss] = exact_list
+    full_pool.sort(key=lambda t: t[0])
+    return full_pool[:top_k], by_ss_exact
+
+
 def _default_proportional_fonts() -> list[Path]:
     from unmosaic.paths import FONTS_DIR, resolve_font
 
     cands: list[Path] = []
-    for fn in ("msyh.ttc", "arial.ttf", "segoeui.ttf", "consola.ttf"):
+    for fn in ("MiSans-Regular.otf", "msyh.ttc", "arial.ttf", "segoeui.ttf", "consola.ttf"):
         fp = FONTS_DIR / fn
         if fp.is_file():
             cands.append(fp)
@@ -827,7 +1060,7 @@ def _solve_proportional_stochastic(
     bx: float,
     by: float,
     font_path: Path,
-    size: int,
+    size: float,
     charset: str,
     sx0: float,
     base_rel: float,
@@ -837,9 +1070,14 @@ def _solve_proportional_stochastic(
     beam_width: int,
     margin: float,
     n_bins: int = 16,
+    no_hint: bool = False,
+    subseq: str = "",
+    not_substr: str = "",
 ) -> tuple[list[tuple[float, str]], float, list[PositionInfo], str, str, str]:
     """Proportional marginalized log-likelihood beam search across M independent frames."""
-    sprites, advances, h_g, w_g, base_y, x_pad = _render_proportional_sprites(font_path, size, charset)
+    sprites, advances, h_g, w_g, base_y, x_pad = _render_proportional_sprites(
+        font_path, size, charset, no_hint=no_hint
+    )
     n_rows, n_cols = obs_alphas[0].shape
     n_c = len(charset)
     mean_adv = float(np.mean(advances))
@@ -954,9 +1192,12 @@ def _solve_proportional_stochastic(
         excess_brc = ll_brc - ref_ll[None, :, : ll_brc.shape[2]]
         scored: list[tuple[float, int]] = []
         for idx, (s_cand, p_cand, c_done) in enumerate(cand_meta):
+            if not_substr and not_substr in s_cand:
+                continue
             norm_ll = float(excess_brc[idx, :, :c_done].sum()) / float(max(1, c_done - 1) * n_rows)
             lm_term = (lm_weight * lm.score_sequence(s_cand) / float(max(1, len(s_cand) * n_rows))) if lm is not None else 0.0
-            obj = norm_ll + lm_term
+            sub_bonus = 0.02 * float(_subseq_progress(subseq, s_cand)) if subseq else 0.0
+            obj = norm_ll + lm_term + sub_bonus
             scored.append((obj, idx))
         scored.sort(key=lambda t: t[0], reverse=True)
 
@@ -970,9 +1211,15 @@ def _solve_proportional_stochastic(
         beams = next_beams
 
     if not finished:
+        finished = [(obj, s) for obj, s, _, _ in beams if not (not_substr and not_substr in s)]
+    if not finished:
         finished = [(obj, s) for obj, s, _, _ in beams]
     # Exact full-grid rescore on unique surviving candidates
     uniq_texts = list(dict.fromkeys(s for _, s in sorted(finished, key=lambda t: t[0], reverse=True)[: max(16, beam_width)]))
+    if subseq:
+        sub_matches = [s for s in uniq_texts if _is_subseq(subseq, s)]
+        if sub_matches:
+            uniq_texts = sub_matches
     fin_imgs = np.full((len(uniq_texts), can_h, can_w), 255.0, dtype=np.float32)
     cmap = {ch: ci for ci, ch in enumerate(charset)}
     for ti, txt in enumerate(uniq_texts):
@@ -1035,7 +1282,7 @@ def solve_proportional_line(
     *,
     charset: str,
     font_paths: list[Path] | None = None,
-    size: int | None = None,
+    size: float | None = None,
     sizes: list[int] | None = None,
     calibration: dict[str, Any] | None = None,
     lang: str = "en",
@@ -1043,6 +1290,9 @@ def solve_proportional_line(
     beam_width: int = 32,
     margin: float = 0.0,
     min_gap: float = 0.5,
+    subseq: str = "",
+    not_substr: str = "",
+    accept_partial_subseq: bool = False,
 ) -> tuple[RegionResult, dict[str, Any]]:
     """Vectorized proportional-font decoder for deterministic point_sample or stochastic_point."""
     if not targets:
@@ -1057,81 +1307,176 @@ def solve_proportional_line(
     bx, by = float(spec.block_x), float(spec.block_y)
 
     use_box_cal = spec.kind == "stochastic_point" and len(obs_alphas) > 1
-    # Candidate fonts & sizes (narrow down immediately when sibling line provided calibration)
-    if calibration is not None:
-        cand_fonts = [Path(calibration["font_path"])]
-        cand_sizes = [int(calibration["size"])]
-        sx_grid = [round(float(calibration["sx0"]) + d, 1) for d in (-2.0, -1.0, 0.0, 1.0, 2.0)]
-        br_grid = [round(float(calibration["base_rel"]) + d, 1) for d in (-2.0, -1.0, 0.0, 1.0, 2.0)]
+    # Calibrate deterministic alignment against the frame average when M > 1 (converges to block mean)
+    cal_alpha = np.mean(obs_alphas, axis=0) if len(obs_alphas) > 1 else obs_alpha
+    coarse_bw = min(beam_width, 20) if obs_alpha.shape[1] > 16 else min(beam_width, 28)
+
+    # Build candidate (font_path, size, no_hint, sx_grid, br_grid) configurations
+    cfg_specs: list[tuple[Path, float, bool, list[float], list[float] | None]] = []
+    if calibration is not None and calibration.get("top_cals"):
+        for tc in calibration["top_cals"][:3]:
+            fp_tc = Path(tc["font_path"])
+            sz_tc = float(tc["size"])
+            nh_tc = bool(tc.get("no_hint", fp_tc.suffix.lower() == ".otf"))
+            sx_tc = float(tc["sx0"])
+            sx_g = [round(sx_tc + d, 1) for d in (-2.0, -1.0, 0.0, 1.0, 2.0) if sx_tc + d >= -2.0]
+            cfg_specs.append((fp_tc, sz_tc, nh_tc, sx_g, None))
+    elif calibration is not None:
+        fp_c = Path(calibration["font_path"])
+        sz_c = float(calibration["size"])
+        nh_c = bool(calibration.get("no_hint", fp_c.suffix.lower() == ".otf"))
+        sx_c = float(calibration["sx0"])
+        sx_g = [round(sx_c + d, 1) for d in (-2.0, -1.0, 0.0, 1.0, 2.0) if sx_c + d >= -2.0]
+        br_c = calibration.get("base_rel")
+        br_g = None if (br_c is None or calibration.get("free_baseline")) else [round(float(br_c) + d, 1) for d in (-2.0, -1.0, 0.0, 1.0, 2.0)]
+        cfg_specs.append((fp_c, sz_c, nh_c, sx_g, br_g))
     else:
         cand_fonts = list(font_paths) if font_paths else _default_proportional_fonts()
         if size is not None:
-            cand_sizes = [int(size)]
+            cand_sizes: list[float] = [float(size)]
         elif sizes is not None:
-            cand_sizes = [int(s) for s in sizes]
+            cand_sizes = [float(s) for s in sizes]
         else:
-            cand_sizes = [36, 40, 42, 44, 46]
-        sx_step = 2 if bx >= 10 else 2
+            cand_sizes = [38.0, 40.0, 42.0, 44.0, 46.0]
+        sx_step = 2
         if use_box_cal:
-            sx_grid = list(range(0, max(2, int(round(bx)) + 3), sx_step))
+            sx_g = [float(v) for v in range(0, max(2, int(round(bx)) + 3), sx_step)]
         else:
-            # Include up to ~0.55*em in case the first block sample lands in the right half of char 0
             sx_max = max(int(round(bx)), int(round(max(cand_sizes) * 0.55)))
-            sx_grid = list(range(0, max(2, sx_max), sx_step))
-        br_grid = None  # derived per size
+            sx_g = [float(v) for v in range(0, max(2, sx_max), sx_step)]
+        for fp in cand_fonts:
+            nh = fp.suffix.lower() == ".otf"
+            for sz in cand_sizes:
+                cfg_specs.append((fp, sz, nh, sx_g, None))
 
-    # Always run deterministic point-sample sweep first to calibrate (font, size, sx0, base_rel)
+    # Coarse sweep across candidate configs
     best_rmse = 999.0
+    first_fp, first_sz, first_nh, first_sx, _ = cfg_specs[0]
     best_cfg: dict[str, Any] = {
-        "font_path": str(cand_fonts[0]),
-        "size": cand_sizes[0],
-        "sx0": float(sx_grid[0]),
-        "base_rel": float(round(cand_sizes[0] * 0.72)),
+        "font_path": str(first_fp),
+        "size": int(first_sz) if first_sz.is_integer() else first_sz,
+        "no_hint": first_nh,
+        "sx0": float(first_sx[0]),
+        "base_rel": float(round(first_sz * 0.72)),
     }
     best_pool: list[tuple[float, str, np.ndarray]] = []
-    # Cap beam width during coarse sweep for speed; run fuller beam on winning config
-    coarse_bw = min(beam_width, 20) if obs_alpha.shape[1] > 16 else min(beam_width, 28)
+    ranked_cals: list[tuple[float, dict[str, Any]]] = []
 
-    # Calibrate deterministic alignment against the frame average when M > 1 (converges to block mean)
-    cal_alpha = np.mean(obs_alphas, axis=0) if len(obs_alphas) > 1 else obs_alpha
-    for fp in cand_fonts:
-        for sz in cand_sizes:
-            sprites, advances, h_g, w_g, base_y, x_pad = _render_proportional_sprites(fp, sz, charset)
-            cal_sprites = _box_mean_sprites(sprites, int(round(by)), int(round(bx))) if use_box_cal else sprites
-            cur_br = br_grid if br_grid is not None else list(range(max(8, int(sz * 0.42)), max(18, int(sz * 0.92)), 3))
-            for sx0 in sx_grid:
-                for base_rel in cur_br:
-                    pool = _beam_point_sample_cfg(
-                        cal_alpha, bx, by, cal_sprites, advances, h_g, w_g, base_y, x_pad, charset,
-                        float(sx0), float(base_rel), beam_width=coarse_bw, additive=use_box_cal,
-                    )
-                    if pool and pool[0][0] < best_rmse:
-                        best_rmse = pool[0][0]
-                        best_cfg = {"font_path": str(fp), "size": int(sz), "sx0": float(sx0), "base_rel": float(base_rel)}
-                        best_pool = pool
+    for fp, sz, nh, sx_grid, br_grid in cfg_specs:
+        sprites, advances, h_g, w_g, base_y, x_pad = _render_proportional_sprites(fp, sz, charset, no_hint=nh)
+        cal_sprites = _box_mean_sprites(sprites, int(round(by)), int(round(bx))) if use_box_cal else sprites
+        cur_br = br_grid if br_grid is not None else [float(v) for v in range(max(8, int(sz * 0.42)), max(18, int(sz * 0.92)), 3)]
+        cfg_best_rmse = 999.0
+        cfg_best_dict: dict[str, Any] | None = None
+        for sx0 in sx_grid:
+            for base_rel in cur_br:
+                pool = _beam_point_sample_cfg(
+                    cal_alpha, bx, by, cal_sprites, advances, h_g, w_g, base_y, x_pad, charset,
+                    float(sx0), float(base_rel), beam_width=coarse_bw, additive=use_box_cal,
+                )
+                if pool and pool[0][0] < cfg_best_rmse:
+                    cfg_best_rmse = pool[0][0]
+                    cfg_best_dict = {
+                        "font_path": str(fp),
+                        "size": int(sz) if sz.is_integer() else sz,
+                        "no_hint": nh,
+                        "sx0": float(sx0),
+                        "base_rel": float(base_rel),
+                    }
+                if pool and pool[0][0] < best_rmse:
+                    best_rmse = pool[0][0]
+                    best_cfg = dict(cfg_best_dict)  # type: ignore[arg-type]
+                    best_pool = pool
+        if cfg_best_dict is not None:
+            ranked_cals.append((cfg_best_rmse, cfg_best_dict))
 
-    # Fine 1px refinement around the winning configuration (snapshot center before mutating best_cfg)
+    # Build top-3 distinct (font, size, no_hint) entries for multi-line joint handoff
+    ranked_cals.sort(key=lambda t: t[0])
+    top_cals: list[dict[str, Any]] = []
+    seen_fs: set[tuple[str, float, bool]] = set()
+    for _, rc in ranked_cals:
+        k = (rc["font_path"], float(rc["size"]), bool(rc["no_hint"]))
+        if k not in seen_fs:
+            seen_fs.add(k)
+            top_cals.append(rc)
+        if len(top_cals) >= 3:
+            break
+
+    # Fine refinement around winning configuration (plus fractional size ±0.5 when size is auto)
     win_fp = Path(best_cfg["font_path"])
-    win_sz = int(best_cfg["size"])
+    win_sz = float(best_cfg["size"])
+    win_nh = bool(best_cfg.get("no_hint", win_fp.suffix.lower() == ".otf"))
     center_sx = float(best_cfg["sx0"])
     center_br = float(best_cfg["base_rel"])
     sx_limit = max(float(bx) + 2.0, center_sx + 4.0)
-    sprites, advances, h_g, w_g, base_y, x_pad = _render_proportional_sprites(win_fp, win_sz, charset)
-    win_cal_sprites = _box_mean_sprites(sprites, int(round(by)), int(round(bx))) if use_box_cal else sprites
-    for ds in (-1.0, 0.0, 1.0):
-        for db in (-1.0, 0.0, 1.0):
-            sx_t = center_sx + ds
-            br_t = center_br + db
-            if sx_t < -2.0 or sx_t >= sx_limit or br_t < 8.0:
-                continue
-            pool = _beam_point_sample_cfg(
-                cal_alpha, bx, by, win_cal_sprites, advances, h_g, w_g, base_y, x_pad, charset,
-                sx_t, br_t, beam_width=beam_width, additive=use_box_cal,
-            )
-            if pool and pool[0][0] < best_rmse:
-                best_rmse = pool[0][0]
-                best_cfg = {"font_path": str(win_fp), "size": win_sz, "sx0": float(sx_t), "base_rel": float(br_t)}
-                best_pool = pool
+
+    refine_sizes = [win_sz]
+    if size is None and not use_box_cal:
+        refine_sizes = [win_sz - 0.5, win_sz, win_sz + 0.5]
+    for r_sz in refine_sizes:
+        if r_sz < 12.0:
+            continue
+        sprites, advances, h_g, w_g, base_y, x_pad = _render_proportional_sprites(win_fp, r_sz, charset, no_hint=win_nh)
+        win_cal_sprites = _box_mean_sprites(sprites, int(round(by)), int(round(bx))) if use_box_cal else sprites
+        ds_list = (-1.0, 0.0, 1.0) if r_sz == win_sz else (0.0,)
+        db_list = (-1.0, -0.5, 0.0, 0.5, 1.0) if (r_sz == win_sz and not use_box_cal) else (-1.0, 0.0, 1.0)
+        for ds in ds_list:
+            for db in db_list:
+                sx_t = center_sx + ds
+                br_t = center_br + db
+                if sx_t < -2.0 or sx_t >= sx_limit or br_t < 8.0:
+                    continue
+                pool = _beam_point_sample_cfg(
+                    cal_alpha, bx, by, win_cal_sprites, advances, h_g, w_g, base_y, x_pad, charset,
+                    sx_t, br_t, beam_width=beam_width, additive=use_box_cal,
+                )
+                if pool and pool[0][0] < best_rmse:
+                    best_rmse = pool[0][0]
+                    best_cfg = {
+                        "font_path": str(win_fp),
+                        "size": int(r_sz) if float(r_sz).is_integer() else float(r_sz),
+                        "no_hint": win_nh,
+                        "sx0": float(sx_t),
+                        "base_rel": float(br_t),
+                    }
+                    best_pool = pool
+
+    # Quick unhinted check for non-OTF winning fonts on deterministic point_sample
+    if not use_box_cal and not win_nh:
+        sp_nh, adv_nh, hg_nh, wg_nh, by_nh, xp_nh = _render_proportional_sprites(
+            Path(best_cfg["font_path"]), float(best_cfg["size"]), charset, no_hint=True
+        )
+        nh_pool = _beam_point_sample_cfg(
+            cal_alpha, bx, by, sp_nh, adv_nh, hg_nh, wg_nh, by_nh, xp_nh, charset,
+            float(best_cfg["sx0"]), float(best_cfg["base_rel"]), beam_width=beam_width, additive=False,
+        )
+        if nh_pool and nh_pool[0][0] + 0.005 < best_rmse:
+            best_rmse = nh_pool[0][0]
+            best_cfg["no_hint"] = True
+            best_pool = nh_pool
+
+    best_cfg["top_cals"] = top_cals
+    if not use_box_cal:
+        # Run exact-float-pen bucketed DFA DP on the winning refined config
+        dp_fp = Path(best_cfg["font_path"])
+        dp_sz = float(best_cfg["size"])
+        dp_nh = bool(best_cfg["no_hint"])
+        dp_sx = float(best_cfg["sx0"])
+        dp_br = float(best_cfg["base_rel"])
+        dp_sp, dp_adv, dp_hg, dp_wg, dp_by, dp_xp = _render_proportional_sprites(dp_fp, dp_sz, charset, no_hint=dp_nh)
+        dp_pool, by_ss_exact = _dp_point_sample_dfa(
+            obs_alpha, bx, by, dp_sp, dp_adv, dp_hg, dp_wg, dp_by, dp_xp, charset, dp_sx, dp_br,
+            subseq=subseq, not_substr=not_substr, top_k=max(32, beam_width),
+            accept_any_subseq_state=accept_partial_subseq,
+        )
+        best_cfg["state_pools"] = by_ss_exact
+        has_constraint = bool(subseq or not_substr)
+        if dp_pool and (has_constraint or dp_pool[0][0] <= best_rmse + 1e-6):
+            best_pool = dp_pool
+            best_rmse = dp_pool[0][0]
+        elif has_constraint and not dp_pool:
+            best_pool = []
+            best_rmse = 999.0
 
     # Stochastic point-sample branch (or multi-frame)
     if spec.kind == "stochastic_point" or len(norm_targets) > 1:
@@ -1142,7 +1487,7 @@ def solve_proportional_line(
             bx,
             by,
             Path(best_cfg["font_path"]),
-            int(best_cfg["size"]),
+            float(best_cfg["size"]),
             charset,
             float(best_cfg["sx0"]),
             float(best_cfg["base_rel"]),
@@ -1150,6 +1495,9 @@ def solve_proportional_line(
             lm_weight=lm_weight,
             beam_width=min(beam_width, 24),
             margin=margin,
+            no_hint=bool(best_cfg.get("no_hint", False)),
+            subseq=subseq,
+            not_substr=not_substr,
         )
         cands = [
             CandidateResult(text=t, score=round(s, 4), engine="unmosaic.proportional_stochastic", is_log_lik=True)
@@ -1164,6 +1512,7 @@ def solve_proportional_line(
         notes = [
             f"font={Path(best_cfg['font_path']).name}",
             f"size={best_cfg['size']}",
+            f"no_hint={bool(best_cfg.get('no_hint', False))}",
             f"sx0={best_cfg['sx0']:.1f}",
             f"base_rel={best_cfg['base_rel']:.1f}",
             f"grid={obs_alpha.shape[0]}x{obs_alpha.shape[1]}",
@@ -1172,6 +1521,12 @@ def solve_proportional_line(
             f"frames={len(norm_targets)}",
             f"charset={len(charset)}",
         ]
+        if subseq:
+            notes.append(f"subseq={subseq}")
+            if not any(_is_subseq(subseq, t) for _, t in ranked):
+                notes.append("constraint_unsatisfied=true")
+        if not_substr:
+            notes.append(f"not_substr={not_substr}")
         return (
             RegionResult(
                 region_id=1,
@@ -1221,6 +1576,7 @@ def solve_proportional_line(
     notes = [
         f"font={Path(best_cfg['font_path']).name}",
         f"size={best_cfg['size']}",
+        f"no_hint={bool(best_cfg.get('no_hint', False))}",
         f"sx0={best_cfg['sx0']:.1f}",
         f"base_rel={best_cfg['base_rel']:.1f}",
         f"grid={obs_alpha.shape[0]}x{obs_alpha.shape[1]}",
@@ -1230,6 +1586,12 @@ def solve_proportional_line(
         f"alpha_rmse={best_rmse:.4f}",
         f"charset={len(charset)}",
     ]
+    if subseq:
+        notes.append(f"subseq={subseq}")
+    if not_substr:
+        notes.append(f"not_substr={not_substr}")
+    if (subseq or not_substr) and not best_pool:
+        notes.append("constraint_unsatisfied=true")
     return (
         RegionResult(
             region_id=1,

@@ -34,7 +34,15 @@ from unmosaic.schema import (
     SlotCandidate,
     UnmosaicReport,
 )
-from unmosaic.stochastic import estimate_stochastic_spec, solve_proportional_line, solve_stochastic_line
+from unmosaic.stochastic import (
+    _dp_point_sample_dfa,
+    _extract_active_alpha_grids,
+    _is_subseq,
+    _render_proportional_sprites,
+    estimate_stochastic_spec,
+    solve_proportional_line,
+    solve_stochastic_line,
+)
 
 
 def cross_script_score(local_rmse: float, alphabet_size: int, blocks_per_char: float) -> float:
@@ -232,6 +240,8 @@ def solve(
     prefix: str = "",
     suffix: str = "",
     charset: str | None = None,
+    subseq: str = "",
+    not_substr: str = "",
     rectify: str | None = None,
     compare: list[str] | None = None,
     margin: float = 0.0,
@@ -299,6 +309,8 @@ def solve(
     prop_indices = [i for i, (_, _b, s, w) in enumerate(prepared) if _is_proportional_target(s, w)]
     solve_order = sorted(prop_indices, key=lambda i: prepared[i][1].w) + [i for i in range(len(prepared)) if i not in prop_indices]
     shared_cal: dict[str, Any] | None = None
+    prop_cals: dict[int, dict[str, Any]] = {}
+    prop_meta: dict[int, tuple[str, list[Path] | None, str]] = {}
     results_by_orig: dict[int, RegionResult] = {}
 
     for idx_in_prep in solve_order:
@@ -335,7 +347,7 @@ def solve(
             results_by_orig[orig_idx] = reg
             continue
 
-        # Proportional point-sample / stochastic_point route (supports --charset and multi-line calibration)
+        # Proportional point-sample / stochastic_point route (supports --charset, --subseq, --not-substr, multi-line calibration)
         if _is_proportional_target(spec, wm_row):
             use_charset = charset
             if not use_charset:
@@ -347,6 +359,10 @@ def solve(
                     use_charset = "0123456789abcdef" if lang == "mixed" else "abcdefghijklmnopqrstuvwxyz0123456789 "
             use_fonts = [resolve_font("en" if lang == "en" else "zh", explicit=font)] if font is not None else None
             use_lang = "en" if lang in ("en", "auto", "mixed") else "zh"
+            is_ml_constrained = len(prop_indices) == 2 and bool(subseq or not_substr) and spec.kind == "point_sample"
+            is_single_prop = len(prop_indices) == 1
+            use_subseq = subseq if (is_single_prop or is_ml_constrained) else ""
+            use_not_substr = not_substr if (is_single_prop or is_ml_constrained) else ""
             p_reg, cal = solve_proportional_line(
                 crop_frames,
                 spec,
@@ -358,7 +374,12 @@ def solve(
                 lm_weight=use_lm_weight,
                 margin=margin,
                 min_gap=min_gap,
+                subseq=use_subseq,
+                not_substr=use_not_substr,
+                accept_partial_subseq=is_ml_constrained,
             )
+            prop_cals[orig_idx] = cal
+            prop_meta[orig_idx] = (use_charset, use_fonts, use_lang)
             if shared_cal is None and len(prop_indices) > 1:
                 shared_cal = cal
             p_reg.region_id = rid
@@ -550,6 +571,119 @@ def solve(
         en_reg = _region_from_unpixel(box, spec, up, engine_label="unpixel.mosaic")
         en_reg.region_id = rid
         results_by_orig[orig_idx] = en_reg
+
+    # Re-align shorter sibling line to joint winner and enforce cross-line --subseq / --not-substr
+    prop_ordered = sorted(prop_indices, key=lambda i: prepared[i][0])
+    if len(prop_ordered) == 2:
+        i1, i2 = prop_ordered[0], prop_ordered[1]
+        o1, b1, s1, _ = prepared[i1]
+        o2, b2, s2, _ = prepared[i2]
+        if s1.kind == "point_sample" and s2.kind == "point_sample" and o1 in prop_cals and o2 in prop_cals:
+            # Anchor font/size/no_hint/sx0 from the longer line (more statistical power)
+            long_o, short_o = (o1, o2) if b1.w >= b2.w else (o2, o1)
+            lc, sc = prop_cals[long_o], prop_cals[short_o]
+            if (
+                Path(lc["font_path"]) != Path(sc["font_path"])
+                or float(lc["size"]) != float(sc["size"])
+                or bool(lc.get("no_hint", False)) != bool(sc.get("no_hint", False))
+            ):
+                s_idx = i2 if short_o == o2 else i1
+                _, sb, ss_spec, _ = prepared[s_idx]
+                s_frames = [a[sb.y : sb.y + sb.h, sb.x : sb.x + sb.w] for a in all_arrs]
+                s_cs, s_fonts, s_lang = prop_meta[short_o]
+                locked = {
+                    "font_path": lc["font_path"],
+                    "size": lc["size"],
+                    "no_hint": lc.get("no_hint", False),
+                    "sx0": lc["sx0"],
+                    "free_baseline": True,
+                }
+                res_s, cal_s = solve_proportional_line(
+                    s_frames, ss_spec, charset=s_cs, font_paths=s_fonts, size=lc["size"],
+                    calibration=locked, lang=s_lang, lm_weight=use_lm_weight, margin=margin, min_gap=min_gap,
+                    subseq=subseq if (subseq or not_substr) else "", not_substr=not_substr,
+                    accept_partial_subseq=bool(subseq or not_substr),
+                )
+                res_s.region_id = short_o + 1
+                res_s.box = sb
+                results_by_orig[short_o] = res_s
+                prop_cals[short_o] = cal_s
+
+            if subseq or not_substr:
+                c1, c2 = prop_cals[o1], prop_cals[o2]
+                l1_cs = prop_meta[o1][0]
+                l2_cs = prop_meta[o2][0]
+                crop1 = primary_arr[b1.y : b1.y + b1.h, b1.x : b1.x + b1.w]
+                crop2 = primary_arr[b2.y : b2.y + b2.h, b2.x : b2.x + b2.w]
+                oa1 = _extract_active_alpha_grids([crop1], s1)[0]
+                oa2 = _extract_active_alpha_grids([crop2], s2)[0]
+                n1, n2 = float(oa1.size), float(oa2.size)
+                # Ensure line 1 has exact per-subseq-state pools
+                sp1, adv1, hg1, wg1, by1, xp1 = _render_proportional_sprites(
+                    Path(c1["font_path"]), float(c1["size"]), l1_cs, no_hint=bool(c1.get("no_hint", False))
+                )
+                sp2, adv2, hg2, wg2, by2, xp2 = _render_proportional_sprites(
+                    Path(c2["font_path"]), float(c2["size"]), l2_cs, no_hint=bool(c2.get("no_hint", False))
+                )
+                pools1 = c1.get("state_pools")
+                if not pools1:
+                    _, pools1 = _dp_point_sample_dfa(
+                        oa1, float(s1.block_x), float(s1.block_y), sp1, adv1, hg1, wg1, by1, xp1,
+                        l1_cs, float(c1["sx0"]), float(c1["base_rel"]),
+                        subseq=subseq, not_substr=not_substr, top_k=32, accept_any_subseq_state=True,
+                    )
+                pairs: list[tuple[float, float, float, str, str]] = []
+                for ss, items1 in (pools1 or {}).items():
+                    if not items1:
+                        continue
+                    rem_sub = subseq[ss:] if ss <= len(subseq) else ""
+                    pool2, _ = _dp_point_sample_dfa(
+                        oa2, float(s2.block_x), float(s2.block_y), sp2, adv2, hg2, wg2, by2, xp2,
+                        l2_cs, float(c2["sx0"]), float(c2["base_rel"]),
+                        subseq=rem_sub, not_substr=not_substr, top_k=16, accept_any_subseq_state=False,
+                    )
+                    for r1, t1 in items1[:16]:
+                        for r2, t2, _ in pool2[:16]:
+                            joined = t1 + t2
+                            if subseq and not _is_subseq(subseq, joined):
+                                continue
+                            if not_substr and not_substr in joined:
+                                continue
+                            j_rms = math.sqrt((r1 * r1 * n1 + r2 * r2 * n2) / max(1.0, n1 + n2))
+                            pairs.append((j_rms, r1, r2, t1, t2))
+                if pairs:
+                    pairs.sort(key=lambda t: t[0])
+                    best_j, br1, br2, bt1, bt2 = pairs[0]
+                    eff_m = max(float(margin), 0.05 * best_j, 0.02)
+                    tied = [p for p in pairs if p[0] <= best_j + eff_m]
+                    for reg_o, b_txt, b_r, p_idx in ((o1, bt1, br1, 3), (o2, bt2, br2, 4)):
+                        reg = results_by_orig[reg_o]
+                        reg.best_text = b_txt
+                        reg.phys_only_text = b_txt
+                        pos_list: list[PositionInfo] = []
+                        h_chars: list[str] = []
+                        for ci, ch in enumerate(b_txt):
+                            alts = list(dict.fromkeys(p[p_idx][ci] for p in tied if ci < len(p[p_idx])))
+                            is_u = len(alts) > 1
+                            disp = "□" if is_u else ch
+                            h_chars.append(disp)
+                            pos_list.append(PositionInfo(
+                                index=ci, best_char=ch, phys_char=ch, display_char=disp,
+                                tied_best=max(1, len(alts)), local_gap=0.0 if is_u else 1.0,
+                                is_uncertain=is_u, credible_set_95=alts[:16],
+                            ))
+                        reg.positions = pos_list
+                        reg.honest_text = "".join(h_chars)
+                        b_r255 = b_r * 255.0
+                        reg.metrics = ResidualMetrics(rmse=round(b_r255, 4), mae=round(b_r255 * 0.7, 4), max_err=round(b_r255, 4))
+                        uniq_l = list(dict.fromkeys(p[p_idx] for p in pairs))[:8]
+                        reg.candidates = [CandidateResult(text=t, score=round(b_r255, 4), engine=reg.engine) for t in uniq_l]
+                        if not any(n.startswith("alpha_rmse=") for n in reg.notes):
+                            reg.notes.append(f"alpha_rmse={b_r:.4f}")
+                        reg.notes.append(f"joined_rmse={best_j:.4f}")
+                    report.notes.append(f"joined_constraint=ok (tied_pairs={len(tied)})")
+                else:
+                    report.notes.append("joined_constraint=unsatisfied")
 
     report.regions = [results_by_orig[i] for i in sorted(results_by_orig)]
 

@@ -23,6 +23,7 @@ D:\unmosaic\.venv\Scripts\unmosaic.exe detect "截图.png" --format json
 # 统一解码（支持确定性马赛克 / 高斯模糊 / 随机扰动 / 多帧）
 D:\unmosaic\.venv\Scripts\unmosaic.exe solve "截图.png" --lang auto --mode auto --format json
 D:\unmosaic\.venv\Scripts\unmosaic.exe solve "hex气泡.png" --charset 0123456789abcdef --format json
+D:\unmosaic\.venv\Scripts\unmosaic.exe solve "hex气泡.png" --charset 0123456789abcdef --subseq 01f4 --not-substr 01f4 --format text
 D:\unmosaic\.venv\Scripts\unmosaic.exe solve frame1.png --frame frame2.png --frame frame3.png --mode stochastic_point --lang zh
 
 # 物理重打码核对竞争读法并导出红框差异图

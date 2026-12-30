@@ -123,6 +123,8 @@ def _build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--advance", type=float, default=None)
     ps.add_argument("--alphabet", default="common")
     ps.add_argument("--charset", default=None, help="Explicit character set for proportional/unpixel solving, e.g. 0123456789abcdef.")
+    ps.add_argument("--subseq", default="", help="Require decoded text to contain this subsequence.")
+    ps.add_argument("--not-substr", default="", help="Forbid decoded text from containing this contiguous substring.")
     ps.add_argument("--extra", default="")
     ps.add_argument("--prefix", default="")
     ps.add_argument("--suffix", default="")
@@ -259,6 +261,8 @@ def main(argv: list[str] | None = None) -> int:
             prefix=args.prefix,
             suffix=args.suffix,
             charset=args.charset,
+            subseq=args.subseq,
+            not_substr=args.not_substr,
             rectify=args.rectify,
             compare=args.compare or None,
             margin=args.margin,
