@@ -122,6 +122,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--baseline", type=float, default=None)
     ps.add_argument("--advance", type=float, default=None)
     ps.add_argument("--alphabet", default="common")
+    ps.add_argument("--charset", default=None, help="Explicit character set for proportional/unpixel solving, e.g. 0123456789abcdef.")
     ps.add_argument("--extra", default="")
     ps.add_argument("--prefix", default="")
     ps.add_argument("--suffix", default="")
@@ -129,7 +130,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--compare", action="append", default=[])
     ps.add_argument("--margin", type=float, default=0.0)
     ps.add_argument("--min-gap", type=float, default=0.5)
-    ps.add_argument("--lm-weight", type=float, default=0.2)
+    ps.add_argument("--lm-weight", type=float, default=None, help="Language prior weight (auto: 0.0 for hex/digits, 0.2 otherwise).")
     ps.add_argument("--scan-all", action="store_true")
     ps.add_argument("--backend", choices=("freetype", "directwrite", "pillow"), default="freetype")
     ps.add_argument("--diff", type=Path, default=None)
@@ -257,6 +258,7 @@ def main(argv: list[str] | None = None) -> int:
             extra_chars=args.extra,
             prefix=args.prefix,
             suffix=args.suffix,
+            charset=args.charset,
             rectify=args.rectify,
             compare=args.compare or None,
             margin=args.margin,
