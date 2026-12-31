@@ -708,6 +708,7 @@ def solve_proportional_lattice(
     bx, by = (4.0, 4.0) if spec.kind == "pixel_scatter" else (float(spec.block_x), float(spec.block_y))
 
     is_mean_pert = spec.kind == "jittered_mean"
+    use_box_mean = spec.kind in ("mean_srgb", "mean_linear", "jittered_mean")
     is_gmm_spec = (
         (spec.kind == "stochastic_point" and 0.0 < float(spec.jitter_radius) < min(bx, by) * 0.5)
         or spec.kind in ("jittered_mean", "pixel_scatter")
@@ -801,7 +802,7 @@ def solve_proportional_lattice(
         if hit is not None:
             return hit
         bm = None
-        if is_mean_pert:
+        if use_box_mean:
             bh_p = max(1, int(round(bo_p if abs(bo_p - bx) > 1e-4 else by)))
             bw_p = max(1, int(round(bo_p)))
             bm = (bh_p, bw_p)
@@ -1071,7 +1072,7 @@ def solve_proportional_lattice(
     if model == MODEL_EXACT and calibration is None:
         cur_rmse = _metric_from_cost(best_cost, MODEL_EXACT, n_pix)
         if cur_rmse > 0.008:
-            bm = (max(1, int(round(win_bo))), max(1, int(round(win_bo)))) if is_mean_pert else None
+            bm = (max(1, int(round(win_bo if abs(win_bo - bx) > 1e-4 else by))), max(1, int(round(win_bo)))) if use_box_mean else None
             win_rp, win_backend, r_sx, r_br, r_rmse = refine_render_params(
                 obs_stack, win_g, win_fp, float(best_cfg["size"]), charset,
                 int(round(best_cfg["sx0"])), int(round(best_cfg["base_rel"])),
@@ -1138,11 +1139,11 @@ def solve_proportional_lattice(
 
     best_cfg["state_pools"] = state_pools
     best_cfg["model"] = model
+    best_cfg["is_mean"] = bool(use_box_mean)
     if model != MODEL_EXACT:
         best_cfg["pert_r"] = int(pert_r)
         best_cfg["sigma_alpha"] = float(sigma_obs)
         best_cfg["sigma_pos"] = float(sigma_pos)
-        best_cfg["is_mean"] = bool(is_mean_pert)
 
     # Sort pool by raw physical cost for phys_only_text and hard-gated rescoring
     pool_items.sort(key=lambda t: t[1])
@@ -1162,6 +1163,10 @@ def solve_proportional_lattice(
         f"obs_bits={obs_bits:.1f}b/{n_active}blk",
         f"charset={len(charset)}",
     ]
+    if use_box_mean:
+        bm_h = max(1, int(round(win_bo if abs(win_bo - bx) > 1e-4 else by)))
+        bm_w = max(1, int(round(win_bo)))
+        notes.append(f"box_mean={bm_w}x{bm_h}")
     if win_rp != RenderParams():
         notes.append(f"render_params=emb:{win_rp.embolden:.2f},gam:{win_rp.gamma:.2f},dx:{win_rp.subpixel_dx:.2f},dy:{win_rp.subpixel_dy:.2f}")
     if model == MODEL_CONTINUOUS_PSF and pool_items:
@@ -1346,10 +1351,11 @@ def _decode_mixed_candidate(
     rescorer: SentenceRescorer,
     phys_gate: float | None,
     n_active: int,
+    box_mean: tuple[int, int] | None = None,
 ) -> tuple[list[dict[str, Any]], str, float, np.ndarray, np.ndarray, int, int, int, int, str] | None:
     mixed_cs = build_mixed_charset("mixed", top_n_cjk=1500)
     sp, adv, g2, hg, wg, by_g, xp_g = render_sprite_bank(
-        font_path, float(size), mixed_cs, no_hint=no_hint, backend=backend, params=rp, compute_grad2=(model == MODEL_CONTINUOUS_PSF)
+        font_path, float(size), mixed_cs, no_hint=no_hint, backend=backend, params=rp, box_mean=box_mean, compute_grad2=(model == MODEL_CONTINUOUS_PSF)
     )
     cand_ids = build_col_shortlist(
         obs_stack[0], grid.xs_rel, grid.ys_rel, sp, adv, by_g, xp_g, mixed_cs, sx0, br, pert_r=pert_r, m_cjk=64, m_ascii=48
@@ -1457,9 +1463,18 @@ def solve_cjk_or_mixed_lattice(
         if len(p) == 2 and p[0] in c_to_i and p[1] in c_to_i
     }
     use_grad2 = model == MODEL_CONTINUOUS_PSF
+    use_box_mean = spec.kind in ("mean_srgb", "mean_linear", "jittered_mean")
     use_rescorer = rescorer if rescorer is not None else build_rescorer(lm_weight=lm_weight)
     pen_n = 0.8 if model != MODEL_EXACT else 0.015
     native_ok = has_native_core()
+
+    def _bm_for_grid(g_ref: NativeGrid) -> tuple[int, int] | None:
+        if not use_box_mean:
+            return None
+        step_n = _grid_step(g_ref, bx)
+        bh_n = max(1, int(round(float(spec.block_y) if abs(step_n - bx) <= 1e-4 else step_n)))
+        bw_n = max(1, int(round(step_n)))
+        return (bh_n, bw_n)
 
     if calibration is not None:
         cand_fonts = [Path(calibration["font_path"])]
@@ -1498,9 +1513,10 @@ def solve_cjk_or_mixed_lattice(
             nh_s1 = bool(calibration["no_hint"]) if calibration is not None else (fp.suffix.lower() == ".otf")
             rp_s1 = calibration.get("render_params", RenderParams()) if (calibration and calibration.get("render_params")) else RenderParams()
             bk_s1 = str(calibration.get("backend", "freetype")) if calibration else "freetype"
+            bm_s1 = _bm_for_grid(g_cur)
             for sz in cand_sizes:
                 sp_s, adv_s, g2_s, hg_s, wg_s, by_s, xp_s = render_sprite_bank(
-                    fp, float(sz), s1_chars, no_hint=nh_s1, backend=bk_s1, params=rp_s1, compute_grad2=use_grad2
+                    fp, float(sz), s1_chars, no_hint=nh_s1, backend=bk_s1, params=rp_s1, box_mean=bm_s1, compute_grad2=use_grad2
                 )
                 adv = float(np.median(adv_s[: min(50, len(adv_s))]))
                 c_est = max(1, int(round(active_span / max(1.0, adv))))
@@ -1559,8 +1575,9 @@ def solve_cjk_or_mixed_lattice(
                 if key_s2 in seen_s2:
                     continue
                 seen_s2.add(key_s2)
+                bm_s2 = _bm_for_grid(g_cur)
                 sp_f, adv_f, g2_f, _, _, by_f, xp_f = render_sprite_bank(
-                    fp, float(r_sz), charset, no_hint=nh, backend=bk_c, params=rp_c, compute_grad2=use_grad2
+                    fp, float(r_sz), charset, no_hint=nh, backend=bk_c, params=rp_c, box_mean=bm_s2, compute_grad2=use_grad2
                 )
                 adv = float(np.median(adv_f[: min(50, len(adv_f))]))
                 n_opts = [int(count)] if count is not None else sorted({max(1, n_ch_c - 1), n_ch_c, n_ch_c + 1})
@@ -1587,20 +1604,22 @@ def solve_cjk_or_mixed_lattice(
     win_fp, win_sz, win_nh, win_g, win_sx0, win_br, win_n, win_adv, win_obs_st, _, win_rp, win_backend = best_tuple
     n_pix = max(1, int(win_obs_st[0].size))
 
+    win_bm = _bm_for_grid(win_g)
+
     # Optional RenderParams + DirectWrite refinement on exact CJK fit when rmse > 0.008
     if model == MODEL_EXACT and calibration is None:
         raw_rmse = math.sqrt(max(0.0, best_cfg_score - pen_n * win_n) / n_pix)
         if raw_rmse > 0.008:
             rp_r, bk_r, sx_r, br_r, r_rmse = refine_render_params(
                 win_obs_st, win_g, win_fp, float(win_sz), charset, win_sx0, win_br,
-                no_hint=win_nh, best_rmse=raw_rmse, is_cjk=True, n_chars=win_n, adv_override=win_adv,
+                no_hint=win_nh, best_rmse=raw_rmse, is_cjk=True, n_chars=win_n, adv_override=win_adv, box_mean=win_bm,
             )
             if r_rmse + 0.001 < raw_rmse:
                 win_rp, win_backend, win_sx0, win_br = rp_r, bk_r, sx_r, br_r
 
     # Final slot cost matrix via Rust cjk_slot_batch(return_matrix=True)
     sp_w, adv_w, g2_w, hg_w, wg_w, by_w, xp_w = render_sprite_bank(
-        win_fp, float(win_sz), charset, no_hint=win_nh, backend=win_backend, params=win_rp, compute_grad2=use_grad2
+        win_fp, float(win_sz), charset, no_hint=win_nh, backend=win_backend, params=win_rp, box_mean=win_bm, compute_grad2=use_grad2
     )
     win_adv = float(np.median(adv_w[: min(50, len(adv_w))]))
     _, slot_mat, win_unc = cjk_slot_batch(
@@ -1635,6 +1654,8 @@ def solve_cjk_or_mixed_lattice(
         f"n_chars={win_n}",
         f"charset={len(charset)}",
     ]
+    if win_bm is not None:
+        notes.append(f"box_mean={win_bm[1]}x{win_bm[0]}")
     if win_rp != RenderParams():
         notes.append(f"render_params=emb:{win_rp.embolden:.2f},gam:{win_rp.gamma:.2f},dx:{win_rp.subpixel_dx:.2f},dy:{win_rp.subpixel_dy:.2f}")
 
@@ -1662,6 +1683,7 @@ def solve_cjk_or_mixed_lattice(
             win_obs_st, win_g, win_fp, win_sz, win_nh, win_rp, win_backend, win_sx0, win_br,
             model=model, pert_r=use_pert_r, sigma_obs=sigma_obs, sigma_pos=sigma_pos,
             lm_weight=lm_weight, rescorer=use_rescorer, phys_gate=phys_gate, n_active=n_active,
+            box_mean=win_bm,
         )
         if m_res is not None:
             m_ranked, m_honest, m_phys, sp_m, adv_m, hg_m, wg_m, by_m, xp_m, mixed_cs = m_res

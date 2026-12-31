@@ -96,6 +96,19 @@ def _font_family_from_path(font_path: Path) -> str:
     return directwrite_family_exact(font_path) or "Microsoft YaHei"
 
 
+def _ft_bitmap_to_u8(glyph: Any) -> np.ndarray | None:
+    """Read a FreeType glyph bitmap as contiguous (rows, width) uint8 [0, 255], unpacking 1-bit MONO."""
+    raw_b = glyph._FT_GlyphSlot.contents.bitmap
+    if raw_b.rows <= 0 or raw_b.width <= 0 or not raw_b.buffer:
+        return None
+    raw = np.ctypeslib.as_array(raw_b.buffer, shape=(raw_b.rows, abs(raw_b.pitch)))
+    if raw_b.pitch < 0:
+        raw = raw[::-1]
+    if raw_b.pixel_mode == ft.FT_PIXEL_MODE_MONO:
+        return (np.unpackbits(raw, axis=1)[:, : raw_b.width] * 255).astype(np.uint8)
+    return np.ascontiguousarray(raw[:, : raw_b.width], dtype=np.uint8)
+
+
 def _box_mean_2d(sprites: np.ndarray, bh: int, bw: int) -> np.ndarray:
     """2D box-average each sprite over a (bh, bw) window matching cell_boxes alignment."""
     bh, bw = max(1, int(bh)), max(1, int(bw))
@@ -196,7 +209,7 @@ def render_sprite_bank(
         if p.subpixel_dx != 0.0 or p.subpixel_dy != 0.0:
             delta = ft.Vector(int(round(p.subpixel_dx * 64.0)), int(round(-p.subpixel_dy * 64.0)))
             FT_Set_Transform(face._FT_Face, None, ctypes.byref(delta))
-        base_flags = ft.FT_LOAD_NO_HINTING if no_hint else ft.FT_LOAD_TARGET_NORMAL
+        base_flags = (ft.FT_LOAD_NO_HINTING if no_hint else ft.FT_LOAD_TARGET_NORMAL) | ft.FT_LOAD_NO_BITMAP
         use_embolden = p.embolden > 1e-6
         emb_strength = int(round(float(p.embolden) * 64.0))
         for idx, ch in enumerate(charset):
@@ -208,20 +221,18 @@ def render_sprite_bank(
             else:
                 face.load_char(ch, ft.FT_LOAD_RENDER | base_flags)
             g = face.glyph
-            raw_b = g._FT_GlyphSlot.contents.bitmap
             adv = (float(g.linearHoriAdvance) / 65536.0) if no_hint else (float(g.advance.x) / 64.0)
             advances[idx] = max(1.0, adv)
-            if raw_b.rows > 0 and raw_b.width > 0 and raw_b.buffer:
-                arr_u8 = np.ctypeslib.as_array(raw_b.buffer, shape=(raw_b.rows, abs(raw_b.pitch)))[:, : raw_b.width]
-                if raw_b.pitch < 0:
-                    arr_u8 = arr_u8[::-1]
-                buf = arr_u8.astype(np.float32) * (1.0 / 255.0)
+            buf_u8 = _ft_bitmap_to_u8(g)
+            if buf_u8 is not None:
+                bh, bw = buf_u8.shape
+                buf = buf_u8.astype(np.float32) * (1.0 / 255.0)
                 gx0 = int(round(x_pad + g.bitmap_left))
                 gy0 = int(round(base_y - g.bitmap_top))
                 sx0, sy0 = max(0, -gx0), max(0, -gy0)
                 dx0, dy0 = max(0, gx0), max(0, gy0)
-                cw = min(raw_b.width - sx0, w_g - dx0)
-                ch_h = min(raw_b.rows - sy0, h_g - dy0)
+                cw = min(bw - sx0, w_g - dx0)
+                ch_h = min(bh - sy0, h_g - dy0)
                 if cw > 0 and ch_h > 0:
                     sprites[idx, dy0 : dy0 + ch_h, dx0 : dx0 + cw] = buf[sy0 : sy0 + ch_h, sx0 : sx0 + cw]
     else:
@@ -264,17 +275,18 @@ def _render_freetype_line(
     face.set_pixel_sizes(0, int(size))
     pen_x = float(x)
     for ch in text:
-        face.load_char(ch, ft.FT_LOAD_RENDER | ft.FT_LOAD_TARGET_NORMAL)
+        face.load_char(ch, ft.FT_LOAD_RENDER | ft.FT_LOAD_TARGET_NORMAL | ft.FT_LOAD_NO_BITMAP)
         glyph = face.glyph
-        bmp = glyph.bitmap
-        if bmp.rows > 0 and bmp.width > 0:
-            buf = np.array(bmp.buffer, dtype=np.float32).reshape(bmp.rows, bmp.pitch)[:, : bmp.width] / 255.0
+        buf_u8 = _ft_bitmap_to_u8(glyph)
+        if buf_u8 is not None:
+            bh, bw = buf_u8.shape
+            buf = buf_u8.astype(np.float32) * (1.0 / 255.0)
             gx = int(round(pen_x + glyph.bitmap_left))
             gy = int(round(baseline - glyph.bitmap_top))
             sx0, sy0 = max(0, -gx), max(0, -gy)
             dx0, dy0 = max(0, gx), max(0, gy)
-            cw = min(bmp.width - sx0, width - dx0)
-            ch_h = min(bmp.rows - sy0, height - dy0)
+            cw = min(bw - sx0, width - dx0)
+            ch_h = min(bh - sy0, height - dy0)
             if cw > 0 and ch_h > 0:
                 canvas[dy0 : dy0 + ch_h, dx0 : dx0 + cw] = np.maximum(
                     canvas[dy0 : dy0 + ch_h, dx0 : dx0 + cw],
@@ -419,18 +431,18 @@ def build_glyph_bank(
         for ch in chars:
             if ch != " " and not face.get_char_index(ord(ch)):
                 continue
-            face.load_char(ch, ft.FT_LOAD_RENDER | ft.FT_LOAD_TARGET_NORMAL)
+            face.load_char(ch, ft.FT_LOAD_RENDER | ft.FT_LOAD_TARGET_NORMAL | ft.FT_LOAD_NO_BITMAP)
             glyph = face.glyph
-            bmp = glyph.bitmap
             mask = np.zeros((cell_h, cell_w), dtype=np.uint8)
-            if bmp.rows > 0 and bmp.width > 0:
-                buf = np.array(bmp.buffer, dtype=np.uint8).reshape(bmp.rows, bmp.pitch)[:, : bmp.width]
+            buf = _ft_bitmap_to_u8(glyph)
+            if buf is not None:
+                bh, bw = buf.shape
                 gx = int(round(x_off + glyph.bitmap_left))
                 gy = int(round(baseline - glyph.bitmap_top))
                 sx0, sy0 = max(0, -gx), max(0, -gy)
                 dx0, dy0 = max(0, gx), max(0, gy)
-                cw = min(bmp.width - sx0, cell_w - dx0)
-                ch_h = min(bmp.rows - sy0, cell_h - dy0)
+                cw = min(bw - sx0, cell_w - dx0)
+                ch_h = min(bh - sy0, cell_h - dy0)
                 if cw > 0 and ch_h > 0:
                     mask[dy0 : dy0 + ch_h, dx0 : dx0 + cw] = buf[sy0 : sy0 + ch_h, sx0 : sx0 + cw]
             kept_chars.append(ch)

@@ -320,6 +320,8 @@ def _solve_impl(
             return False
         if s.kind in ("point_sample", "stochastic_point"):
             return bool(charset) or lang in ("en", "mixed", "auto", "zh")
+        if s.kind in ("mean_srgb", "mean_linear"):
+            return bool(wm_row.get("bubble_cropped")) or lang in ("zh", "mixed") or bool(subseq or not_substr)
         return bool(charset) and s.kind in ("jittered_mean", "pixel_scatter")
 
     prop_indices = [i for i, (_, _b, s, w) in enumerate(prepared) if _is_proportional_target(s, w)]
@@ -364,7 +366,7 @@ def _solve_impl(
             margin=margin, calibration=cal_z, allow_mixed=allow_mixed,
             likelihood_model=init_m, rescorer=rescorer, phys_gate=phys_gate,
         )
-        if not en_det_lock and mode == "auto" and spec_z.kind == "point_sample" and init_m == MODEL_EXACT and (zh_reg.metrics.rmse / 255.0) > 0.015:
+        if not en_det_lock and mode == "auto" and spec_z.kind in ("point_sample", "mean_srgb", "mean_linear") and init_m == MODEL_EXACT and (zh_reg.metrics.rmse / 255.0) > 0.015:
             # Rung 3: continuous_psf
             zh_psf, psf_meta = solve_cjk_or_mixed_lattice(
                 rgb_crops, spec_z, font_paths=[Path(zh_meta["font_path"])], size=size, lm_weight=zh_lm_w,
@@ -421,7 +423,7 @@ def _solve_impl(
 
         if _is_proportional_target(spec, wm_row):
             rgb_crop_frames = [rgb[box.y : box.y + box.h, box.x : box.x + box.w] for rgb in all_rgb]
-            if charset is None and advance is None and count is None and spec.kind in ("point_sample", "stochastic_point"):
+            if charset is None and advance is None and count is None and spec.kind in ("point_sample", "stochastic_point", "mean_srgb", "mean_linear"):
                 use_zh_fonts = None
                 if font is not None:
                     zc = resolve_font("zh", explicit=font)
@@ -464,7 +466,7 @@ def _solve_impl(
                         lang="en", lm_weight=use_lm_weight, margin=margin, min_gap=min_gap,
                         rescorer=rescorer, phys_gate=phys_gate,
                     )
-                    if mode == "auto" and spec.kind == "point_sample" and (en_reg.metrics.rmse / 255.0) > 0.015:
+                    if mode == "auto" and spec.kind in ("point_sample", "mean_srgb", "mean_linear") and (en_reg.metrics.rmse / 255.0) > 0.015:
                         e_top = list(dict.fromkeys(
                             Path(fp_s).resolve()
                             for fp_s in [en_cal.get("font_path"), *[tc.get("font_path") for tc in (en_cal.get("top_cals") or [])]]
@@ -661,11 +663,42 @@ def _solve_impl(
                 tmp_path = Path(tf.name)
             try:
                 Image.fromarray(norm_crop).save(tmp_path)
-                up = run_unpixel(tmp_path, redaction="mosaic", font=font, font_size=size, block_size=use_bs, charset=charset, prefix=prefix or None, auto=(block is None and spec.block_x < 2))
+                up = run_unpixel(tmp_path, redaction="mosaic", font=font, font_size=size, block_size=use_bs, charset=charset, prefix=prefix or None, auto=(block is None and spec.block_x < 2), timeout=25.0)
             finally:
                 tmp_path.unlink(missing_ok=True)
         else:
-            up = run_unpixel(primary, redaction="mosaic", font=font, font_size=size, block_size=use_bs, charset=charset, prefix=prefix or None, frames=extra_frames or None, auto=(block is None and spec.block_x < 2))
+            up = run_unpixel(primary, redaction="mosaic", font=font, font_size=size, block_size=use_bs, charset=charset, prefix=prefix or None, frames=extra_frames or None, auto=(block is None and spec.block_x < 2), timeout=25.0)
+        if not up.get("ok") or not str(up.get("best_guess", "")).strip():
+            rgb_crop_frames = [rgb[box.y : box.y + box.h, box.x : box.x + box.w] for rgb in all_rgb]
+            if charset or lang == "en":
+                use_cs = charset or "abcdefghijklmnopqrstuvwxyz0123456789 "
+                use_fonts = [resolve_font("en", explicit=font)] if font is not None else _en_ui_fonts(use_cs, None)
+                fb_reg, _ = solve_proportional_lattice(
+                    rgb_crop_frames, spec, charset=use_cs, font_paths=use_fonts, size=size,
+                    lang="en", lm_weight=use_lm_weight, margin=margin, min_gap=min_gap,
+                    subseq=subseq, not_substr=not_substr, prefix=prefix, suffix=suffix,
+                    rescorer=rescorer, phys_gate=phys_gate,
+                )
+            else:
+                en_cs = "abcdefghijklmnopqrstuvwxyz0123456789 "
+                en_reg_fb, _ = solve_proportional_lattice(
+                    rgb_crop_frames, spec, charset=en_cs, font_paths=_en_ui_fonts(en_cs, font), size=size,
+                    lang="en", lm_weight=use_lm_weight, margin=margin, min_gap=min_gap,
+                    rescorer=rescorer, phys_gate=phys_gate,
+                )
+                use_zh_fonts = [resolve_font("zh", explicit=font)] if (font is not None and _font_covers_charset(resolve_font("zh", explicit=font), "中")) else None
+                zh_reg_fb, _ = _solve_zh_with_ladder(
+                    rgb_crop_frames, spec, use_zh_fonts, 0.25 if lm_weight is None else float(lm_weight),
+                    allow_mixed=(lang == "mixed"),
+                    en_det_lock=((not en_reg_fb.escalated_to_stochastic) and (en_reg_fb.metrics.rmse / 255.0) <= 0.015),
+                )
+                en_bpc = max(1.0, (box.w / max(1.0, float(spec.block_x))) / max(1, len(en_reg_fb.best_text)))
+                zh_bpc = max(1.0, (box.w / max(1.0, float(spec.block_x))) / max(1, len(zh_reg_fb.best_text)))
+                fb_reg = zh_reg_fb if cross_script_score(zh_reg_fb.metrics.rmse, 2000, zh_bpc) < cross_script_score(en_reg_fb.metrics.rmse, len(en_cs), en_bpc) else en_reg_fb
+            fb_reg.region_id, fb_reg.box = rid, box
+            fb_reg.notes.append("unpixel_fallback=box_mean_lattice")
+            results_by_orig[orig_idx] = fb_reg
+            continue
         en_reg = _region_from_unpixel(box, spec, up, engine_label="unpixel.mosaic")
         en_reg.region_id = rid
         results_by_orig[orig_idx] = en_reg
@@ -694,7 +727,7 @@ def _solve_impl(
         mode == "auto" and jitter is None and fit_alpha_det is not None
         and fit_alpha_det > 0.020 and long_alpha_det > 0.015
         and len(prop_ordered) in (1, 2)
-        and all(prepared[i][2].kind == "point_sample" for i in prop_ordered)
+        and all(prepared[i][2].kind in ("point_sample", "mean_srgb", "mean_linear") for i in prop_ordered)
     ):
         lc_det = prop_cals.get(long_o_det, {})
         esc_fonts = [resolve_font("en" if lang == "en" else "zh", explicit=font)] if font is not None else list(dict.fromkeys(

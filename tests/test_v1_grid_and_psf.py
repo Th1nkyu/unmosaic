@@ -203,3 +203,32 @@ def test_continuous_psf_matches_rust_and_avoids_flatness_tax():
     nll_edge_err = score_continuous_psf_nll(edge_obs, np.zeros((1, 1)), np.array([[0.5]], dtype=np.float32), sigma_obs=so, sigma_pos=sp_pos)
     assert nll_edge_err < nll_flat_err - 20.0
     assert math.isfinite(psf_flat) and math.isfinite(float(gmm_totals[0]))
+
+
+def test_freetype_mono_embedded_bitmap_msgothic_18px():
+    from pathlib import Path
+    import freetype as ft
+
+    from unmosaic.paths import FONTS_DIR, list_proportional_fonts
+    from unmosaic.raster import _ft_bitmap_to_u8
+
+    msgothic = FONTS_DIR / "msgothic.ttc"
+    if msgothic.is_file():
+        face = ft.Face(str(msgothic))
+        face.set_pixel_sizes(0, 18)
+        face.load_char("a", ft.FT_LOAD_RENDER | ft.FT_LOAD_TARGET_NORMAL)
+        raw_b = face.glyph._FT_GlyphSlot.contents.bitmap
+        assert raw_b.pixel_mode == ft.FT_PIXEL_MODE_MONO
+        buf = _ft_bitmap_to_u8(face.glyph)
+        assert buf is not None and buf.shape == (raw_b.rows, raw_b.width)
+        assert buf.dtype == np.uint8 and int(buf.max()) == 255
+        sp, adv, *_ = render_sprite_bank(msgothic, 18.0, "0123456789abcdef", box_mean=(8, 8))
+        assert sp.shape[0] == 16 and np.all(adv >= 1.0) and float(sp.max()) > 0.0
+
+    # Ensure every font in the expanded bank renders cleanly at 18px with box_mean=(8, 8).
+    charset = "0123456789abcdef"
+    fonts = list_proportional_fonts(charset)
+    assert len(fonts) >= 1
+    for fp in fonts:
+        sp, adv, *_ = render_sprite_bank(Path(fp), 18.0, charset, box_mean=(8, 8))
+        assert sp.shape[0] == len(charset) and np.all(np.isfinite(sp))
