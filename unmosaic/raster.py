@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import ctypes
 from dataclasses import dataclass
 import hashlib
@@ -105,6 +106,10 @@ def _box_mean_2d(sprites: np.ndarray, bh: int, bw: int) -> np.ndarray:
     return (cs[:, bh:, bw:] - cs[:, :-bh, bw:] - cs[:, bh:, :-bw] + cs[:, :-bh, :-bw]) / float(bh * bw)
 
 
+_SPRITE_BANK_CACHE: OrderedDict[tuple[Any, ...], tuple[np.ndarray, np.ndarray, np.ndarray | None, int, int, int, int]] = OrderedDict()
+_SPRITE_BANK_CACHE_MAX = 32
+
+
 def render_sprite_bank(
     font_path: Path | str,
     size: float,
@@ -123,6 +128,21 @@ def render_sprite_bank(
     fp = Path(font_path)
     p = params or RenderParams()
     sz_f = float(size)
+    cache_key = (
+        str(fp.resolve()),
+        round(sz_f, 3),
+        hashlib.blake2b(charset.encode("utf-8"), digest_size=12).digest(),
+        bool(no_hint),
+        backend,
+        p,
+        box_mean,
+        bool(compute_grad2),
+    )
+    cached = _SPRITE_BANK_CACHE.get(cache_key)
+    if cached is not None:
+        _SPRITE_BANK_CACHE.move_to_end(cache_key)
+        return cached
+
     sz_ceil = int(math.ceil(sz_f))
     h_g = max(48, sz_ceil + 32)
     w_g = max(40, sz_ceil + 24)
@@ -188,17 +208,20 @@ def render_sprite_bank(
             else:
                 face.load_char(ch, ft.FT_LOAD_RENDER | base_flags)
             g = face.glyph
-            bmp = g.bitmap
+            raw_b = g._FT_GlyphSlot.contents.bitmap
             adv = (float(g.linearHoriAdvance) / 65536.0) if no_hint else (float(g.advance.x) / 64.0)
             advances[idx] = max(1.0, adv)
-            if bmp.rows > 0 and bmp.width > 0:
-                buf = np.array(bmp.buffer, dtype=np.float32).reshape(bmp.rows, bmp.pitch)[:, : bmp.width] / 255.0
+            if raw_b.rows > 0 and raw_b.width > 0 and raw_b.buffer:
+                arr_u8 = np.ctypeslib.as_array(raw_b.buffer, shape=(raw_b.rows, abs(raw_b.pitch)))[:, : raw_b.width]
+                if raw_b.pitch < 0:
+                    arr_u8 = arr_u8[::-1]
+                buf = arr_u8.astype(np.float32) * (1.0 / 255.0)
                 gx0 = int(round(x_pad + g.bitmap_left))
                 gy0 = int(round(base_y - g.bitmap_top))
                 sx0, sy0 = max(0, -gx0), max(0, -gy0)
                 dx0, dy0 = max(0, gx0), max(0, gy0)
-                cw = min(bmp.width - sx0, w_g - dx0)
-                ch_h = min(bmp.rows - sy0, h_g - dy0)
+                cw = min(raw_b.width - sx0, w_g - dx0)
+                ch_h = min(raw_b.rows - sy0, h_g - dy0)
                 if cw > 0 and ch_h > 0:
                     sprites[idx, dy0 : dy0 + ch_h, dx0 : dx0 + cw] = buf[sy0 : sy0 + ch_h, sx0 : sx0 + cw]
     else:
@@ -217,7 +240,12 @@ def render_sprite_bank(
             grad2 = (gx * gx + gy * gy).astype(np.float32)
         else:
             grad2 = np.zeros_like(sprites, dtype=np.float32)
-    return sprites, advances, grad2, h_g, w_g, base_y, x_pad
+    result = (sprites, advances, grad2, h_g, w_g, base_y, x_pad)
+    _SPRITE_BANK_CACHE[cache_key] = result
+    _SPRITE_BANK_CACHE.move_to_end(cache_key)
+    while len(_SPRITE_BANK_CACHE) > _SPRITE_BANK_CACHE_MAX:
+        _SPRITE_BANK_CACHE.popitem(last=False)
+    return result
 
 
 def _render_freetype_line(

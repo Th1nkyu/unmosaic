@@ -142,6 +142,10 @@ def _build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--margin", type=float, default=0.0)
     ps.add_argument("--min-gap", type=float, default=0.5)
     ps.add_argument("--lm-weight", type=float, default=None, help="Language prior weight (auto: 0.0 for hex/digits, 0.2 otherwise).")
+    ps.add_argument("--lm-url", default=None, help="Optional OpenAI-compatible LM base URL for sentence rescoring.")
+    ps.add_argument("--lm-model", default=None, help="Optional LM model name for --lm-url.")
+    ps.add_argument("--phys-gate", type=float, default=None, help="Override hard physical residual gate before LM rescoring.")
+    ps.add_argument("--no-native", action="store_true", help="Disable Rust native DLL and force pure-NumPy fallback.")
     ps.add_argument("--scan-all", action="store_true")
     ps.add_argument("--backend", choices=("freetype", "directwrite", "pillow"), default="freetype")
     ps.add_argument("--diff", type=Path, default=None)
@@ -279,6 +283,10 @@ def main(argv: list[str] | None = None) -> int:
             diff_out=args.diff,
             scan_all=args.scan_all,
             lm_weight=args.lm_weight,
+            lm_url=args.lm_url,
+            lm_model=args.lm_model,
+            phys_gate=args.phys_gate,
+            no_native=args.no_native,
             backend=args.backend,
         )
         print(rep.to_json() if args.format == "json" else "", end="")

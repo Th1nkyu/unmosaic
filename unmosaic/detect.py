@@ -448,6 +448,7 @@ def detect_regions(
     rect: tuple[int, int, int, int] | None = None,
     scan_all: bool = False,
     mode_override: str = "auto",
+    skip_wechat: bool = False,
 ) -> list[tuple[RegionBox, DegradationSpec, dict[str, Any]]]:
     """Locate candidate redaction regions and attach per-region DegradationSpec probes."""
     rgb = np.asarray(Image.open(image_path).convert("RGB"))
@@ -466,9 +467,19 @@ def detect_regions(
             spec.kind = "gaussian_blur" if mode_override == "blur" else mode_override
         return [(RegionBox(x=rx, y=ry, w=rw, h=rh), spec, {})]
 
+    pre_bubbles: list[RegionBox] = []
+    pre_specs: list[DegradationSpec] = []
+    short_circuit_wechat = skip_wechat
+    if mode_override in ("auto", "mosaic"):
+        pre_bubbles = find_bubble_interiors(rgb)
+        if pre_bubbles:
+            pre_specs = [probe_region_degradation(img[b.y : b.y + b.h, b.x : b.x + b.w]) for b in pre_bubbles]
+            if all(s.kind in ("point_sample", "stochastic_point") for s in pre_specs):
+                short_circuit_wechat = True
+
     regions: list[tuple[RegionBox, DegradationSpec, dict[str, Any]]] = []
     # Run wechat-mosaic bubble/card discovery when mode allows
-    if mode_override in ("auto", "mosaic", "red"):
+    if mode_override in ("auto", "mosaic", "red") and (not short_circuit_wechat or mode_override == "red"):
         wm = run_wechat_mosaic(image_path, mode=("red" if mode_override == "red" else "auto"))
         if wm.get("ok") and wm.get("rows"):
             for row in wm["rows"]:
@@ -491,12 +502,12 @@ def detect_regions(
                 regions.append((RegionBox(x=x0, y=y0, w=cw, h=ch), spec, row))
 
     if not regions or scan_all:
-        bubbles = find_bubble_interiors(rgb)
+        bubbles = pre_bubbles if pre_bubbles else find_bubble_interiors(rgb)
         if bubbles:
             found_lines: list[tuple[RegionBox, DegradationSpec, dict[str, Any]]] = []
             for bi, b in enumerate(bubbles):
                 work_crop = img[b.y : b.y + b.h, b.x : b.x + b.w]
-                spec = probe_region_degradation(work_crop)
+                spec = pre_specs[bi] if (pre_specs and bi < len(pre_specs)) else probe_region_degradation(work_crop)
                 if mode_override not in ("auto", "mosaic"):
                     spec.kind = "gaussian_blur" if mode_override == "blur" else mode_override
                 for lbox, lspec in split_text_lines(work_crop, spec, origin_x=b.x, origin_y=b.y):
