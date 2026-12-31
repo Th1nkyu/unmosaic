@@ -244,6 +244,18 @@ def probe_region_degradation(crop: np.ndarray) -> DegradationSpec:
             kind = "stochastic_point" if bg_std > 2.5 else "point_sample"
         else:
             kind = "jittered_mean" if bg_std > 1.8 else "mean_srgb"
+            # Diluted mean mosaics never expose pure ink at min_luma; recover neutral ink from RGB slope or fall back to 0/255.
+            if crop.ndim == 3 and crop.shape[2] >= 3:
+                from unmosaic.grid import estimate_neutral_ink_rgb
+
+                rgb_pts: list[np.ndarray] = []
+                b_spec = DegradationSpec(kind="mean_srgb", block_x=float(bx), block_y=float(by), offset_x=float(ox) % float(bx), offset_y=float(oy) % float(by))
+                for y0_b, y1_b, x0_b, x1_b in block_boxes(h, w, b_spec):
+                    rgb_pts.append(np.median(crop[y0_b:y1_b, x0_b:x1_b, :3].astype(np.float32), axis=(0, 1)))
+                _, _, fg_est, _ = estimate_neutral_ink_rgb(np.asarray(rgb_pts, dtype=np.float32), dark_on_light=dark_on_light)
+                fg = int(round(fg_est)) if fg_est is not None else (0 if dark_on_light else 255)
+            else:
+                fg = 0 if dark_on_light else 255
         return DegradationSpec(
             kind=kind,
             block_x=round(float(bx), 4),
@@ -258,7 +270,7 @@ def probe_region_degradation(crop: np.ndarray) -> DegradationSpec:
 
     # For non-mosaic degradations (pixel_scatter / gaussian_blur), infer polarity from median
     # instead of block means (blur lifts stroke cores toward bg).
-    bg = int(round(float(np.clip(np.percentile(arr, 98), 220.0, 255.0)))) if float(np.median(arr)) >= 127.0 else int(round(float(np.clip(np.percentile(arr, 2), 0.0, 40.0))))
+    bg = int(round(float(np.clip(np.percentile(arr, 98), 128.0, 255.0)))) if float(np.median(arr)) >= 127.0 else int(round(float(np.clip(np.percentile(arr, 2), 0.0, 40.0))))
     fg = 0 if bg >= 127 else 255
 
     # Case 2: Non-grid high-frequency scattered pixels (frosted glass)
@@ -461,8 +473,7 @@ def detect_regions(
         ry = max(0, min(h - 1, int(ry)))
         rw = max(1, min(w - rx, int(rw)))
         rh = max(1, min(h - ry, int(rh)))
-        crop = img[ry : ry + rh, rx : rx + rw]
-        spec = probe_region_degradation(crop)
+        spec = probe_region_degradation(rgb[ry : ry + rh, rx : rx + rw])
         if mode_override not in ("auto", "mosaic"):
             spec.kind = "gaussian_blur" if mode_override == "blur" else mode_override
         return [(RegionBox(x=rx, y=ry, w=rw, h=rh), spec, {})]
@@ -473,7 +484,7 @@ def detect_regions(
     if mode_override in ("auto", "mosaic"):
         pre_bubbles = find_bubble_interiors(rgb)
         if pre_bubbles:
-            pre_specs = [probe_region_degradation(img[b.y : b.y + b.h, b.x : b.x + b.w]) for b in pre_bubbles]
+            pre_specs = [probe_region_degradation(rgb[b.y : b.y + b.h, b.x : b.x + b.w]) for b in pre_bubbles]
             if all(s.kind in ("point_sample", "stochastic_point") for s in pre_specs):
                 short_circuit_wechat = True
 
@@ -491,8 +502,7 @@ def detect_regions(
                 y0 = max(0, min(h - 1, int(by)))
                 cw = max(1, min(w - x0, int(bw)))
                 ch = max(1, min(h - y0, int(bh)))
-                crop = img[y0 : y0 + ch, x0 : x0 + cw]
-                spec = probe_region_degradation(crop)
+                spec = probe_region_degradation(rgb[y0 : y0 + ch, x0 : x0 + cw])
                 grid = row.get("grid") or {}
                 if grid.get("block"):
                     spec.block_x = float(grid["block"])
@@ -507,13 +517,13 @@ def detect_regions(
             found_lines: list[tuple[RegionBox, DegradationSpec, dict[str, Any]]] = []
             for bi, b in enumerate(bubbles):
                 work_crop = img[b.y : b.y + b.h, b.x : b.x + b.w]
-                spec = pre_specs[bi] if (pre_specs and bi < len(pre_specs)) else probe_region_degradation(work_crop)
+                spec = pre_specs[bi] if (pre_specs and bi < len(pre_specs)) else probe_region_degradation(rgb[b.y : b.y + b.h, b.x : b.x + b.w])
                 if mode_override not in ("auto", "mosaic"):
                     spec.kind = "gaussian_blur" if mode_override == "blur" else mode_override
                 for lbox, lspec in split_text_lines(work_crop, spec, origin_x=b.x, origin_y=b.y):
                     found_lines.append((lbox, lspec, {"bubble_cropped": True, "bubble_id": bi}))
         else:
-            spec = probe_region_degradation(img)
+            spec = probe_region_degradation(rgb)
             if mode_override not in ("auto", "mosaic"):
                 spec.kind = "gaussian_blur" if mode_override == "blur" else mode_override
             found_lines = [(lbox, lspec, {"bubble_cropped": False}) for lbox, lspec in split_text_lines(img, spec, origin_x=0, origin_y=0)]

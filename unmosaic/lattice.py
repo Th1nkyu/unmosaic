@@ -366,10 +366,12 @@ def _filter_brs(
                 bot_ok = has_descenders or yp2 >= h_g or float(row_max[yp2]) < 0.08
                 ok = top_ok and bot_ok
             if ok:
+                row_thr = 0.5 if check_blank else 0.15
+                min_sp_thr = 0.35 if check_blank else 0.05
                 for ri in range(obs_alpha.shape[0]):
-                    if float(obs_row_max[ri]) > 0.5:
+                    if float(obs_row_max[ri]) > row_thr:
                         yr = int(ys_br[ri])
-                        if yr < 0 or yr >= h_g or float(row_max[yr]) <= 0.35:
+                        if yr < 0 or yr >= h_g or float(row_max[yr]) <= min_sp_thr:
                             ok = False
                             break
         else:
@@ -561,7 +563,16 @@ def _candidate_grids_for_spec(
     return grids, obs_alphas, xs_rel, ys_rel
 
 
-def _cand_sizes_for_bo(bo: float, bx: float, obs_alpha: np.ndarray, by: float, size: float | None, sizes: list[int] | None) -> list[float]:
+def _cand_sizes_for_bo(
+    bo: float,
+    bx: float,
+    obs_alpha: np.ndarray,
+    by: float,
+    size: float | None,
+    sizes: list[int] | None,
+    *,
+    is_diluted: bool = False,
+) -> list[float]:
     sc = bo / bx if bx > 0 else 1.0
     if size is not None:
         return [float(size)]
@@ -570,9 +581,11 @@ def _cand_sizes_for_bo(bo: float, bx: float, obs_alpha: np.ndarray, by: float, s
     if 13.5 <= bx <= 17.5:
         base_sizes: tuple[float, ...] = (40.0, 42.0, 44.0, 46.0)
     else:
-        act_rows = max(1, int(np.count_nonzero(obs_alpha.max(axis=1) > 0.06)))
-        h_ink = max(bx * 2.0, (act_rows - 0.25) * by)
-        base_sizes = tuple(sorted({max(14.0, float(int(round(h_ink * m)))) for m in (0.75, 0.92, 1.1, 1.28)}))
+        row_thr = 0.04 if is_diluted else 0.06
+        act_rows = max(1, int(np.count_nonzero(obs_alpha.max(axis=1) > row_thr)))
+        h_ink = max(bx * (1.2 if act_rows <= 2 else 2.0), (act_rows - 0.25) * by)
+        sz_mults = (0.75, 0.92, 1.1, 1.28, 1.5) if act_rows <= 2 else (0.75, 0.92, 1.1, 1.28)
+        base_sizes = tuple(sorted({max(10.0, float(int(round(h_ink * m)))) for m in sz_mults}))
     return sorted({float(int(round(s * sc))) for s in base_sizes}) if abs(bo - bx) > 1e-4 else list(base_sizes)
 
 
@@ -672,6 +685,220 @@ def _positions_from_ranked(ranked: list[dict[str, Any]], best_text: str, phys_te
             )
         )
     return out
+
+
+def _slot_temp(model: int, sigma_obs: float, fit_alpha_rmse: float, excess_nll: float | None) -> float:
+    if model == MODEL_EXACT:
+        eff_sig = max(0.06, float(sigma_obs), float(fit_alpha_rmse))
+        return 2.0 * eff_sig * eff_sig
+    return max(1.0, 1.0 + 2.0 * float(excess_nll)) if excess_nll is not None else 1.0
+
+
+def _merge_cjk_slot_and_seq_positions(
+    best_text: str,
+    phys_only_text: str,
+    ranked: list[dict[str, Any]],
+    slot_costs: list[np.ndarray],
+    charset: str,
+    model: int,
+    sigma_obs: float,
+    *,
+    fit_alpha_rmse: float = 0.0,
+    excess_nll: float | None = None,
+) -> tuple[list[PositionInfo], str]:
+    """Union full-alphabet per-slot posteriors with sequence posteriors to prevent Viterbi prefix collapse."""
+    seq_pos = _positions_from_ranked(ranked, best_text, phys_only_text)
+    temp_slot = _slot_temp(model, sigma_obs, fit_alpha_rmse, excess_nll)
+    c_to_i = {ch: idx for idx, ch in enumerate(charset)}
+    out: list[PositionInfo] = []
+    honest: list[str] = []
+    for t, ch in enumerate(best_text):
+        sp = seq_pos[t] if t < len(seq_pos) else PositionInfo(
+            index=t, best_char=ch, phys_char=phys_only_text[t] if t < len(phys_only_text) else ch,
+            display_char="□", tied_best=len(charset), local_gap=0.0, is_uncertain=True,
+        )
+        if t < len(slot_costs) and slot_costs[t].size > 0:
+            sc_t = slot_costs[t].astype(np.float64)
+            probs = np.exp(-np.clip((sc_t - float(sc_t.min())) / temp_slot, 0.0, 80.0))
+            probs /= max(1e-12, float(np.sum(probs)))
+            order = np.argsort(-probs)
+            cum = np.cumsum(probs[order])
+            k_slot_cred = max(1, int(np.searchsorted(cum, 0.95) + 1))
+            slot_cred_top = [charset[int(i)] for i in order[: min(16, k_slot_cred)]]
+            ci = c_to_i.get(ch)
+            slot_top_p = float(probs[ci]) if ci is not None else 0.0
+            is_u = sp.is_uncertain or (k_slot_cred > 1) or (slot_top_p < 0.80)
+            tied = max(sp.tied_best, k_slot_cred)
+            cred = list(dict.fromkeys(sp.credible_set_95 + slot_cred_top))[:16]
+            gap = float(sc_t[int(order[1])] - sc_t[int(order[0])]) if sc_t.size > 1 else sp.local_gap
+            top_items = [SlotCandidate(char=charset[int(i)], score=round(float(sc_t[int(i)]), 4), prob=round(float(probs[int(i)]), 4)) for i in order[:6]]
+        else:
+            is_u, tied, cred, gap, top_items = True, max(sp.tied_best, len(charset)), sp.credible_set_95, sp.local_gap, sp.top
+        disp = "□" if is_u else ch
+        honest.append(disp)
+        out.append(PositionInfo(
+            index=t, best_char=ch, phys_char=sp.phys_char, display_char=disp,
+            tied_best=tied, local_gap=round(gap, 4), is_uncertain=is_u,
+            credible_set_95=cred, top=top_items,
+        ))
+    return out, "".join(honest)
+
+
+def _audit_variable_width_positions(
+    best_text: str,
+    base_positions: list[PositionInfo],
+    obs_stack: np.ndarray,
+    xs_rel: np.ndarray,
+    ys_rel: np.ndarray,
+    sprites: np.ndarray,
+    advances: np.ndarray,
+    grad2: np.ndarray | None,
+    base_y: int,
+    x_pad: int,
+    charset: str,
+    sx0: int,
+    br: int,
+    *,
+    model: int,
+    pert_r: int,
+    sigma_obs: float,
+    sigma_pos: float,
+    subseq: str = "",
+    not_substr: str = "",
+    full_prefix: str = "",
+    full_suffix: str = "",
+    fit_alpha_rmse: float = 0.0,
+    excess_nll: float | None = None,
+) -> tuple[list[PositionInfo], str]:
+    """Fixed-context width-compatible single-position posterior audit to catch K-best prefix collapse."""
+    if not best_text:
+        return base_positions, ""
+    c_to_i = {ch: idx for idx, ch in enumerate(charset)}
+    xs_int = sx0 + xs_rel
+    ys_int = base_y - br + ys_rel
+    h_g, w_g = sprites.shape[1], sprites.shape[2]
+    valid_y = (ys_int >= 0) & (ys_int < h_g)
+    ys_clip = np.clip(ys_int, 0, h_g - 1)
+    n_rows = obs_stack.shape[1]
+    n_cols = obs_stack.shape[2]
+    var0 = max(1e-6, float(sigma_obs) * float(sigma_obs))
+    sp2 = float(sigma_pos) * float(sigma_pos)
+    sig2 = max(1e-6, 2.0 * var0)
+    temp_slot = _slot_temp(model, sigma_obs, fit_alpha_rmse, excess_nll)
+    n_c = len(charset)
+    out: list[PositionInfo] = []
+    honest: list[str] = []
+    pen_x = 0.0
+    for i, ch in enumerate(best_text):
+        pos = base_positions[i] if i < len(base_positions) else PositionInfo(
+            index=i, best_char=ch, phys_char=ch, display_char="□", tied_best=1, local_gap=0.0, is_uncertain=True,
+        )
+        ci0 = c_to_i.get(ch)
+        if ci0 is None:
+            out.append(pos)
+            honest.append(pos.display_char)
+            continue
+        adv_i = float(advances[ci0])
+        p_int = int(round(pen_x))
+        p_next = int(round(pen_x + adv_i))
+        k0 = int(np.searchsorted(xs_int, p_int))
+        k1 = int(np.searchsorted(xs_int, p_next))
+        tol_w = max(1.5, 0.25 * adv_i)
+        compat = [ci for ci in range(n_c) if abs(float(advances[ci]) - adv_i) <= tol_w]
+        if len(compat) < min(n_c, 4):
+            compat = sorted(range(n_c), key=lambda ci: abs(float(advances[ci]) - adv_i))[: min(n_c, 4)]
+        if subseq or not_substr:
+            pre = full_prefix + best_text[:i]
+            suf = best_text[i + 1 :] + full_suffix
+            filt = []
+            for ci in compat:
+                cand_full = pre + charset[ci] + suf
+                if subseq and not _is_subseq(subseq, cand_full):
+                    continue
+                if not_substr and not_substr in cand_full:
+                    continue
+                filt.append(ci)
+            if filt:
+                compat = filt
+        if ci0 not in compat:
+            compat.append(ci0)
+        pen_x += adv_i
+
+        if k1 <= k0 or not compat:
+            is_u = pos.is_uncertain or (len(compat) > 1)
+            tied = max(pos.tied_best, len(compat))
+            disp = "□" if is_u else ch
+            honest.append(disp)
+            out.append(PositionInfo(
+                index=i, best_char=ch, phys_char=pos.phys_char, display_char=disp,
+                tied_best=tied, local_gap=pos.local_gap, is_uncertain=is_u,
+                credible_set_95=(list(dict.fromkeys(pos.credible_set_95 + [charset[c] for c in compat[:16]]))[:16]),
+                top=pos.top,
+            ))
+            continue
+
+        comp_a = np.asarray(compat, dtype=np.int32)
+        costs = np.zeros(comp_a.size, dtype=np.float64)
+        for ka in range(k0, min(k1, n_cols)):
+            xi = int(xs_int[ka]) - p_int + x_pad
+            o_col = obs_stack[:, :, ka]  # (M, R)
+            if model == MODEL_EXACT:
+                if 0 <= xi < w_g:
+                    vals = sprites[comp_a][:, ys_clip, xi] * valid_y[None, :]  # (K, R)
+                else:
+                    vals = np.zeros((comp_a.size, n_rows), dtype=np.float32)
+                diff = vals[:, None, :] - o_col[None, :, :]
+                costs += np.sum(diff * diff, axis=(1, 2))
+            elif model == MODEL_CONTINUOUS_PSF:
+                if 0 <= xi < w_g:
+                    vals = sprites[comp_a][:, ys_clip, xi] * valid_y[None, :]
+                    g2v = (grad2[comp_a][:, ys_clip, xi] * valid_y[None, :]) if grad2 is not None else np.zeros_like(vals)
+                else:
+                    vals = np.zeros((comp_a.size, n_rows), dtype=np.float32)
+                    g2v = np.zeros((comp_a.size, n_rows), dtype=np.float32)
+                var = np.maximum(1e-6, var0 + sp2 * g2v)
+                diff = vals[:, None, :] - o_col[None, :, :]
+                costs += np.sum(0.5 * ((diff * diff) / var[:, None, :] + np.log(2.0 * math.pi * var[:, None, :])), axis=(1, 2))
+            else:
+                pr = max(0, pert_r)
+                w_cnt = (2 * pr + 1) * (2 * pr + 1)
+                win_v = np.zeros((comp_a.size, n_rows, w_cnt), dtype=np.float32)
+                idx_w = 0
+                for dy in range(-pr, pr + 1):
+                    y_d = ys_int + dy
+                    vy = (y_d >= 0) & (y_d < h_g)
+                    yc = np.clip(y_d, 0, h_g - 1)
+                    for dx in range(-pr, pr + 1):
+                        xx = xi + dx
+                        if 0 <= xx < w_g:
+                            win_v[:, :, idx_w] = sprites[comp_a][:, yc, xx] * vy[None, :]
+                        idx_w += 1
+                # (K, M, R, W)
+                d2 = -((win_v[:, None, :, :] - o_col[None, :, :, None]) ** 2) / sig2
+                mx = np.max(d2, axis=3)
+                lse = mx + np.log(np.mean(np.exp(d2 - mx[:, :, :, None]), axis=3))
+                costs += -np.sum(lse, axis=(1, 2))
+
+        probs = np.exp(-np.clip((costs - float(costs.min())) / temp_slot, 0.0, 80.0))
+        probs /= max(1e-12, float(np.sum(probs)))
+        order = np.argsort(-probs)
+        cum = np.cumsum(probs[order])
+        k_cred = max(1, int(np.searchsorted(cum, 0.95) + 1))
+        local_cred = [charset[int(comp_a[int(j)])] for j in order[: min(16, k_cred)]]
+        loc_idx = compat.index(ci0)
+        local_top_p = float(probs[loc_idx])
+        is_u = pos.is_uncertain or (k_cred > 1) or (local_top_p < 0.80)
+        tied = max(pos.tied_best, k_cred)
+        disp = "□" if is_u else ch
+        honest.append(disp)
+        out.append(PositionInfo(
+            index=i, best_char=ch, phys_char=pos.phys_char, display_char=disp,
+            tied_best=tied, local_gap=round(float(costs[int(order[1])] - costs[int(order[0])]) if costs.size > 1 else pos.local_gap, 4),
+            is_uncertain=is_u,
+            credible_set_95=list(dict.fromkeys(pos.credible_set_95 + local_cred))[:16],
+            top=[SlotCandidate(char=charset[int(comp_a[int(j)])], score=round(float(costs[int(j)]), 4), prob=round(float(probs[int(j)]), 4)) for j in order[:6]],
+        ))
+    return out, "".join(honest)
 
 
 def solve_proportional_lattice(
@@ -853,7 +1080,7 @@ def solve_proportional_lattice(
         cand_fonts = list(font_paths) if font_paths else list_proportional_fonts(charset=charset)
         for g_cand in cand_grids:
             bo = _grid_step(g_cand, bx)
-            cand_sizes = _cand_sizes_for_bo(bo, bx, obs_alpha, by, size, sizes)
+            cand_sizes = _cand_sizes_for_bo(bo, bx, obs_alpha, by, size, sizes, is_diluted=use_box_mean)
             sx_max = max(int(round(bo)) + 4, int(round(max(cand_sizes) * 0.55)))
             sx_g_i = list(range(0, max(2, sx_max)))
             for fp in cand_fonts:
@@ -878,11 +1105,11 @@ def solve_proportional_lattice(
         br_grid: list[int] | None,
         max_pairs: int,
     ) -> list[tuple[int, int]]:
-        br_lo = max(8, int(round(sz_v * 0.42)))
-        br_hi = max(br_lo + 1, int(round(sz_v * 0.88)))
+        br_lo = max(4, int(round(sz_v * 0.42)))
+        br_hi = max(br_lo + 1, int(round(sz_v * 0.90)))
         cand_brs = br_grid if br_grid is not None else _filter_brs(
             obs_sub, sp, g_cur.ys_rel, by_g, hg, list(range(br_lo, br_hi + 1)),
-            pert_r=pert_r, check_blank=(model == MODEL_EXACT), has_descenders=has_desc,
+            pert_r=pert_r, check_blank=(model == MODEL_EXACT and not use_box_mean), has_descenders=has_desc,
         )
         sx_arr = np.array(sx_grid, dtype=np.int32)
         sx_center = float(sx_arr[sx_arr.size // 2]) if sx_arr.size else 0.0
@@ -1024,12 +1251,12 @@ def solve_proportional_lattice(
     c_sx = int(round(float(best_cfg["sx0"])))
     c_br = int(round(float(best_cfg["base_rel"])))
     sx_lim = max(int(round(win_bo)) + 4, c_sx + 4)
-    refine_sizes = [v for v in (win_sz - 1.0, win_sz, win_sz + 1.0) if v >= 12.0] if size is None else [win_sz]
+    refine_sizes = [v for v in (win_sz - 1.0, win_sz, win_sz + 1.0) if v >= 10.0] if size is None else [win_sz]
     r_pairs = [
         (c_sx + ds, c_br + db)
         for ds in (-1, 0, 1)
         for db in (-1, 0, 1)
-        if 0 <= c_sx + ds < sx_lim and c_br + db >= 8
+        if 0 <= c_sx + ds < sx_lim and c_br + db >= 4
     ]
     if r_pairs:
         rsx = np.array([p[0] for p in r_pairs], dtype=np.int32)
@@ -1193,6 +1420,15 @@ def solve_proportional_lattice(
         best_text = pool_items[0][2] if pool_items else ""
         best_phys = pool_items[0][1] if pool_items else (INF_COST if model != MODEL_EXACT else 999.0 * 999.0 * n_pix)
         cand_list = [(phys, txt) for _, phys, txt in pool_items[:8]]
+    if best_text and positions:
+        positions, honest_text = _audit_variable_width_positions(
+            best_text, positions, obs_stack, win_g.xs_rel, win_g.ys_rel, dp_sp, dp_adv, dp_g2,
+            dp_by, dp_xp, charset, dp_sx, dp_br,
+            model=model, pert_r=pert_r, sigma_obs=sigma_obs, sigma_pos=sigma_pos,
+            subseq=subseq, not_substr=not_substr, full_prefix=prefix, full_suffix=suffix,
+            fit_alpha_rmse=(_metric_from_cost(best_phys, MODEL_EXACT, n_pix) if model == MODEL_EXACT else 0.0),
+            excess_nll=best_cfg.get("excess_nll_per_active"),
+        )
 
     # Exact metrics & legacy engine label
     if model == MODEL_EXACT:
@@ -1308,14 +1544,15 @@ def _viterbi_topk_cjk(
         nxt: list[tuple[float, float, list[int]]] = []
         for j, cj in enumerate(slot_tops[t]):
             u_pen = -eff_lm_w * float(uni[cj])
-            best_p: tuple[float, float, list[int]] = (INF_COST, INF_COST, [])
+            cands_j: list[tuple[float, float, list[int]]] = []
             for prev_sc, prev_ph, prev_seq in dp_paths:
                 ci = prev_seq[-1]
                 sc_val = prev_sc + slot_phys[t][j] + u_pen - eff_lm_w * bg_idx.get((ci, cj), 0.0)
-                if sc_val < best_p[0]:
-                    best_p = (sc_val, prev_ph + slot_phys[t][j], prev_seq + [cj])
-            nxt.append(best_p)
-        dp_paths = nxt
+                cands_j.append((sc_val, prev_ph + slot_phys[t][j], prev_seq + [cj]))
+            cands_j.sort(key=lambda item: item[0])
+            nxt.extend(cands_j[:2])
+        nxt.sort(key=lambda item: item[0])
+        dp_paths = nxt[: max(top_k, ks * 2)]
     dp_paths.sort(key=lambda item: item[0])
     out: list[tuple[float, str]] = []
     seen: set[str] = set()
@@ -1465,7 +1702,7 @@ def solve_cjk_or_mixed_lattice(
     use_grad2 = model == MODEL_CONTINUOUS_PSF
     use_box_mean = spec.kind in ("mean_srgb", "mean_linear", "jittered_mean")
     use_rescorer = rescorer if rescorer is not None else build_rescorer(lm_weight=lm_weight)
-    pen_n = 0.8 if model != MODEL_EXACT else 0.015
+    pen_n = 0.8 if model != MODEL_EXACT else (0.005 if use_box_mean else 0.015)
     native_ok = has_native_core()
 
     def _bm_for_grid(g_ref: NativeGrid) -> tuple[int, int] | None:
@@ -1498,16 +1735,21 @@ def solve_cjk_or_mixed_lattice(
         active_span = float(g_cur.xs_rel[int(act_cols[-1])] - g_cur.xs_rel[int(act_cols[0])] + step_nat) if act_cols.size > 0 else float(oa.shape[1]) * step_nat
         c1_v = oa[:, 1] if (oa.shape[1] >= 2 and float(oa[:, 1].max()) > 0.1 and float(oa[:, 0].max()) <= 0.06) else None
 
+        strong_rows = max(1, int(np.count_nonzero(oa.max(axis=1) > 0.10)))
+        small_ok = strong_rows <= 2
         if calibration is not None:
             cand_sizes = [int(calibration["size"])]
         elif size is not None:
             cand_sizes = [int(size)]
         elif model == MODEL_EXACT:
-            lo_sz = max(14, (int(round(step_nat * 1.8)) // 2) * 2)
-            hi_sz = max(lo_sz + 2, int(round(step_nat * 3.3)))
+            min_mult = 1.1 if small_ok else 1.8
+            max_mult = 2.6 if small_ok else 3.3
+            lo_sz = max(10, (int(round(step_nat * min_mult)) // 2) * 2)
+            hi_sz = max(lo_sz + 2, int(round(step_nat * max_mult)))
             cand_sizes = list(range(lo_sz, hi_sz + 1, 2))
         else:
-            cand_sizes = sorted({max(14, int(round(step_nat * m))) for m in (1.9, 2.3, 2.7, 3.1)})
+            mults = (1.2, 1.5, 1.9, 2.3, 2.7) if small_ok else (1.9, 2.3, 2.7, 3.1)
+            cand_sizes = sorted({max(10, int(round(step_nat * m))) for m in mults})
 
         for fp in cand_fonts:
             nh_s1 = bool(calibration["no_hint"]) if calibration is not None else (fp.suffix.lower() == ".otf")
@@ -1521,13 +1763,13 @@ def solve_cjk_or_mixed_lattice(
                 adv = float(np.median(adv_s[: min(50, len(adv_s))]))
                 c_est = max(1, int(round(active_span / max(1.0, adv))))
                 n_list = [int(count)] if count is not None else sorted({max(1, c_est - 1), c_est, c_est + 1})
-                br_lo = max(6, int(round(sz * 0.52)))
-                br_hi = max(br_lo + 1, int(round(sz * 0.92)))
+                br_lo = max(4, int(round(sz * 0.45)))
+                br_hi = max(br_lo + 1, int(round(sz * 0.95)))
                 sx_hi = max(2, int(round(adv)))
                 cand_brs = _filter_brs(
                     oa, sp_s, g_cur.ys_rel, by_s, hg_s,
                     list(range(br_lo, br_hi + 1, 1 if model == MODEL_EXACT else 2)),
-                    pert_r=use_pert_r, check_blank=(model == MODEL_EXACT),
+                    pert_r=use_pert_r, check_blank=(model == MODEL_EXACT and not use_box_mean),
                 )
                 sx_arr = np.arange(0, sx_hi, 1 if model == MODEL_EXACT else 2, dtype=np.int32)
                 jobs_sx: list[int] = []
@@ -1566,7 +1808,7 @@ def solve_cjk_or_mixed_lattice(
     for _, fp, sz, _nh1, g_cur, sx0_c, br_c, n_ch_c in s2_top:
         obs_st = np.stack(g_cur.obs_alphas, axis=0).astype(np.float32)
         nh_opts = (bool(calibration["no_hint"]),) if calibration is not None else ((False, True) if fp.suffix.lower() == ".otf" else (False,))
-        sz_opts = [sz] if (size is not None or calibration is not None) else sorted({max(12, sz + d) for d in (-1, 0, 1)})
+        sz_opts = [sz] if (size is not None or calibration is not None) else sorted({max(10, sz + d) for d in (-1, 0, 1)})
         rp_c = calibration.get("render_params", RenderParams()) if (calibration and calibration.get("render_params")) else RenderParams()
         bk_c = str(calibration.get("backend", "freetype")) if calibration else "freetype"
         for nh in nh_opts:
@@ -1674,7 +1916,13 @@ def solve_cjk_or_mixed_lattice(
     best_text = ranked[0]["text"] if ranked else phys_only_text
     best_phys_total = float(ranked[0]["phys_cost"]) if ranked else float(win_unc)
     best_total_cost = float(ranked[0]["total_cost"]) if ranked else best_phys_total
-    positions = _positions_from_ranked(ranked, best_text, phys_only_text)
+    psf_floor = _excess_psf_floor(win_obs_st, sigma_obs) if model == MODEL_CONTINUOUS_PSF else 0.0
+    cjk_ex_nll = (best_phys_total - psf_floor) / max(1, n_active * win_obs_st.shape[0]) if model == MODEL_CONTINUOUS_PSF else None
+    cjk_fit_rmse = math.sqrt(max(0.0, best_phys_total) / n_pix) if model == MODEL_EXACT else 0.0
+    positions, honest_text = _merge_cjk_slot_and_seq_positions(
+        best_text, phys_only_text, ranked, slot_costs, charset, model, sigma_obs,
+        fit_alpha_rmse=cjk_fit_rmse, excess_nll=cjk_ex_nll,
+    )
     used_mixed = False
 
     # Optional unified variable-width mixed CJK+ASCII+punct pass
@@ -1697,8 +1945,16 @@ def solve_cjk_or_mixed_lattice(
                 else:
                     phys_ok = m_phys <= best_phys_total + 1.0
                 if phys_ok and m_tot < best_total_cost:
-                    ranked, honest_text, best_text, best_phys_total = m_ranked, m_honest, m_best, m_phys
-                    positions = _positions_from_ranked(ranked, best_text, m_best)
+                    ranked, best_text, best_phys_total = m_ranked, m_best, m_phys
+                    base_m_pos = _positions_from_ranked(ranked, best_text, m_best)
+                    m_ex_nll = (m_phys - psf_floor) / max(1, n_active * win_obs_st.shape[0]) if model == MODEL_CONTINUOUS_PSF else None
+                    m_fit_rmse = math.sqrt(max(0.0, m_phys) / n_pix) if model == MODEL_EXACT else 0.0
+                    positions, honest_text = _audit_variable_width_positions(
+                        best_text, base_m_pos, win_obs_st, win_g.xs_rel, win_g.ys_rel, sp_m, adv_m, None,
+                        by_m, xp_m, mixed_cs, int(win_sx0), int(win_br),
+                        model=model, pert_r=use_pert_r, sigma_obs=sigma_obs, sigma_pos=sigma_pos,
+                        fit_alpha_rmse=m_fit_rmse, excess_nll=m_ex_nll,
+                    )
                     sp_w, adv_w, hg_w, wg_w, by_w, xp_w, charset = sp_m, adv_m, hg_m, wg_m, by_m, xp_m, mixed_cs
                     used_mixed = True
 
@@ -2030,6 +2286,20 @@ def rerank_and_join_lines(
                 reg.positions = pos_l
                 reg.honest_text = "".join(hc)
                 reg.metrics.log_likelihood = round(-float(b_n), 4)
+                j_oa = oa1_st if p_idx == 3 else oa2_st
+                j_g = g1 if p_idx == 3 else g2_grid
+                j_sp, j_adv, j_gr = (sp1, adv1, gr1) if p_idx == 3 else (sp2, adv2, gr2)
+                j_by, j_xp, j_cs = (by1, xp1, l1_cs) if p_idx == 3 else (by2, xp2, l2_cs)
+                j_c = c1 if p_idx == 3 else c2
+                j_pr, j_sa, j_sp_p = (pr1, sa1, sp_p1) if p_idx == 3 else (pr2, sa2, sp_p2)
+                j_pre, j_suf = ("", bt2) if p_idx == 3 else (bt1, "")
+                reg.positions, reg.honest_text = _audit_variable_width_positions(
+                    b_txt, pos_l, j_oa, j_g.xs_rel, j_g.ys_rel, j_sp, j_adv, j_gr,
+                    j_by, j_xp, j_cs, int(round(j_c["sx0"])), int(round(j_c["base_rel"])),
+                    model=model, pert_r=j_pr, sigma_obs=j_sa, sigma_pos=j_sp_p,
+                    subseq=subseq, not_substr=not_substr, full_prefix=j_pre, full_suffix=j_suf,
+                    excess_nll=j_c.get("excess_nll_per_active"),
+                )
                 uniq = list(dict.fromkeys(p[p_idx] for p in pairs))[:8]
                 reg.candidates = [CandidateResult(text=t, score=round(-b_n, 4), engine=reg.engine, is_log_lik=True) for t in uniq]
                 reg.notes.append(f"joined_nll={best_j:.2f}")
@@ -2055,8 +2325,19 @@ def rerank_and_join_lines(
                         tied_best=max(1, len(alts)), local_gap=0.0 if is_u else 1.0,
                         is_uncertain=is_u, credible_set_95=alts[:16],
                     ))
-                reg.positions = pos_l
-                reg.honest_text = "".join(hc)
+                j_oa = oa1_st if p_idx == 3 else oa2_st
+                j_g = g1 if p_idx == 3 else g2_grid
+                j_sp, j_adv, j_gr = (sp1, adv1, gr1) if p_idx == 3 else (sp2, adv2, gr2)
+                j_by, j_xp, j_cs = (by1, xp1, l1_cs) if p_idx == 3 else (by2, xp2, l2_cs)
+                j_c = c1 if p_idx == 3 else c2
+                j_pre, j_suf = ("", bt2) if p_idx == 3 else (bt1, "")
+                reg.positions, reg.honest_text = _audit_variable_width_positions(
+                    b_txt, pos_l, j_oa, j_g.xs_rel, j_g.ys_rel, j_sp, j_adv, j_gr,
+                    j_by, j_xp, j_cs, int(round(j_c["sx0"])), int(round(j_c["base_rel"])),
+                    model=model, pert_r=0, sigma_obs=0.04, sigma_pos=0.0,
+                    subseq=subseq, not_substr=not_substr, full_prefix=j_pre, full_suffix=j_suf,
+                    fit_alpha_rmse=b_r,
+                )
                 b_r255 = b_r * 255.0
                 reg.metrics = ResidualMetrics(rmse=round(b_r255, 4), mae=round(b_r255 * 0.7, 4), max_err=round(b_r255, 4))
                 uniq = list(dict.fromkeys(p[p_idx] for p in pairs))[:8]

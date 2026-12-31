@@ -215,3 +215,103 @@ def test_unpixel_empty_fallback_routes_to_rust_box_mean(tmp_path: Path, monkeypa
     assert "unpixel_fallback=box_mean_lattice" in reg.notes
     assert any(n.startswith("box_mean=") for n in reg.notes)
     assert reg.best_text != ""
+
+
+def test_mean_srgb_9px_small_font_no_alpha_inflation_and_honest_cjk_mask(tmp_path: Path, monkeypatch):
+    import unmosaic.detect as detect_mod
+    from unmosaic.detect import probe_region_degradation
+
+    monkeypatch.setattr(detect_mod, "run_wechat_mosaic", lambda *a, **kw: {"ok": True, "rows": [{"status": "unmatched", "text": ""}]})
+    zh_font = resolve_font("zh")
+    truth = "明天去公园吃饭"
+    # Small 12px CJK text on a 9x9 mean_srgb green bubble (RGB=[157,242,159], ink=[22,22,22])
+    clean = render_line(truth, zh_font, size=12, width=162, height=36, x=18.0, baseline=24.0, advance=None, fg=0, bg=255, backend="freetype")
+    mos = apply_forward(clean, DegradationSpec(kind="mean_srgb", block_x=9.0, block_y=9.0))
+    alpha = np.clip((255.0 - mos) / 255.0, 0.0, 1.0)
+    green = np.array([157.0, 242.0, 159.0], dtype=np.float32)
+    ink = np.array([22.0, 22.0, 22.0], dtype=np.float32)
+    bub = np.clip((1.0 - alpha[..., None]) * green[None, None, :] + alpha[..., None] * ink[None, None, :], 0, 255).astype(np.uint8)
+    canvas = np.full((72, 200, 3), 248, dtype=np.uint8)
+    canvas[18:54, 18:180] = bub
+
+    # 1. probe_region_degradation must recover dark neutral ink, NOT diluted min_luma (~140+)
+    sp = probe_region_degradation(bub)
+    assert sp.kind == "mean_srgb"
+    assert sp.fg <= 35, f"expected fg<=35, got {sp.fg}"
+
+    # 2. Full solve must find small font (10..14px) with low alpha_rmse and honestly mask ambiguous slots
+    p = tmp_path / "mean9_cjk_small.png"
+    Image.fromarray(canvas).save(p)
+    rep = solve([p], lang="zh", mode="auto", font=zh_font)
+    assert len(rep.regions) == 1
+    reg = rep.regions[0]
+    assert reg.metrics.rmse / 255.0 < 0.06, f"rmse={reg.metrics.rmse} notes={reg.notes}"
+    assert reg.honest_text.count("□") >= max(1, len(reg.honest_text) // 2), f"expected honest masking, got {reg.honest_text!r} tied={[pos.tied_best for pos in reg.positions]}"
+    assert max(pos.tied_best for pos in reg.positions) > 10
+
+
+def test_variable_width_prefix_collapse_audit_honest_mask():
+    from unmosaic.lattice import _audit_variable_width_positions
+    from unmosaic.native import MODEL_EXACT
+    from unmosaic.raster import render_sprite_bank
+    from unmosaic.schema import PositionInfo
+
+    en_font = resolve_font("en", explicit="arial")
+    cs = "0123456789abcdef"
+    sp, adv, g2, hg, wg, by_g, xp_g = render_sprite_bank(en_font, 18.0, cs, box_mean=(9, 9))
+    # Construct a heavily diluted/ambiguous 1-row observation where all digits look similar
+    obs = np.full((1, 3, 6), 0.15, dtype=np.float32)
+    xr = np.array([-9, 0, 9, 18, 27, 36], dtype=np.int32)
+    yr = np.array([-9, 0, 9], dtype=np.int32)
+    # Pretend K-best sequence posterior collapsed to prob=1.0 (is_uncertain=False) on every char
+    collapsed = [
+        PositionInfo(index=i, best_char=ch, phys_char=ch, display_char=ch, tied_best=1, local_gap=10.0, is_uncertain=False)
+        for i, ch in enumerate("aaaa")
+    ]
+    audited, honest = _audit_variable_width_positions(
+        "aaaa", collapsed, obs, xr, yr, sp, adv, g2, by_g, xp_g, cs, 0, 12,
+        model=MODEL_EXACT, pert_r=0, sigma_obs=0.05, sigma_pos=0.0,
+    )
+    assert "□" in honest, f"expected audit to mask collapsed prefix positions, got {honest!r}"
+    assert any(p.tied_best > 1 for p in audited)
+
+
+def test_unique_width_audit_and_overdispersion_tempering():
+    from unmosaic.lattice import _audit_variable_width_positions, _merge_cjk_slot_and_seq_positions
+    from unmosaic.native import MODEL_CONTINUOUS_PSF
+    from unmosaic.raster import render_sprite_bank
+    from unmosaic.schema import PositionInfo, SlotCandidate
+
+    # 1. Unique-width proportional chars ('l', 'w') must still be audited against >=4 nearest-width neighbors
+    en_font = resolve_font("en", explicit="arial")
+    cs = "abcdefghijklmnopqrstuvwxyz0123456789 "
+    sp, adv, g2, hg, wg, by_g, xp_g = render_sprite_bank(en_font, 24.0, cs, compute_grad2=True)
+    obs = np.full((1, 3, 6), 0.25, dtype=np.float32)
+    xr = np.array([-8, 0, 8, 16, 24, 32], dtype=np.int32)
+    yr = np.array([-8, 0, 8], dtype=np.int32)
+    collapsed = [
+        PositionInfo(
+            index=i, best_char=ch, phys_char=ch, display_char=ch, tied_best=1, local_gap=20.0,
+            is_uncertain=False, top=[SlotCandidate(char=ch, score=0.0, prob=1.0)],
+        )
+        for i, ch in enumerate("lw")
+    ]
+    audited, honest = _audit_variable_width_positions(
+        "lw", collapsed, obs, xr, yr, sp, adv, g2, by_g, xp_g, cs, 0, 16,
+        model=MODEL_CONTINUOUS_PSF, pert_r=0, sigma_obs=0.05, sigma_pos=0.5, excess_nll=2.0,
+    )
+    assert len(audited[0].top) >= 4 and len(audited[1].top) >= 4
+    assert honest == "□□"
+
+    # 2. Overdispersion tempering masks false-confident CJK slot when excess_nll=2.0, preserves when excess_nll=0.0
+    cjk_cs = "甲乙丙丁"
+    ranked = [{"text": "甲", "phys_cost": 0.0, "total_cost": 0.0, "prob": 1.0}]
+    slot_costs = [np.array([0.0, 4.0, 5.5, 6.5], dtype=np.float64)]
+    pos_clean, honest_clean = _merge_cjk_slot_and_seq_positions(
+        "甲", "甲", ranked, slot_costs, cjk_cs, MODEL_CONTINUOUS_PSF, 0.05, excess_nll=0.0,
+    )
+    pos_mis, honest_mis = _merge_cjk_slot_and_seq_positions(
+        "甲", "甲", ranked, slot_costs, cjk_cs, MODEL_CONTINUOUS_PSF, 0.05, excess_nll=2.0,
+    )
+    assert honest_clean == "甲" and not pos_clean[0].is_uncertain
+    assert honest_mis == "□" and pos_mis[0].is_uncertain and pos_mis[0].tied_best > 1

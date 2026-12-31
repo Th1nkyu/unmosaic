@@ -39,7 +39,7 @@ def estimate_blur_params(
     # Do NOT take 5th/95th percentile of a heavily blurred image as fg:
     # Gaussian blur lifts stroke cores toward bg. Infer polarity from median instead.
     if median >= 127.0:
-        bg = int(round(float(np.clip(np.percentile(arr, 98), 220.0, 255.0))))
+        bg = int(round(float(np.clip(np.percentile(arr, 98), 128.0, 255.0))))
         fg = 0
     else:
         bg = int(round(float(np.clip(np.percentile(arr, 2), 0.0, 40.0))))

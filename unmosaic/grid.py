@@ -70,6 +70,75 @@ def _uniform_centers(length: int, b: float, off: float) -> np.ndarray:
     return np.asarray(cs, dtype=np.float64)
 
 
+def estimate_neutral_ink_rgb(
+    rgb_samples: np.ndarray,
+    *,
+    dark_on_light: bool | None = None,
+    linear: bool = False,
+) -> tuple[np.ndarray, int, float | None, bool]:
+    """Closed-form neutral-ink estimate from tinted-bubble RGB samples.
+
+    Solves (R,G,B) = (1 - a)*bg + a*(f,f,f) via channel slope r = d_lo / d_hi,
+    yielding f = (bg_lo - r * bg_hi) / (1 - r). Returns (bg_rgb, best_ch, fg_est, dark_on_light).
+    """
+    pts = np.asarray(rgb_samples, dtype=np.float32).reshape(-1, 3)
+    if pts.shape[0] == 0:
+        return np.array([255.0, 255.0, 255.0], dtype=np.float32), 1, None, True
+    spans = np.array([float(np.percentile(pts[:, c], 99) - np.percentile(pts[:, c], 1)) for c in range(3)])
+    if float(spans.max()) < 12.0:
+        spans = np.array([float(pts[:, c].max() - pts[:, c].min()) for c in range(3)])
+    best_ch = int(np.argmax(spans))
+    ch_vals = pts[:, best_ch]
+    med_v = float(np.median(ch_vals))
+    min_v = float(ch_vals.min())
+    max_v = float(ch_vals.max())
+    if dark_on_light is None:
+        dark_on_light = med_v >= 127.0 or (med_v - min_v) >= (max_v - med_v)
+
+    if dark_on_light:
+        bg_mask = ch_vals >= float(np.percentile(ch_vals, 80))
+    else:
+        bg_mask = ch_vals <= float(np.percentile(ch_vals, 20))
+    bg_rgb = np.median(pts[bg_mask] if np.any(bg_mask) else pts, axis=0).astype(np.float32)
+
+    c_lo = max((c for c in range(3) if c != best_ch), key=lambda c: abs(float(bg_rgb[c] - bg_rgb[best_ch])))
+    fg_est: float | None = None
+    if linear:
+        pts_w = np.power(np.clip(pts, 0.0, 255.0) / 255.0, 2.2) * 255.0
+        bg_w = np.power(np.clip(bg_rgb, 0.0, 255.0) / 255.0, 2.2) * 255.0
+    else:
+        pts_w = pts
+        bg_w = bg_rgb
+    min_w = float(pts_w[:, best_ch].min())
+    max_w = float(pts_w[:, best_ch].max())
+    if abs(float(bg_w[best_ch] - bg_w[c_lo])) >= 18.0:
+        if dark_on_light:
+            d_hi = bg_w[best_ch] - pts_w[:, best_ch]
+            d_lo = bg_w[c_lo] - pts_w[:, c_lo]
+        else:
+            d_hi = pts_w[:, best_ch] - bg_w[best_ch]
+            d_lo = pts_w[:, c_lo] - bg_w[c_lo]
+        d_hi_max = float(np.max(d_hi))
+        if d_hi_max >= 12.0:
+            ink_mask = d_hi >= max(12.0, 0.25 * d_hi_max)
+            if int(np.count_nonzero(ink_mask)) >= 3:
+                dh = d_hi[ink_mask].astype(np.float64)
+                dl = d_lo[ink_mask].astype(np.float64)
+                denom_r = float(np.sum(dh * dh))
+                if denom_r > 1e-6:
+                    r = float(np.sum(dh * dl) / denom_r)
+                    if abs(1.0 - r) >= 0.08:
+                        f_raw = (float(bg_w[c_lo]) - r * float(bg_w[best_ch])) / (1.0 - r)
+                        f_w: float | None = None
+                        if dark_on_light and -15.0 <= f_raw <= min_w + 15.0:
+                            f_w = float(np.clip(f_raw, 0.0, min_w))
+                        elif (not dark_on_light) and max_w - 15.0 <= f_raw <= 270.0:
+                            f_w = float(np.clip(f_raw, max_w, 255.0))
+                        if f_w is not None:
+                            fg_est = float(((f_w / 255.0) ** (1.0 / 2.2)) * 255.0) if linear else f_w
+    return bg_rgb, best_ch, fg_est, bool(dark_on_light)
+
+
 def _sample_active_alpha_at_centers(
     arrs: list[np.ndarray],
     spec: DegradationSpec,
@@ -80,60 +149,98 @@ def _sample_active_alpha_at_centers(
     a0 = np.asarray(arrs[0], dtype=np.float32)
     h, w = a0.shape[:2]
     is_scatter = spec.kind == "pixel_scatter"
+    is_rgb = a0.ndim == 3 and a0.shape[2] >= 3
     if xs_c.size == 0 or ys_c.size == 0:
         return [np.zeros((1, 1), dtype=np.float32) for _ in arrs], 0, 1, 0, 1
 
-    best_ch: int | None = None
-    if a0.ndim == 3 and a0.shape[2] >= 3:
-        best_contrast = -1.0
-        for ci in range(3):
-            ch_vals = a0[:, :, ci]
-            contrast = float(np.percentile(ch_vals, 90) - np.percentile(ch_vals, 5))
-            if contrast > best_contrast:
-                best_contrast = contrast
-                best_ch = ci
-
     half = 0 if is_scatter else (1 if min(float(spec.block_x), float(spec.block_y)) < 9.0 else 2)
-    raw_grids: list[np.ndarray] = []
+    raw_rgb_grids: list[np.ndarray] = []
+    raw_gray_grids: list[np.ndarray] = []
     for raw_a in arrs:
         arr = np.asarray(raw_a, dtype=np.float32)
-        chan = arr[:, :, best_ch if best_ch is not None else 1] if arr.ndim == 3 else arr
-        raw = np.zeros((ys_c.size, xs_c.size), dtype=np.float32)
-        for ri, yc in enumerate(ys_c):
-            yi = int(round(float(yc)))
-            y0, y1 = max(0, yi - half), min(h, yi + half + 1)
-            for ki, xc in enumerate(xs_c):
-                xi = int(round(float(xc)))
-                x0, x1 = max(0, xi - half), min(w, xi + half + 1)
-                raw[ri, ki] = float(np.median(chan[y0:y1, x0:x1]))
-        raw_grids.append(raw)
+        if is_rgb:
+            rgb_g = np.zeros((ys_c.size, xs_c.size, 3), dtype=np.float32)
+            for ri, yc in enumerate(ys_c):
+                yi = int(round(float(yc)))
+                y0, y1 = max(0, yi - half), min(h, yi + half + 1)
+                for ki, xc in enumerate(xs_c):
+                    xi = int(round(float(xc)))
+                    x0, x1 = max(0, xi - half), min(w, xi + half + 1)
+                    rgb_g[ri, ki] = np.median(arr[y0:y1, x0:x1, :3], axis=(0, 1))
+            raw_rgb_grids.append(rgb_g)
+        else:
+            raw = np.zeros((ys_c.size, xs_c.size), dtype=np.float32)
+            for ri, yc in enumerate(ys_c):
+                yi = int(round(float(yc)))
+                y0, y1 = max(0, yi - half), min(h, yi + half + 1)
+                for ki, xc in enumerate(xs_c):
+                    xi = int(round(float(xc)))
+                    x0, x1 = max(0, xi - half), min(w, xi + half + 1)
+                    raw[ri, ki] = float(np.median(arr[y0:y1, x0:x1]))
+            raw_gray_grids.append(raw)
 
-    if best_ch is not None or spec.bg < 235:
+    is_diluted = spec.kind in ("mean_srgb", "mean_linear", "jittered_mean", "gaussian_blur")
+    if is_rgb:
+        all_rgb = np.concatenate([g.reshape(-1, 3) for g in raw_rgb_grids], axis=0)
+        bg_rgb, best_ch, fg_est, dark_on_light = estimate_neutral_ink_rgb(all_rgb, linear=(spec.kind == "mean_linear"))
+        raw_grids = [g[:, :, best_ch] for g in raw_rgb_grids]
         all_raw = np.concatenate([g.ravel() for g in raw_grids])
-        bg_eff = float(np.percentile(all_raw, 90))
-        span = max(1.0, bg_eff - float(all_raw.min()))
-        dark = all_raw[all_raw < bg_eff - 0.80 * span]
-        fg_eff = float(np.median(dark)) if dark.size >= 3 else float(spec.fg)
+        bg_eff = float(bg_rgb[best_ch])
+        min_obs, max_obs = float(all_raw.min()), float(all_raw.max())
+        if is_diluted:
+            fg_eff = float(fg_est) if fg_est is not None else (0.0 if dark_on_light else 255.0)
+        else:
+            solid_obs = (min_obs <= 55.0) if dark_on_light else (max_obs >= 200.0)
+            if solid_obs:
+                span = max(1.0, abs(bg_eff - (min_obs if dark_on_light else max_obs)))
+                dark = all_raw[all_raw < bg_eff - 0.80 * span] if dark_on_light else all_raw[all_raw > bg_eff + 0.80 * span]
+                fg_eff = float(np.median(dark)) if dark.size >= 3 else float(spec.fg)
+            else:
+                fg_eff = float(fg_est) if fg_est is not None else (0.0 if dark_on_light else 255.0)
     else:
-        bg_eff = float(spec.bg)
-        fg_eff = float(spec.fg)
+        raw_grids = raw_gray_grids
+        all_raw = np.concatenate([g.ravel() for g in raw_grids])
+        med_v, min_obs, max_obs = float(np.median(all_raw)), float(all_raw.min()), float(all_raw.max())
+        dark_on_light = med_v >= 127.0 or (med_v - min_obs) >= (max_obs - med_v)
+        if is_diluted:
+            bg_eff = float(np.percentile(all_raw, 90)) if dark_on_light else float(np.percentile(all_raw, 10))
+            fg_eff = 0.0 if dark_on_light else 255.0
+        elif spec.bg < 235:
+            bg_eff = float(np.percentile(all_raw, 90))
+            span = max(1.0, bg_eff - min_obs)
+            dark = all_raw[all_raw < bg_eff - 0.80 * span]
+            fg_eff = float(np.median(dark)) if (min_obs <= 55.0 and dark.size >= 3) else float(spec.fg)
+        else:
+            bg_eff = float(spec.bg)
+            fg_eff = float(spec.fg)
 
     denom = float(bg_eff - fg_eff)
     if abs(denom) < 1.0:
         denom = 255.0
 
     raw0 = raw_grids[0].ravel()
-    bright = raw0[raw0 >= bg_eff - 0.15 * abs(denom)]
+    bright = raw0[raw0 >= bg_eff - 0.15 * abs(denom)] if bg_eff >= fg_eff else raw0[raw0 <= bg_eff + 0.15 * abs(denom)]
     bg_mad = float(np.median(np.abs(bright - float(np.median(bright))))) / abs(denom) if bright.size >= 4 else 0.0
     denoise_bg = bg_mad > 0.008
 
     fulls: list[np.ndarray] = []
     union_active = np.zeros((ys_c.size, xs_c.size), dtype=bool)
+    use_linear = spec.kind == "mean_linear"
+    if use_linear:
+        bg_lin = float((max(0.0, min(255.0, bg_eff)) / 255.0) ** 2.2)
+        fg_lin = float((max(0.0, min(255.0, fg_eff)) / 255.0) ** 2.2)
+        denom_lin = bg_lin - fg_lin
+        if abs(denom_lin) < 1e-4:
+            denom_lin = 1.0
     for raw in raw_grids:
-        full = np.clip((bg_eff - raw) / denom, 0.0, 1.0).astype(np.float32)
+        if use_linear:
+            raw_lin = np.power(np.clip(raw, 0.0, 255.0) / 255.0, 2.2)
+            full = np.clip((bg_lin - raw_lin) / denom_lin, 0.0, 1.0).astype(np.float32)
+        else:
+            full = np.clip((bg_eff - raw) / denom, 0.0, 1.0).astype(np.float32)
         if denoise_bg:
             full = np.where(full < 0.04, 0.0, full).astype(np.float32)
-        union_active |= full > 0.06
+        union_active |= full > (0.04 if is_diluted else 0.06)
         fulls.append(full)
 
     if not np.any(union_active):

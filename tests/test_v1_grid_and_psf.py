@@ -232,3 +232,51 @@ def test_freetype_mono_embedded_bitmap_msgothic_18px():
     for fp in fonts:
         sp, adv, *_ = render_sprite_bank(Path(fp), 18.0, charset, box_mean=(8, 8))
         assert sp.shape[0] == len(charset) and np.all(np.isfinite(sp))
+
+
+def test_estimate_neutral_ink_rgb_and_non_inflated_mean_alpha():
+    from unmosaic.grid import estimate_neutral_ink_rgb, extract_active_alpha_grids
+
+    # 1. Tinted WeChat green bubble [157, 242, 159] with neutral ink [22, 22, 22] and max coverage 0.39
+    bg = np.array([157.0, 242.0, 159.0], dtype=np.float32)
+    ink = np.array([22.0, 22.0, 22.0], dtype=np.float32)
+    covs = np.array([0.0] * 12 + [0.12, 0.22, 0.28, 0.35, 0.39, 0.31, 0.18, 0.25], dtype=np.float32)
+    samples = (1.0 - covs[:, None]) * bg[None, :] + covs[:, None] * ink[None, :]
+    bg_rgb, best_ch, fg_est, dark_on_light = estimate_neutral_ink_rgb(samples)
+    assert best_ch == 1
+    assert dark_on_light is True
+    assert np.max(np.abs(bg_rgb - bg)) < 1.0
+    assert fg_est is not None and abs(fg_est - 22.0) <= 3.0
+
+    # Extract alpha from a synthetic 9x9 mean_srgb green image -> must NOT inflate 0.39 -> 1.00
+    h, w = 45, 90
+    rgb = np.broadcast_to(bg[None, None, :], (h, w, 3)).copy()
+    for ci, c in enumerate((0.0, 0.15, 0.25, 0.39, 0.30, 0.18, 0.35, 0.20, 0.0, 0.0)):
+        rgb[18:27, ci * 9 : (ci + 1) * 9] = (1.0 - c) * bg + c * ink
+    spec = DegradationSpec(kind="mean_srgb", block_x=9.0, block_y=9.0, bg=210, fg=22)
+    alphas, *_ = extract_active_alpha_grids([rgb.astype(np.uint8)], spec)
+    assert float(alphas[0].max()) < 0.55 and abs(float(alphas[0].max()) - 0.39) < 0.04
+
+    # 2. Dark-mode tinted bubble [30, 80, 40] with bright neutral ink [240, 240, 240] (Red 30->240 has highest contrast)
+    bg_d = np.array([30.0, 80.0, 40.0], dtype=np.float32)
+    ink_d = np.array([240.0, 240.0, 240.0], dtype=np.float32)
+    s_dark = (1.0 - covs[:, None]) * bg_d[None, :] + covs[:, None] * ink_d[None, :]
+    _, ch_d, fg_d, dol_d = estimate_neutral_ink_rgb(s_dark)
+    assert ch_d == 0 and dol_d is False
+    assert fg_d is not None and abs(fg_d - 240.0) <= 3.0
+
+    # 3. Neutral white-bg mean_srgb (grayscale) must NOT inflate 0.35 -> 1.00
+    gray = np.full((36, 72), 255.0, dtype=np.float32)
+    gray[9:18, 18:27] = 255.0 * (1.0 - 0.35)
+    gray[9:18, 27:36] = 255.0 * (1.0 - 0.22)
+    g_spec = DegradationSpec(kind="mean_srgb", block_x=9.0, block_y=9.0, bg=255, fg=166)
+    g_alphas, *_ = extract_active_alpha_grids([gray], g_spec)
+    assert abs(float(g_alphas[0].max()) - 0.35) < 0.04
+
+    # 4. mean_linear recovery matches linear-light coverage
+    lin_rgb = np.power((1.0 - 0.35) * np.power(bg / 255.0, 2.2) + 0.35 * np.power(ink / 255.0, 2.2), 1.0 / 2.2) * 255.0
+    l_img = np.broadcast_to(bg[None, None, :], (45, 90, 3)).copy()
+    for ci in (2, 3, 4, 5):
+        l_img[18:27, ci * 9 : (ci + 1) * 9] = lin_rgb
+    l_alphas, *_ = extract_active_alpha_grids([l_img.astype(np.uint8)], DegradationSpec(kind="mean_linear", block_x=9.0, block_y=9.0, bg=210, fg=22))
+    assert abs(float(l_alphas[0].max()) - 0.35) < 0.05

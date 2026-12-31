@@ -474,7 +474,7 @@ def _solve_impl(
                         ))[:3]
                         if e_top:
                             esc_sizes_en = (
-                                sorted({max(14, int(round(float(en_cal["size"]))) + d) for d in (-2, 0, 2)})
+                                sorted({max(10, int(round(float(en_cal["size"]))) + d) for d in (-2, 0, 2)})
                                 if (size is None and en_cal.get("size") is not None)
                                 else None
                             )
@@ -740,7 +740,7 @@ def _solve_impl(
             l_bx_det = max(1.0, float(prepared[long_i_det][2].block_x))
             l_bo_det = max(1.0, float(lc_det.get("b_orig", l_bx_det)))
             est_sz = int(round(float(lc_det["size"]) * l_bx_det / l_bo_det))
-            esc_sizes = sorted({max(16, est_sz + d) for d in (-2, 0, 2)})
+            esc_sizes = sorted({max(10, est_sz + d) for d in (-2, 0, 2)})
         if esc_fonts:
             esc_specs: dict[int, DegradationSpec] = {}
             esc_order = sorted(prop_ordered, key=lambda i: -prepared[i][1].w)
