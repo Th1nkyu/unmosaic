@@ -10,7 +10,12 @@ from typing import Any
 import numpy as np
 
 from unmosaic.grid import NativeGrid, extract_active_alpha_grids, fit_native_grid
-from unmosaic.kernel import default_psf_sigmas, to_luma
+from unmosaic.kernel import (
+    build_block_distributions,
+    default_psf_sigmas,
+    score_marginal_log_likelihood,
+    to_luma,
+)
 from unmosaic.lm import LanguageModel
 from unmosaic.native import (
     INF_COST,
@@ -147,6 +152,142 @@ def build_mixed_charset(
     if extra_chars:
         base = "".join(dict.fromkeys(base + extra_chars))
     return base
+
+
+def _rescore_stochastic_canvas_exact(
+    texts: list[str],
+    obs_stack: np.ndarray,
+    xs_rel: np.ndarray,
+    ys_rel: np.ndarray,
+    sprites: np.ndarray,
+    advances: np.ndarray,
+    base_y: int,
+    x_pad: int,
+    charset: str,
+    sx_v: float,
+    br_v: float,
+    spec: DegradationSpec,
+) -> list[tuple[float, str]]:
+    """Re-score top DP candidates with exact 2D block histograms via kernel.build_block_distributions."""
+    if not texts:
+        return []
+    m_frames, n_rows, n_cols = obs_stack.shape
+    _, h_g, w_g = sprites.shape
+    bx, by = max(1.0, float(spec.block_x)), max(1.0, float(spec.block_y))
+    can_w = max(1, int(round(n_cols * bx)))
+    can_h = max(1, int(round(n_rows * by)))
+    x_org = 0.5 * bx - float(sx_v) - float(xs_rel[0])
+    y_top = int(round(base_y - float(br_v) + float(ys_rel[0]) - 0.5 * by))
+    sy0, sy1 = max(0, y_top), min(h_g, y_top + can_h)
+    dy0, sh = max(0, -y_top), max(0, sy1 - sy0)
+    sp_ink = (1.0 - sprites[:, sy0:sy1, :]) * 255.0
+    cmap = {ch: i for i, ch in enumerate(charset)}
+    fin = np.full((len(texts), can_h, can_w), 255.0, dtype=np.float32)
+    for ti, txt in enumerate(texts):
+        pen_x = 0.0
+        for ch in txt:
+            ci = cmap.get(ch)
+            if ci is None:
+                continue
+            gx = int(round(x_org + pen_x - x_pad))
+            s0, d0 = max(0, -gx), max(0, gx)
+            cw = min(w_g - s0, can_w - d0)
+            if sh > 0 and cw > 0:
+                fin[ti, dy0 : dy0 + sh, d0 : d0 + cw] = np.minimum(fin[ti, dy0 : dy0 + sh, d0 : d0 + cw], sp_ink[ci, :, s0 : s0 + cw])
+            pen_x += float(advances[ci])
+    eval_spec = DegradationSpec(
+        kind="stochastic_point", block_x=bx, block_y=by, offset_x=0.0, offset_y=0.0,
+        noise_std=spec.noise_std, dither_bound=spec.dither_bound, fg=0, bg=255,
+    )
+    obs_sigma = max(12.0, float(spec.noise_std) * 1.5 + 8.0)
+    hists, mins, maxs = build_block_distributions(fin, eval_spec, n_bins=16)
+    obs_flat = ((1.0 - obs_stack) * 255.0).reshape(m_frames, -1)
+    ll_tot = np.zeros(len(texts), dtype=np.float32)
+    for m in range(m_frames):
+        ll_tot += score_marginal_log_likelihood(obs_flat[m], hists, mins, maxs, obs_sigma=obs_sigma, dither_bound=spec.dither_bound)
+    order = np.argsort(-ll_tot)
+    return [(float(-ll_tot[int(i)]), texts[int(i)]) for i in order]
+
+
+def _polish_stochastic_canvas_exact(
+    init_resc: list[tuple[float, str]],
+    obs_stack: np.ndarray,
+    xs_rel: np.ndarray,
+    ys_rel: np.ndarray,
+    sprites: np.ndarray,
+    advances: np.ndarray,
+    base_y: int,
+    x_pad: int,
+    charset: str,
+    sx_v: float,
+    br_v: float,
+    spec: DegradationSpec,
+    *,
+    prefix: str = "",
+    suffix: str = "",
+    subseq: str = "",
+    not_substr: str = "",
+) -> list[tuple[float, str]]:
+    """Greedy 1-char substitution polish over top-3 stochastic candidates using exact 2D histograms."""
+    if not init_resc:
+        return []
+    resc = list(init_resc)
+    seen = {t for _, t in resc}
+    best_nll = resc[0][0]
+    for _ in range(3):
+        muts: list[str] = []
+        for _, base in resc[:3]:
+            for pos in range(len(base)):
+                if pos < len(prefix) or (suffix and pos >= len(base) - len(suffix)):
+                    continue
+                for ch in charset:
+                    m = base[:pos] + ch + base[pos + 1 :]
+                    if m in seen:
+                        continue
+                    if prefix and not m.startswith(prefix):
+                        continue
+                    if suffix and not m.endswith(suffix):
+                        continue
+                    if subseq and not _is_subseq(subseq, m):
+                        continue
+                    if not_substr and not_substr in m:
+                        continue
+                    seen.add(m)
+                    muts.append(m)
+        if not muts:
+            break
+        m_resc = _rescore_stochastic_canvas_exact(
+            muts, obs_stack, xs_rel, ys_rel, sprites, advances, base_y, x_pad, charset, sx_v, br_v, spec,
+        )
+        resc = sorted(resc + m_resc, key=lambda x: x[0])[:64]
+        if resc[0][0] >= best_nll - 1e-4:
+            break
+        best_nll = resc[0][0]
+    return resc
+
+
+def _extract_blur_alpha_grid(
+    norm_targets: list[np.ndarray],
+    spec: DegradationSpec,
+) -> tuple[NativeGrid, list[np.ndarray], np.ndarray, np.ndarray]:
+    """Nyquist-subsample a blurred text line into an alpha NativeGrid."""
+    h, w = norm_targets[0].shape[:2]
+    sig = max(0.5, float(spec.sigma_x))
+    step = max(2, min(4, int(round(sig * 1.4))))
+    fg_v, bg_v = float(spec.fg), float(spec.bg)
+    contrast = max(1.0, abs(bg_v - fg_v))
+    xs_rel = np.arange(0, w, step, dtype=np.int32)
+    ys_rel = np.arange(0, h, step, dtype=np.int32)
+    alphas: list[np.ndarray] = []
+    for arr in norm_targets:
+        a = (bg_v - arr) / contrast if fg_v < bg_v else (arr - bg_v) / contrast
+        alphas.append(np.clip(a, 0.0, 1.0)[np.ix_(ys_rel, xs_rel)].astype(np.float32))
+    ng = NativeGrid(
+        obs_alphas=alphas, xs_rel=xs_rel, ys_rel=ys_rel,
+        xs_nat=xs_rel, ys_nat=ys_rel, scale_x=1.0, scale_y=1.0,
+        b_lo=step, b_hi=step, is_alternating=False, edge_resid=0.0, label=f"blur_sub{step}",
+    )
+    return ng, alphas, xs_rel, ys_rel
 
 
 def _render_full_line_alpha(
@@ -993,35 +1134,32 @@ def solve_proportional_lattice(
     h, w = norm_targets[0].shape[:2]
     bx, by = (4.0, 4.0) if spec.kind == "pixel_scatter" else (float(spec.block_x), float(spec.block_y))
 
+    is_blur = spec.kind == "gaussian_blur"
+    blur_sig = max(0.5, float(spec.sigma_x)) if is_blur else 0.0
     is_mean_pert = spec.kind == "jittered_mean"
     use_box_mean = spec.kind in ("mean_srgb", "mean_linear", "jittered_mean")
+    use_linear_conv = use_box_mean or is_blur
     is_gmm_spec = (
         (spec.kind == "stochastic_point" and 0.0 < float(spec.jitter_radius) < min(bx, by) * 0.5)
         or spec.kind in ("jittered_mean", "pixel_scatter")
     )
-    use_box_cal = (
+    is_full_block_stoch = (
         spec.kind == "stochastic_point"
         and not is_gmm_spec
         and len(norm_targets) > 1
         and likelihood_model is None
     )
-    if use_box_cal:
-        from unmosaic.stochastic import solve_proportional_box_hist
-
-        return solve_proportional_box_hist(
-            targets, spec, charset=charset, font_paths=font_paths, size=size, sizes=sizes,
-            calibration=calibration, lang=lang, lm_weight=lm_weight, beam_width=beam_width,
-            margin=margin, min_gap=min_gap, subseq=subseq, not_substr=not_substr,
-        )
 
     if likelihood_model in (MODEL_CONTINUOUS_PSF, "continuous_psf"):
         model = MODEL_CONTINUOUS_PSF
-    elif likelihood_model in (MODEL_GMM_EXACT, "gmm_exact") or is_gmm_spec:
+    elif likelihood_model in (MODEL_GMM_EXACT, "gmm_exact") or is_gmm_spec or is_full_block_stoch:
         model = MODEL_GMM_EXACT
     else:
         model = MODEL_EXACT
 
-    if is_mean_pert:
+    if is_full_block_stoch:
+        pert_r = min(6, max(1, int(round(min(bx, by) * 0.45))))
+    elif is_mean_pert:
         pert_r = max(1, int(math.ceil(spec.jitter_radius if spec.jitter_radius > 0 else 2.0)))
     elif spec.kind == "pixel_scatter":
         pert_r = max(1, int(spec.scatter_radius if spec.scatter_radius > 0 else 2))
@@ -1032,6 +1170,9 @@ def solve_proportional_lattice(
 
     if model == MODEL_CONTINUOUS_PSF:
         sigma_obs, sigma_pos = default_psf_sigmas(spec, auto_escalated=True)
+    elif is_full_block_stoch:
+        sigma_obs = max(0.08, (float(spec.noise_std) + 0.6 * float(spec.dither_bound)) / 255.0)
+        sigma_pos = 0.0
     else:
         sigma_obs = max(0.04, (float(spec.noise_std) / (3.0 if is_mean_pert else 1.0) + 0.6 * float(spec.dither_bound)) / 255.0)
         sigma_pos = 0.0
@@ -1046,6 +1187,9 @@ def solve_proportional_lattice(
         obs_alphas = ng.obs_alphas
         xs_rel, ys_rel = ng.xs_rel, ng.ys_rel
         cand_grids = [ng]
+    elif is_blur:
+        ng_b, obs_alphas, xs_rel, ys_rel = _extract_blur_alpha_grid(norm_targets, spec)
+        cand_grids = [ng_b]
     else:
         cand_grids, obs_alphas, xs_rel, ys_rel = _candidate_grids_for_spec(
             targets, spec, bx, size, allow_alt=(model == MODEL_EXACT or model == MODEL_CONTINUOUS_PSF)
@@ -1092,7 +1236,10 @@ def solve_proportional_lattice(
             bh_p = max(1, int(round(bo_p if abs(bo_p - bx) > 1e-4 else by)))
             bw_p = max(1, int(round(bo_p)))
             bm = (bh_p, bw_p)
-        res = render_sprite_bank(fp_p, sz_p, charset, no_hint=nh_p, backend=backend, params=rp, box_mean=bm, compute_grad2=use_grad2)
+        res = render_sprite_bank(
+            fp_p, sz_p, charset, no_hint=nh_p, backend=backend, params=rp,
+            box_mean=bm, blur_sigma=blur_sig, compute_grad2=use_grad2,
+        )
         sprite_cache[key] = res
         return res
 
@@ -1139,15 +1286,39 @@ def solve_proportional_lattice(
         cand_fonts = list(font_paths) if font_paths else list_proportional_fonts(charset=charset)
         for g_cand in cand_grids:
             bo = _grid_step(g_cand, bx)
-            cand_sizes = _cand_sizes_for_bo(bo, bx, obs_alpha, by, size, sizes, is_diluted=use_box_mean)
-            sx_lo = -(max(1, int(round(bo))) // 2) if use_box_mean else 0
-            sx_max = max(int(round(bo)) + 4, int(round(max(cand_sizes) * 0.55)))
-            sx_g_i = list(range(sx_lo, max(2, sx_max)))
+            if is_blur:
+                act_rows_b = np.where(obs_alpha.max(axis=1) > 0.08)[0]
+                act_cols_b = np.where(obs_alpha.max(axis=0) > 0.08)[0]
+                y0_b = int(ys_rel[act_rows_b[0]]) if act_rows_b.size else 0
+                y1_b = int(ys_rel[act_rows_b[-1]]) if act_rows_b.size else h
+                x0_b = int(xs_rel[act_cols_b[0]]) if act_cols_b.size else 0
+                if size is not None:
+                    cand_sizes = [float(size)]
+                elif sizes is not None:
+                    cand_sizes = [float(s) for s in sizes]
+                else:
+                    h_b = max(12.0, float(y1_b - y0_b) - 1.5 * blur_sig)
+                    cand_sizes = sorted({max(10.0, float(int(round(h_b * m)))) for m in (0.85, 1.0, 1.15, 1.3)})
+                bm_b = max(4, int(round(max(1.0, blur_sig) * 3.0)))
+                sx_g_i = list(range(-x0_b - bm_b // 2, -x0_b + bm_b // 2 + 4, 2))
+                br_est = int(round(y0_b + (y1_b - y0_b) * 0.78))
+                br_g_i: list[int] | None = list(range(max(4, br_est - 6), br_est + 7, 2))
+            else:
+                cand_sizes = _cand_sizes_for_bo(bo, bx, obs_alpha, by, size, sizes, is_diluted=use_box_mean)
+                bo_i = max(1, int(round(bo)))
+                if use_box_mean:
+                    sx_lo = -(bo_i // 2)
+                    sx_max = bo_i - (bo_i // 2) + 2
+                else:
+                    sx_lo = 0
+                    sx_max = max(bo_i + 4, int(round(max(cand_sizes) * 0.55)))
+                sx_g_i = list(range(sx_lo, max(sx_lo + 2, sx_max)))
+                br_g_i = None
             for fp in cand_fonts:
                 nh_opts = (True, False) if fp.suffix.lower() == ".otf" else (False,)
                 for nh in nh_opts:
                     for sz in cand_sizes:
-                        cfg_specs.append((fp, sz, nh, g_cand, sx_g_i, None))
+                        cfg_specs.append((fp, sz, nh, g_cand, sx_g_i, br_g_i))
 
     has_desc = any(ch in "gjpqyQ,_;" for ch in charset)
 
@@ -1173,19 +1344,19 @@ def solve_proportional_lattice(
             br_hi += bh_b // 2
         cand_brs = br_grid if br_grid is not None else _filter_brs(
             obs_sub, sp, g_cur.ys_rel, by_g, hg, list(range(br_lo, br_hi + 1)),
-            pert_r=pert_r, check_blank=(model == MODEL_EXACT and not use_box_mean), has_descenders=has_desc,
+            pert_r=pert_r, check_blank=(model == MODEL_EXACT and not use_linear_conv), has_descenders=has_desc,
         )
         sx_arr = np.array(sx_grid, dtype=np.int32)
         sx_center = float(sx_arr[sx_arr.size // 2]) if sx_arr.size else 0.0
         br_center = sz_v * 0.65
         min_adv_i = max(1, int(round(float(np.min(adv)))))
-        has_c1 = obs_sub.shape[1] >= 2 and float(obs_sub[:, 1].max()) > 0.1 and float(obs_sub[:, 0].max()) <= 0.06
+        has_c1 = (not is_blur) and (not is_full_block_stoch) and obs_sub.shape[1] >= 2 and float(obs_sub[:, 1].max()) > 0.1 and float(obs_sub[:, 0].max()) <= 0.06
         c1_v = obs_sub[:, 1] if has_c1 else None
         pairs: list[tuple[float, float, float, int, int]] = []
         for br_i in cand_brs:
             if c1_v is not None and sx_arr.size > 0:
                 ys_i = by_g - br_i + g_cur.ys_rel
-                errs = _c1_err_vec(sp, ys_i, hg, wg, sx_arr, xp_g, c1_v, pert_r, overshoot_only=use_box_mean)
+                errs = _c1_err_vec(sp, ys_i, hg, wg, sx_arr, xp_g, c1_v, pert_r, overshoot_only=use_linear_conv)
                 thr = 0.08 if model == MODEL_EXACT else 0.12
                 keep = np.where((errs < thr) | (sx_arr >= min_adv_i))[0]
                 if keep.size == 0:
@@ -1202,7 +1373,7 @@ def solve_proportional_lattice(
         pairs.sort()
         return [(p[3], p[4]) for p in _interleave_c1_pairs(pairs, max_pairs)]
 
-    # Stage 1: fast batched prefix screen for large auto font banks
+    blur_bm_w = max(4, int(round(max(1.0, blur_sig) * 3.0))) if is_blur else 0
     s1_thr = 24 if model == MODEL_EXACT else 12
     if calibration is None and len(cfg_specs) > s1_thr:
         screen_cols = min(obs_alpha.shape[1], 14)
@@ -1232,11 +1403,11 @@ def solve_proportional_lattice(
                     continue
                 sx_a = np.array([p[0] for p in ep], dtype=np.int32)
                 br_a = np.array([p[1] for p in ep], dtype=np.int32)
-                bm_w_s = max(1, int(round(bo_s))) if use_box_mean else 0
+                bm_w_s = blur_bm_w if is_blur else (max(1, int(round(bo_s))) if use_box_mean else 0)
                 scores = dp_batch_score(
                     sc_stack, sc_xr, g_s.ys_rel, sp_s, adv_s, by_s, xp_s, sx_a, br_a,
                     grad2=g2_s, model=model, pert_r=pert_r, sigma_obs=sigma_obs, sigma_pos=sigma_pos,
-                    q=2, open_right=is_prefix, box_mean_w=bm_w_s, beam_k=12,
+                    q=2, open_right=is_prefix, box_mean_w=bm_w_s, beam_k=(8 if use_linear_conv else 12),
                 )
                 bi = int(np.argmin(scores))
                 val = float(scores[bi])
@@ -1256,10 +1427,11 @@ def solve_proportional_lattice(
         cfg_specs = new_cfgs
 
     # Stage 2: batched full-line scoring across surviving configs
-    coarse_q = 2 if use_box_mean else (4 if obs_alpha.shape[1] > 16 else 2)
+    coarse_q = 2 if use_linear_conv else (4 if obs_alpha.shape[1] > 16 else 2)
     s2_cap = 256 if (native_ok and len(cfg_specs) <= 16 and model == MODEL_EXACT) else (64 if native_ok else 20)
     best_cost = INF_COST
     best_by_font: dict[tuple[str, float], tuple[float, dict[str, Any]]] = {}
+    stoch_top_pairs: list[tuple[int, int]] = []
     fp0, sz0, nh0, g0, sx0_l, _ = cfg_specs[0]
     best_cfg: dict[str, Any] = {
         "font_path": str(fp0),
@@ -1279,11 +1451,11 @@ def solve_proportional_lattice(
             continue
         sx_a = np.array([p[0] for p in ep], dtype=np.int32)
         br_a = np.array([p[1] for p in ep], dtype=np.int32)
-        bm_w_2 = max(1, int(round(bo))) if use_box_mean else 0
+        bm_w_2 = blur_bm_w if is_blur else (max(1, int(round(bo))) if use_box_mean else 0)
         scores = dp_batch_score(
             obs_stack, g_cur.xs_rel, g_cur.ys_rel, sp, adv, by_g, xp_g, sx_a, br_a,
             grad2=g2, model=model, pert_r=pert_r, sigma_obs=sigma_obs, sigma_pos=sigma_pos,
-            q=coarse_q, box_mean_w=bm_w_2, beam_k=16,
+            q=coarse_q, box_mean_w=bm_w_2, beam_k=(10 if use_linear_conv else 16),
         )
         bi = int(np.argmin(scores))
         sc_val = float(scores[bi])
@@ -1304,9 +1476,25 @@ def solve_proportional_lattice(
         prev_f = best_by_font.get(fk)
         if prev_f is None or metric_val < prev_f[0]:
             best_by_font[fk] = (metric_val, cfg_d)
-        if sc_val < best_cost:
+        if sc_val < best_cost - 1e-6 or (abs(sc_val - best_cost) <= 1e-6 and abs(float(sx_a[bi])) < abs(float(best_cfg["sx0"]))):
             best_cost = sc_val
             best_cfg = cfg_d
+            if is_full_block_stoch:
+                picked: list[tuple[int, int]] = []
+                ord_s = np.argsort(scores)
+                for idx_s in ord_s:
+                    pair_s = (int(sx_a[idx_s]), int(br_a[idx_s]))
+                    if all(abs(pair_s[0] - p[0]) >= 2 for p in picked):
+                        picked.append(pair_s)
+                        if len(picked) >= 8:
+                            break
+                for idx_s in ord_s:
+                    if len(picked) >= 8:
+                        break
+                    pair_s = (int(sx_a[idx_s]), int(br_a[idx_s]))
+                    if pair_s not in picked:
+                        picked.append(pair_s)
+                stoch_top_pairs = picked
 
     # Fine refinement around winning config (size ±1, sx0 ±1, br ±1, plus no_hint=True check on non-OTF)
     win_fp = Path(best_cfg["font_path"])
@@ -1316,9 +1504,9 @@ def solve_proportional_lattice(
     win_bo = float(best_cfg["b_orig"])
     c_sx = int(round(float(best_cfg["sx0"])))
     c_br = int(round(float(best_cfg["base_rel"])))
-    bm_w_win = max(1, int(round(win_bo))) if use_box_mean else 0
-    sx_lo_r = -(bm_w_win // 2) if use_box_mean else 0
-    sx_lim = max(int(round(win_bo)) + 4, c_sx + 4)
+    bm_w_win = blur_bm_w if is_blur else (max(1, int(round(win_bo))) if use_box_mean else 0)
+    sx_lo_r = (c_sx - 4) if is_blur else (-(bm_w_win // 2) if use_box_mean else 0)
+    sx_lim = (c_sx + 5) if is_blur else ((bm_w_win - (bm_w_win // 2) + 2) if use_box_mean else max(int(round(win_bo)) + 4, c_sx + 4))
     sz_deltas = (-2.0, -1.0, 0.0, 1.0, 2.0) if use_box_mean else (-1.0, 0.0, 1.0)
     refine_sizes = [v for v in (win_sz + d for d in sz_deltas) if v >= 10.0] if size is None else [win_sz]
     r_pairs = [
@@ -1328,9 +1516,7 @@ def solve_proportional_lattice(
         if sx_lo_r <= c_sx + ds < sx_lim and c_br + db >= 4
     ]
     if r_pairs:
-        rsx = np.array([p[0] for p in r_pairs], dtype=np.int32)
-        rbr = np.array([p[1] for p in r_pairs], dtype=np.int32)
-        ref_q = 2 if use_box_mean else 4
+        ref_q = 2 if use_linear_conv else 4
         r_pairs_wide = (
             [(sx_i, c_br + db) for sx_i in range(sx_lo_r, sx_lim) for db in (-2, -1, 0, 1, 2) if c_br + db >= 4]
             if use_box_mean
@@ -1344,11 +1530,12 @@ def solve_proportional_lattice(
             sc_r = dp_batch_score(
                 obs_stack, win_g.xs_rel, win_g.ys_rel, sp_r, adv_r, by_r, xp_r, rsx_u, rbr_u,
                 grad2=g2_r, model=model, pert_r=pert_r, sigma_obs=sigma_obs, sigma_pos=sigma_pos,
-                q=ref_q, box_mean_w=bm_w_win, beam_k=20,
+                q=ref_q, box_mean_w=bm_w_win, beam_k=(12 if use_linear_conv else 20),
             )
             bi = int(np.argmin(sc_r))
-            if float(sc_r[bi]) < best_cost:
-                best_cost = float(sc_r[bi])
+            sc_ri = float(sc_r[bi])
+            if sc_ri < best_cost - 1e-6 or (abs(sc_ri - best_cost) <= 1e-6 and abs(float(rsx_u[bi])) < abs(float(best_cfg["sx0"]))):
+                best_cost = sc_ri
                 best_cfg = {
                     **best_cfg,
                     "size": int(r_sz) if float(r_sz).is_integer() else float(r_sz),
@@ -1363,7 +1550,7 @@ def solve_proportional_lattice(
                 np.array([int(round(best_cfg["sx0"]))], dtype=np.int32),
                 np.array([int(round(best_cfg["base_rel"]))], dtype=np.int32),
                 grad2=g2_nh, model=model, pert_r=pert_r, sigma_obs=sigma_obs, sigma_pos=sigma_pos,
-                q=ref_q, box_mean_w=bm_w_win, beam_k=20,
+                q=ref_q, box_mean_w=bm_w_win, beam_k=(12 if use_linear_conv else 20),
             )
             nh_metric = _metric_from_cost(float(sc_nh[0]), model, n_pix)
             cur_metric = _metric_from_cost(best_cost, model, n_pix)
@@ -1376,7 +1563,7 @@ def solve_proportional_lattice(
     # Optional bounded RenderParams refinement on winning exact fit when rmse > 0.008
     win_rp = calibration.get("render_params", RenderParams()) if (calibration and calibration.get("render_params")) else RenderParams()
     win_backend = str(calibration.get("backend", "freetype")) if calibration else "freetype"
-    if model == MODEL_EXACT and calibration is None:
+    if model == MODEL_EXACT and calibration is None and not is_blur:
         cur_rmse = _metric_from_cost(best_cost, MODEL_EXACT, n_pix)
         if cur_rmse > 0.008:
             bm = (max(1, int(round(win_bo if abs(win_bo - bx) > 1e-4 else by))), max(1, int(round(win_bo)))) if use_box_mean else None
@@ -1400,6 +1587,7 @@ def solve_proportional_lattice(
         best_by_font[win_key] = (win_metric, dict(best_cfg))
     best_cfg["top_cals"] = [v[1] for v in sorted(best_by_font.values(), key=lambda t: t[0])[:6]]
     best_cfg["n_cols"] = int(obs_alpha.shape[1])
+    best_cfg["n_active"] = int(n_active)
 
     # Final unified variable-width DFA DP decode
     dp_sp, dp_adv, dp_g2, dp_hg, dp_wg, dp_by, dp_xp = _get_sprites(
@@ -1408,8 +1596,8 @@ def solve_proportional_lattice(
     dp_sx = int(round(float(best_cfg["sx0"])))
     dp_br = int(round(float(best_cfg["base_rel"])))
     top_k = max(32, int(beam_width))
-    dp_q = 2 if use_box_mean else 4
-    dp_beam_k = max(24, 4 * 6) if use_box_mean else 16
+    dp_q = 2 if use_linear_conv else 4
+    dp_beam_k = 24 if use_linear_conv else 16
     raw_paths = dp_variable_width(
         obs_stack, win_g.xs_rel, win_g.ys_rel, dp_sp, dp_adv, dp_by, dp_xp, dp_sx, dp_br,
         grad2=dp_g2, model=model, pert_r=pert_r, sigma_obs=sigma_obs, sigma_pos=sigma_pos,
@@ -1456,9 +1644,65 @@ def solve_proportional_lattice(
         best_cfg["sigma_alpha"] = float(sigma_obs)
         best_cfg["sigma_pos"] = float(sigma_pos)
 
-    # Sort pool by raw physical cost; for exact box_mean re-score top 32 with full-line additive compositing
+    # Sort pool by raw physical cost; re-score top 32 for linear-conv (additive) or full-block stochastic (2D block histograms)
     pool_items.sort(key=lambda t: t[1])
-    if model == MODEL_EXACT and use_box_mean and pool_items:
+    if is_full_block_stoch and pool_items:
+        cand_pairs_s: list[tuple[int, int]] = []
+        for p_s in [(dp_sx, dp_br)] + stoch_top_pairs:
+            if p_s not in cand_pairs_s:
+                cand_pairs_s.append(p_s)
+            if len(cand_pairs_s) >= 8:
+                break
+        best_stoch: tuple[float, int, int, list[tuple[float, str]]] | None = None
+        for sx_t, br_t in cand_pairs_s:
+            if (sx_t, br_t) == (dp_sx, dp_br):
+                txts_t = [t[2] for t in pool_items[:32]]
+            else:
+                rp_t = dp_variable_width(
+                    obs_stack, win_g.xs_rel, win_g.ys_rel, dp_sp, dp_adv, dp_by, dp_xp, sx_t, br_t,
+                    grad2=dp_g2, model=model, pert_r=pert_r, sigma_obs=sigma_obs, sigma_pos=sigma_pos,
+                    q=dp_q, k_keep=6, subseq_ids=subseq_ids, kmp_table=kmp_np,
+                    prefix_ids=prefix_ids, suffix_ids=suffix_ids,
+                    accept_any_subseq=accept_partial_subseq,
+                    char_unigram=uni_arr, lm_weight=in_dp_lm_w,
+                    box_mean_w=bm_w_win, beam_k=dp_beam_k,
+                    top_k=32, max_len=max(16, int(obs_alpha.shape[1]) * 2),
+                )
+                txts_t = ["".join(charset[i] for i in ids) for _, _, ids, _ in rp_t]
+            if not txts_t:
+                continue
+            resc_t = _rescore_stochastic_canvas_exact(
+                txts_t, obs_stack, win_g.xs_rel, win_g.ys_rel,
+                dp_sp, dp_adv, dp_by, dp_xp, charset, float(sx_t), float(br_t), spec,
+            )
+            if resc_t and (best_stoch is None or resc_t[0][0] < best_stoch[0]):
+                best_stoch = (resc_t[0][0], sx_t, br_t, resc_t)
+        if best_stoch is not None:
+            _, dp_sx, dp_br, resc_s = best_stoch
+            # Local +-1px alignment refinement on top-16 candidates
+            top16_txts = [t for _, t in resc_s[:16]]
+            for ds_f in (-1, 0, 1):
+                for db_f in (-1, 0, 1):
+                    if ds_f == 0 and db_f == 0:
+                        continue
+                    sx_f, br_f = dp_sx + ds_f, dp_br + db_f
+                    if br_f < 4:
+                        continue
+                    r_f = _rescore_stochastic_canvas_exact(
+                        top16_txts, obs_stack, win_g.xs_rel, win_g.ys_rel,
+                        dp_sp, dp_adv, dp_by, dp_xp, charset, float(sx_f), float(br_f), spec,
+                    )
+                    if r_f and r_f[0][0] < resc_s[0][0]:
+                        dp_sx, dp_br, resc_s = sx_f, br_f, r_f
+            best_cfg["sx0"] = float(dp_sx)
+            best_cfg["base_rel"] = float(dp_br)
+            resc_s = _polish_stochastic_canvas_exact(
+                resc_s, obs_stack, win_g.xs_rel, win_g.ys_rel,
+                dp_sp, dp_adv, dp_by, dp_xp, charset, float(dp_sx), float(dp_br), spec,
+                prefix=prefix, suffix=suffix, subseq=subseq, not_substr=not_substr,
+            )
+            pool_items = [(nll_s, nll_s, txt_s) for nll_s, txt_s in resc_s]
+    elif model == MODEL_EXACT and use_linear_conv and pool_items:
         rescored: list[tuple[float, float, str]] = []
         for tot_p, _ph_p, txt_p in pool_items[:32]:
             r_true, _ = _render_full_line_alpha(
@@ -1528,14 +1772,14 @@ def solve_proportional_lattice(
             subseq=subseq, not_substr=not_substr, full_prefix=prefix, full_suffix=suffix,
             fit_alpha_rmse=(_metric_from_cost(best_phys, MODEL_EXACT, n_pix) if model == MODEL_EXACT else 0.0),
             excess_nll=best_cfg.get("excess_nll_per_active"),
-            additive=use_box_mean,
+            additive=use_linear_conv,
         )
 
     # Exact metrics & legacy engine label
     if model == MODEL_EXACT:
         best_rmse = _metric_from_cost(best_phys, MODEL_EXACT, n_pix) if pool_items else 999.0
         best_rmse_255 = best_rmse * 255.0
-        engine = "unmosaic.proportional_point"
+        engine = "unmosaic.proportional_blur" if is_blur else "unmosaic.proportional_point"
         metrics = ResidualMetrics(rmse=round(best_rmse_255, 4), mae=round(best_rmse_255 * 0.7, 4), max_err=round(best_rmse_255, 4))
         cands = [
             CandidateResult(text=txt, score=round(_metric_from_cost(ph, MODEL_EXACT, n_pix) * 255.0, 4), engine=engine)
@@ -1548,10 +1792,10 @@ def solve_proportional_lattice(
         if best_text:
             det_rmse, _ = _render_full_line_alpha(
                 best_text, obs_alpha, dp_sp, dp_adv, dp_hg, dp_wg, dp_by, dp_xp,
-                charset, float(dp_sx), float(dp_br), win_g.xs_rel, win_g.ys_rel, additive=use_box_mean,
+                charset, float(dp_sx), float(dp_br), win_g.xs_rel, win_g.ys_rel, additive=use_linear_conv,
             )
         det_rmse_255 = det_rmse * 255.0
-        engine = "unmosaic.proportional_perturbed"
+        engine = "unmosaic.proportional_stochastic" if is_full_block_stoch else "unmosaic.proportional_perturbed"
         metrics = ResidualMetrics(
             rmse=round(det_rmse_255, 4), mae=round(det_rmse_255 * 0.7, 4), max_err=round(det_rmse_255, 4),
             log_likelihood=round(-float(best_phys), 4),
@@ -2008,7 +2252,7 @@ def solve_cjk_or_mixed_lattice(
     use_grad2 = model == MODEL_CONTINUOUS_PSF
     use_box_mean = spec.kind in ("mean_srgb", "mean_linear", "jittered_mean")
     use_rescorer = rescorer if rescorer is not None else build_rescorer(lm_weight=lm_weight)
-    pen_n = 0.8 if model != MODEL_EXACT else (0.005 if use_box_mean else 0.015)
+    pen_n = 0.8 if model != MODEL_EXACT else (0.001 if use_box_mean else 0.015)
     native_ok = has_native_core()
 
     def _bm_for_grid(g_ref: NativeGrid) -> tuple[int, int] | None:
@@ -2334,6 +2578,7 @@ def solve_cjk_or_mixed_lattice(
         "nll": float(best_phys_total) if is_ll else None,
         "excess_nll_per_active": excess_nll_per_active,
         "alpha_rmse": float(det_rmse),
+        "n_active": int(n_active),
         "native_grid": win_g,
         "render_params": win_rp,
         "backend": win_backend,

@@ -525,8 +525,8 @@ def _solve_impl(
                         en_ex = en_cal.get("excess_nll_per_active")
                         zh_ex = zh_meta.get("excess_nll_per_active")
                         if en_ex is not None and zh_ex is not None:
-                            en_bic = float(en_ex) + 0.5 * math.log(len(en_cs)) / max(1.0, len(en_reg.best_text))
-                            zh_bic = float(zh_ex) + 0.5 * math.log(2000) / max(1.0, len(zh_reg.best_text))
+                            en_bic = float(en_ex) + 0.5 * max(1, len(en_reg.best_text)) * math.log(len(en_cs)) / max(1.0, float(en_cal.get("n_active", 1)))
+                            zh_bic = float(zh_ex) + 0.5 * max(1, len(zh_reg.best_text)) * math.log(2000) / max(1.0, float(zh_meta.get("n_active", 1)))
                         else:
                             en_bic = -float(en_reg.metrics.log_likelihood) + 0.5 * max(1, len(en_reg.best_text)) * math.log(len(en_cs))
                             zh_bic = -float(zh_reg.metrics.log_likelihood) + 0.5 * max(1, len(zh_reg.best_text)) * math.log(2000)
@@ -617,6 +617,24 @@ def _solve_impl(
                 reg.region_id, reg.box = rid, box
                 results_by_orig[orig_idx] = reg
                 continue
+            if charset is not None or (lang == "en" and font is not None):
+                use_cs = charset or "abcdefghijklmnopqrstuvwxyz0123456789 "
+                use_fonts = [resolve_font("en", explicit=font)] if font is not None else _en_ui_fonts(use_cs, None)
+                blur_spec = DegradationSpec(
+                    kind="gaussian_blur",
+                    sigma_x=float(spec.sigma_x or sigma or 2.0),
+                    sigma_y=float(spec.sigma_y or spec.sigma_x or sigma or 2.0),
+                    fg=spec.fg, bg=spec.bg,
+                )
+                b_reg, _ = solve_proportional_lattice(
+                    crop_frames, blur_spec, charset=use_cs, font_paths=use_fonts, size=size,
+                    lang="en", lm_weight=use_lm_weight, margin=margin, min_gap=min_gap,
+                    prefix=prefix, suffix=suffix, rescorer=rescorer, phys_gate=phys_gate,
+                )
+                if b_reg.best_text.strip() and b_reg.metrics.rmse <= 15.0:
+                    b_reg.region_id, b_reg.box = rid, box
+                    results_by_orig[orig_idx] = b_reg
+                    continue
             up = run_unpixel(primary, redaction="blur", font=font, font_size=size, charset=charset, prefix=prefix or None, frames=extra_frames or None)
             en_reg = _region_from_unpixel(box, spec, up, engine_label="unpixel.blur")
             en_reg.region_id = rid
@@ -655,9 +673,12 @@ def _solve_impl(
             results_by_orig[orig_idx] = s_reg
             continue
 
+        skip_unpixel = spec.kind in ("mean_srgb", "mean_linear") and (box.w / max(1.0, float(spec.block_x))) > 20.0
         use_bs = int(round(block)) if (block is not None and block > 0) else (int(round(spec.block_x)) if spec.block_x >= 2 else None)
         needs_crop = (spec.bg < 235) or (box.w < primary_arr.shape[1] - 4) or (box.h < primary_arr.shape[0] - 4)
-        if needs_crop:
+        if skip_unpixel:
+            up: dict[str, Any] = {"ok": False, "best_guess": ""}
+        elif needs_crop:
             norm_crop = np.clip((crop_arr - float(spec.fg)) / max(1.0, float(spec.bg - spec.fg)) * 255.0, 0.0, 255.0).astype(np.uint8) if spec.bg < 235 else np.clip(crop_arr, 0.0, 255.0).astype(np.uint8)
             with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
                 tmp_path = Path(tf.name)

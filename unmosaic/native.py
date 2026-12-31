@@ -229,11 +229,14 @@ def _py_cell_cost(
         return float(np.sum(0.5 * ((d * d) / var + math.log(2.0 * math.pi * var))))
     if 0 <= yi < h_g and 0 <= xi < w_g:
         pr = max(0, pert_r)
-        win_vals = np.zeros((2 * pr + 1) * (2 * pr + 1), dtype=np.float32)
+        step = max(1, pr // 2) if pr > 2 else 1
+        offs = range(-pr, pr + 1, step)
+        n_off = len(offs)
+        win_vals = np.zeros(n_off * n_off, dtype=np.float32)
         idx = 0
-        for dy in range(-pr, pr + 1):
+        for dy in offs:
             yy = yi + dy
-            for dx in range(-pr, pr + 1):
+            for dx in offs:
                 xx = xi + dx
                 if 0 <= yy < h_g and 0 <= xx < w_g:
                     win_vals[idx] = sprites[ci, yy, xx]
@@ -257,6 +260,7 @@ def _py_build_grid_ctx(
     var0: float,
     sig2: float,
     open_right: bool,
+    pert_r: int = 0,
 ) -> dict[str, Any] | None:
     _, n_rows, n_cols = obs.shape
     if n_cols == 0 or n_rows == 0 or advances.size == 0:
@@ -275,7 +279,8 @@ def _py_build_grid_ctx(
     if open_right:
         min_end = float(last_x) + 0.5
     elif n_cols >= 2:
-        min_end = max(0.5 * mean_adv, float(int(xs_int[-2]) - 2))
+        end_pad = max(2, int(pert_r)) if model == MODEL_GMM_EXACT else 2
+        min_end = max(0.5 * mean_adv, float(int(xs_int[-2]) - end_pad))
     else:
         min_end = 1.0
     k_len = max(1, max_x + max_adv + 16)
@@ -358,29 +363,41 @@ def _py_dp_batch_score(
     n_cols = obs.shape[2]
     out = np.full(sx0_arr.size, INF_COST, dtype=np.float32)
     for ji in range(sx0_arr.size):
-        gc = _py_build_grid_ctx(obs, xs_rel, ys_rel, advances, base_y, int(sx0_arr[ji]), int(br_arr[ji]), model, var0, sig2, open_right)
+        gc = _py_build_grid_ctx(obs, xs_rel, ys_rel, advances, base_y, int(sx0_arr[ji]), int(br_arr[ji]), model, var0, sig2, open_right, pert_r=pert_r)
         if gc is None:
             continue
         cost_mat = _py_cost_mat(obs, sprites, grad2, gc, x_pad, model, pert_r, var0, sp2, sig2)
         max_x = gc["max_x"]
         max_b = int(math.ceil(max_x * q)) + max(20, gc["max_adv"] * q)
         k_of_x = gc["k_of_x"]
+        xs_int = gc["xs_int"]
+        ys_int = gc["ys_int"]
+        n_rows = obs.shape[1]
         cum_bg = gc["cum_bg"]
         adv_f = gc["adv_f"]
         adv_i = gc["adv_i"]
-        buckets: list[tuple[float, float, float] | None] = [None] * (max_b + 1)
-        buckets[0] = (gc["init_cost"], gc["init_cost"], 0.0)
+        buckets: list[tuple[float, float, float, int, int] | None] = [None] * (max_b + 1)
+        buckets[0] = (gc["init_cost"], gc["init_cost"], 0.0, -1, 0)
         best_term = INF_COST
         for b in range(max_b):
             st = buckets[b]
             if st is None:
                 continue
-            tot, phys, pen = st
+            tot, phys, pen, last_ci, prev_p = st
             p_int = _round_even(pen)
             p_u = max(0, p_int)
             ke = k_of_x[min(p_u, len(k_of_x) - 1)]
             if pen >= gc["min_end"]:
-                cand = tot + float(cum_bg[n_cols] - cum_bg[ke])
+                if model == MODEL_GMM_EXACT and pert_r > 0 and last_ci >= 0:
+                    ke_bg = min(n_cols, max(ke, int(np.searchsorted(xs_int, p_int + pert_r + 1))))
+                    tail = float(cum_bg[n_cols] - cum_bg[ke_bg])
+                    for ka in range(ke, ke_bg):
+                        xi = int(xs_int[ka]) - prev_p + x_pad
+                        for ri in range(n_rows):
+                            tail += _py_cell_cost(obs, sprites, grad2, last_ci, int(ys_int[ri]), xi, ri, ka, model, pert_r, var0, sp2, sig2)
+                else:
+                    tail = float(cum_bg[n_cols] - cum_bg[ke])
+                cand = tot + tail
                 if cand < best_term:
                     best_term = cand
             if p_int >= max_x or p_u > max_x:
@@ -400,7 +417,7 @@ def _py_dp_batch_score(
                 ntot = tot + step_phys + u_b
                 prev = buckets[nb]
                 if prev is None or ntot < prev[0]:
-                    buckets[nb] = (ntot, phys + step_phys, np_x)
+                    buckets[nb] = (ntot, phys + step_phys, np_x, ci, p_int)
         out[ji] = best_term
     return out
 
@@ -441,11 +458,14 @@ def _py_dp_variable_width(
     var0 = max(1e-6, so * so)
     sp2 = sp * sp
     sig2 = max(1e-6, 2.0 * so * so)
-    gc = _py_build_grid_ctx(obs, xs_rel, ys_rel, advances, base_y, sx0, br, model, var0, sig2, open_right)
+    gc = _py_build_grid_ctx(obs, xs_rel, ys_rel, advances, base_y, sx0, br, model, var0, sig2, open_right, pert_r=pert_r)
     if gc is None:
         return []
     n_c = sprites.shape[0]
+    n_rows = obs.shape[1]
     n_cols = obs.shape[2]
+    xs_int = gc["xs_int"]
+    ys_int = gc["ys_int"]
     col_masks: list[set[int]] | None = None
     if col_cand_ids is not None and col_cand_ids.size > 0 and col_cand_ids.shape[1] > 0:
         col_masks = [{int(v) for v in col_cand_ids[k] if 0 <= int(v) < n_c} for k in range(min(n_cols, col_cand_ids.shape[0]))]
@@ -462,8 +482,8 @@ def _py_dp_variable_width(
     adv_f = gc["adv_f"]
     adv_i = gc["adv_i"]
     prune_gap = 2.5 if model == MODEL_EXACT else 18.0
-    buckets: list[dict[int, list[tuple[float, float, float, tuple[int, ...]]]]] = [{} for _ in range(max_b + 1)]
-    buckets[0][0] = [(gc["init_cost"], gc["init_cost"], 0.0, ())]
+    buckets: list[dict[int, list[tuple[float, float, float, int, tuple[int, ...]]]]] = [{} for _ in range(max_b + 1)]
+    buckets[0][0] = [(gc["init_cost"], gc["init_cost"], 0.0, 0, ())]
     term: list[tuple[float, float, int, tuple[int, ...]]] = []
     pref_t = tuple(prefix_ids)
     suff_t = tuple(suffix_ids)
@@ -477,14 +497,23 @@ def _py_dp_variable_width(
         for st, entries in st_map.items():
             ss = st // nf
             ks = st % nf
-            for tot, phys, pen, seq in entries:
+            for tot, phys, pen, prev_p, seq in entries:
                 if prune_active and tot > min_b_tot + prune_gap:
                     continue
                 p_int = _round_even(pen)
                 p_u = max(0, p_int)
                 ke = k_of_x[min(p_u, len(k_of_x) - 1)]
                 if pen >= gc["min_end"] and len(seq) >= len(pref_t) and (not suff_t or seq[-len(suff_t):] == suff_t):
-                    tail = float(cum_bg[n_cols] - cum_bg[ke])
+                    if model == MODEL_GMM_EXACT and pert_r > 0 and seq:
+                        last_ci = seq[-1]
+                        ke_bg = min(n_cols, max(ke, int(np.searchsorted(xs_int, p_int + pert_r + 1))))
+                        tail = float(cum_bg[n_cols] - cum_bg[ke_bg])
+                        for ka in range(ke, ke_bg):
+                            xi = int(xs_int[ka]) - prev_p + x_pad
+                            for ri in range(n_rows):
+                                tail += _py_cell_cost(obs, sprites, grad2, last_ci, int(ys_int[ri]), xi, ri, ka, model, pert_r, var0, sp2, sig2)
+                    else:
+                        tail = float(cum_bg[n_cols] - cum_bg[ke])
                     term.append((tot + tail, phys + tail, ss, seq))
                 if p_int >= max_x or p_u > max_x or len(seq) >= max_len:
                     continue
@@ -518,7 +547,7 @@ def _py_dp_variable_width(
                     dst = buckets[nb].setdefault(nst, [])
                     if len(dst) >= k_keep and ntot >= dst[-1][0]:
                         continue
-                    dst.append((ntot, phys + step_phys, np_x, seq + (ci,)))
+                    dst.append((ntot, phys + step_phys, np_x, p_int, seq + (ci,)))
                     dst.sort(key=lambda e: e[0])
                     if len(dst) > k_keep:
                         del dst[k_keep:]
@@ -734,8 +763,9 @@ def _py_box_mean_dp_core(
     if decode and col_cand_ids is not None and col_cand_ids.size > 0 and col_cand_ids.shape[1] > 0:
         col_masks = [{int(v) for v in col_cand_ids[k] if 0 <= int(v) < n_c} for k in range(min(n_cols, col_cand_ids.shape[0]))]
 
-    z_carry = np.zeros((3, n_rows), dtype=np.float32)
-    z_g2 = np.zeros((3, n_rows), dtype=np.float32) if use_g2 else None
+    max_open = 5
+    z_carry = np.zeros((max_open, n_rows), dtype=np.float32)
+    z_g2 = np.zeros((max_open, n_rows), dtype=np.float32) if use_g2 else None
     buckets: list[dict[int, list[tuple[float, float, float, float, int, np.ndarray, np.ndarray | None, tuple[int, ...]]]]] = [{} for _ in range(max_b + 1)]
     buckets[0][0] = [(init_cost, init_cost, init_cost, 0.0, k0_init, z_carry, z_g2, ())]
     best_term = INF_COST
@@ -757,17 +787,17 @@ def _py_box_mean_dp_core(
                 p_int = _round_even(pen)
                 if pen >= min_end and ((not decode) or (len(seq) >= len(pref_t) and (not suff_t or seq[-len(suff_t):] == suff_t))):
                     if open_right:
-                        tail = sum(_py_open_col_lb(obs, k_open + s, carry_a[s], model, var0, sp2, None) for s in range(3) if k_open + s < n_cols) if model == MODEL_EXACT else 0.0
+                        tail = sum(_py_open_col_lb(obs, k_open + s, carry_a[s], model, var0, sp2, None) for s in range(max_open) if k_open + s < n_cols) if model == MODEL_EXACT else 0.0
                     else:
                         tail = 0.0
-                        for s in range(3):
+                        for s in range(max_open):
                             kk = k_open + s
                             if kk >= n_cols:
                                 break
                             g_sl = carry_g[s] if (use_g2 and carry_g is not None) else None
                             tail += _py_score_col_pred(obs, kk, carry_a[s], g_sl, model, var0, sp2, sig2)
-                        if k_open + 3 < n_cols:
-                            tail += float(cum_bg[n_cols] - cum_bg[k_open + 3])
+                        if k_open + max_open < n_cols:
+                            tail += float(cum_bg[n_cols] - cum_bg[k_open + max_open])
                     t_tot, t_phys = c_tot + tail, c_phys + tail
                     if t_tot < best_term:
                         best_term = t_tot
@@ -800,8 +830,8 @@ def _py_box_mean_dp_core(
                     close_cost = 0.0
                     for kk in range(k_open, new_ko):
                         s = kk - k_open
-                        pred = carry_a[s].copy() if s < 3 else np.zeros(n_rows, dtype=np.float32)
-                        g_sl = (carry_g[s].copy() if (s < 3 and carry_g is not None) else np.zeros(n_rows, dtype=np.float32)) if use_g2 else None
+                        pred = carry_a[s].copy() if s < max_open else np.zeros(n_rows, dtype=np.float32)
+                        g_sl = (carry_g[s].copy() if (s < max_open and carry_g is not None) else np.zeros(n_rows, dtype=np.float32)) if use_g2 else None
                         xi = int(xs_int[kk]) - p_int + x_pad
                         if 0 <= xi < w_g:
                             pred += sp_y[ci, :, xi]
@@ -811,15 +841,15 @@ def _py_box_mean_dp_core(
                     u_b = (-lm_weight * float(char_unigram[ci])) if (char_unigram is not None and lm_weight != 0.0) else 0.0
                     n_phys = c_phys + close_cost
                     n_tot = c_tot + close_cost + u_b
-                    nc_a = np.zeros((3, n_rows), dtype=np.float32)
-                    nc_g = np.zeros((3, n_rows), dtype=np.float32) if use_g2 else None
+                    nc_a = np.zeros((max_open, n_rows), dtype=np.float32)
+                    nc_g = np.zeros((max_open, n_rows), dtype=np.float32) if use_g2 else None
                     lb = 0.0
-                    for s in range(3):
+                    for s in range(max_open):
                         kk = new_ko + s
                         if kk >= n_cols:
                             break
                         old_s = kk - k_open
-                        if 0 <= old_s < 3:
+                        if 0 <= old_s < max_open:
                             nc_a[s] = carry_a[old_s]
                             if use_g2 and nc_g is not None and carry_g is not None:
                                 nc_g[s] = carry_g[old_s]

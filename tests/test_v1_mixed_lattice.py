@@ -10,7 +10,7 @@ import numpy as np
 from PIL import Image
 
 from unmosaic.kernel import apply_forward
-from unmosaic.paths import VENV_PYTHON, resolve_font, utf8_env
+from unmosaic.paths import FONTS_DIR, VENV_PYTHON, resolve_font, utf8_env
 from unmosaic.pipeline import solve
 from unmosaic.raster import render_line
 from unmosaic.schema import DegradationSpec
@@ -396,3 +396,40 @@ def test_mean_srgb_cross_block_superposition_end_to_end(tmp_path: Path):
             f"{label}: real_alpha_rmse={real_alpha_rmse:.4f} != reported={alpha_rmse:.4f}"
         )
         _ = (a_full, ys_samp, xs_samp)
+
+
+def test_proportional_en_gaussian_blur_fast():
+    import time
+    from unmosaic.lattice import solve_proportional_lattice
+
+    en_font = FONTS_DIR / "arial.ttf"
+    if not en_font.is_file():
+        en_font = resolve_font("en")
+    clean = render_line("hello world", en_font, size=28, width=180, height=48, x=12.0, baseline=34.0, fg=0, bg=255, backend="freetype")
+    spec = DegradationSpec(kind="gaussian_blur", sigma_x=2.5, sigma_y=2.5, fg=0, bg=255)
+    blurred = apply_forward(clean, spec)
+
+    t0 = time.perf_counter()
+    reg, _ = solve_proportional_lattice(
+        [blurred], spec, charset="abcdefghijklmnopqrstuvwxyz ", font_paths=[en_font], size=28, lang="en", lm_weight=0.2,
+    )
+    dt = time.perf_counter() - t0
+    assert dt < 2.0, f"EN blur too slow: {dt:.2f}s"
+    assert reg.best_text.strip() == "hello world", f"got {reg.best_text!r}"
+    assert reg.metrics.rmse / 255.0 < 0.01
+
+
+def test_cjk_msyh_12px_b9_selects_size_12_and_honest_masks():
+    from unmosaic.lattice import solve_cjk_or_mixed_lattice
+
+    zh_font = FONTS_DIR / "msyh.ttc"
+    if not zh_font.is_file():
+        zh_font = resolve_font("zh")
+    clean = render_line("明天去公园", zh_font, size=12, width=100, height=28, x=14.0, baseline=20.0, fg=20, bg=245, backend="freetype")
+    spec = DegradationSpec(kind="mean_srgb", block_x=9.0, block_y=9.0, fg=20, bg=245)
+    obs = apply_forward(clean, spec)
+
+    reg, meta = solve_cjk_or_mixed_lattice([obs], spec, font_paths=[zh_font], lm_weight=0.25)
+    assert meta["size"] == 12, f"expected size=12, got {meta['size']} (rmse={reg.metrics.rmse/255:.4f} best={reg.best_text!r})"
+    assert reg.metrics.rmse / 255.0 < 0.02
+    assert "□" in reg.honest_text, f"expected honest masking on 12px/9px mean_srgb, got {reg.honest_text!r}"

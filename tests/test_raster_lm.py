@@ -68,3 +68,17 @@ def test_language_model_zh_and_en():
 
     en_lm = LanguageModel("en")
     assert en_lm.score_sequence("the quick") > en_lm.score_sequence("qxj kzvpq")
+
+
+def test_en_corpus_bigrams_trigrams_and_rescorer():
+    from unmosaic.rescorer import LocalNGramRescorer
+
+    en_lm = LanguageModel("en")
+    assert en_lm.bigram_logp("h", "e") > en_lm.bigram_logp("q", "z")
+    assert en_lm.bigram_logp("l", "l") > en_lm.bigram_logp("x", "q")
+    assert en_lm.trigram_logp("t", "h", "e") > 0.0
+    assert en_lm.trigram_logp("明", "天", "去") == 0.0
+
+    rescorer = LocalNGramRescorer()
+    s_good, s_bad = rescorer.score_candidates(["hello world", "xqzjk wprld"], lang="en")
+    assert s_good > s_bad + 10.0

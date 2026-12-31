@@ -1,4 +1,4 @@
-"""Two-pass vectorized single-line CJK Gaussian blur decoder + fixed-context tie audit."""
+"""Nyquist-subsampled pairwise-Markov CJK Gaussian blur decoder via Rust core."""
 
 from __future__ import annotations
 
@@ -13,8 +13,10 @@ from unmosaic.kernel import (
     separable_gaussian_blur,
     to_luma,
 )
+from unmosaic.lattice import _decode_cjk_box_mean_final
 from unmosaic.lm import LanguageModel
-from unmosaic.raster import build_glyph_bank, get_alphabet, get_variants, render_line
+from unmosaic.native import MODEL_EXACT, cjk_slot_batch
+from unmosaic.raster import get_alphabet, get_variants, render_line, render_sprite_bank
 from unmosaic.schema import (
     CandidateResult,
     DegradationSpec,
@@ -36,8 +38,6 @@ def estimate_blur_params(
     arr = to_luma(target)
     h, w = arr.shape
     median = float(np.median(arr))
-    # Do NOT take 5th/95th percentile of a heavily blurred image as fg:
-    # Gaussian blur lifts stroke cores toward bg. Infer polarity from median instead.
     if median >= 127.0:
         bg = int(round(float(np.clip(np.percentile(arr, 98), 128.0, 255.0))))
         fg = 0
@@ -58,11 +58,9 @@ def estimate_blur_params(
     x0, x1 = int(cols[0]), int(cols[-1]) + 1
     est_sigma = float(sigma) if sigma is not None else 2.5
     if sigma is None:
-        # Estimate blur sigma from the steepest horizontal edge gradient relative to contrast.
         gx = np.abs(np.diff(arr[y0:y1, :], axis=1))
         max_g = float(gx.max()) if gx.size else 1.0
         contrast = max(1.0, abs(float(bg - fg)))
-        # For a step edge blurred by Gaussian sigma, peak gradient ≈ contrast / (sqrt(2*pi) * sigma).
         est_sigma = float(np.clip(contrast / (math.sqrt(2.0 * math.pi) * max(1.0, max_g)), 0.8, 6.0))
         est_sigma = round(est_sigma * 2.0) / 2.0
 
@@ -98,7 +96,7 @@ def solve_cjk_blur_line(
     min_gap: float = 0.5,
     backend: str = "freetype",
 ) -> RegionResult:
-    """Decode a single-line CJK Gaussian-blurred image with full-line re-blurring and tie audit."""
+    """Decode a single-line CJK Gaussian-blurred image with Nyquist-subsampled pairwise-Markov DP."""
     arr = to_luma(target)
     h, w = arr.shape
     p_size, p_sigma, p_count, p_x, p_base, p_adv, p_fg, p_bg = estimate_blur_params(
@@ -113,104 +111,67 @@ def solve_cjk_blur_line(
     use_fg = int(fg) if fg is not None else p_fg
     use_bg = int(bg) if bg is not None else p_bg
 
-    spec = DegradationSpec(
-        kind="gaussian_blur",
-        sigma_x=use_sigma,
-        sigma_y=use_sigma,
-        fg=use_fg,
-        bg=use_bg,
-    )
+    spec = DegradationSpec(kind="gaussian_blur", sigma_x=use_sigma, sigma_y=use_sigma, fg=use_fg, bg=use_bg)
     chars = "".join(dict.fromkeys(extra_chars)) if alphabet_name == "custom" else get_alphabet(alphabet_name, extra=extra_chars)
-    lm = LanguageModel(lang="zh")
-
-    # Build padded glyph bank once and blur each glyph in a single vectorized pass per chunk
-    pad = max(4, math.ceil(3.0 * use_sigma) + 2)
-    cell_w = max(8, int(math.ceil(use_adv)) + 2 * pad)
-    kept, raw_bank = build_glyph_bank(
-        chars,
-        font_path,
-        size=use_size,
-        cell_w=cell_w,
-        cell_h=h,
-        x_off=float(pad),
-        baseline=use_base,
-        fg=use_fg,
-        bg=use_bg,
-        backend=backend,
-        use_cache=(alphabet_name != "custom"),
-    )
-    n_chars = len(kept)
-    if n_chars == 0:
+    if not chars:
         raise ValueError("No renderable characters in alphabet")
+    lm = LanguageModel(lang="zh")
+    uni = np.array([lm.unigram_logp(ch) for ch in chars], dtype=np.float32)
+    c_to_i = {ch: idx for idx, ch in enumerate(chars)}
+    bg_idx: dict[tuple[int, int], float] = {
+        (c_to_i[p[0]], c_to_i[p[1]]): float(v) * 0.25
+        for p, v in lm._zh_bigrams.items()
+        if len(p) == 2 and p[0] in c_to_i and p[1] in c_to_i
+    }
 
-    # Pass 1: score each slot's interior (least neighbor bleed) against pre-blurred glyph bank
-    chunk_size = 2048
-    phys_chars: list[str] = []
-    slot_topk: list[list[tuple[str, float]]] = []
+    step = max(2, min(4, int(round(use_sigma * 1.4))))
+    contrast = max(1.0, abs(float(use_bg - use_fg)))
+    alpha_full = (float(use_bg) - arr) / contrast if use_fg < use_bg else (arr - float(use_bg)) / contrast
+    xs_rel = np.arange(0, w, step, dtype=np.int32)
+    ys_rel = np.arange(0, h, step, dtype=np.int32)
+    obs_sub = np.clip(alpha_full, 0.0, 1.0)[np.ix_(ys_rel, xs_rel)].astype(np.float32)[None]
+    n_sub = max(1, int(obs_sub[0].size))
 
-    # Pre-blur chunks and score all slots without storing duplicate giant blurred arrays
-    slot_scores = np.empty((use_count, n_chars), dtype=np.float32)
-    # Interior window for Pass 1 shrinks inward slightly to minimize cross-glyph bleed
-    inset = min(use_adv * 0.12, max(0.0, use_sigma * 0.7))
+    sp, _adv_a, g2, _hg, _wg, by_g, xp_g = render_sprite_bank(
+        font_path, float(use_size), chars, no_hint=False, backend=backend, blur_sigma=use_sigma
+    )
+    bm_w = max(4, int(round(use_sigma * 3.0)))
+    sx0 = -int(round(use_x))
+    br = int(round(use_base))
+    if x is None or baseline is None:
+        ds_l = (-4, -2, 0, 2, 4) if x is None else (0,)
+        db_l = (-4, -2, 0, 2, 4) if baseline is None else (0,)
+        j_sx = [sx0 + ds for ds in ds_l for _db in db_l]
+        j_br = [br + db for _ds in ds_l for db in db_l]
+        j_nc = [use_count] * len(j_sx)
+        tots, _, _ = cjk_slot_batch(
+            obs_sub, xs_rel, ys_rel, sp, by_g, xp_g, use_adv,
+            np.array(j_sx, dtype=np.int32), np.array(j_br, dtype=np.int32), np.array(j_nc, dtype=np.int32),
+            grad2=g2, model=MODEL_EXACT, pert_r=0, sigma_obs=0.04, sigma_pos=0.0, pen_n=0.0,
+            box_mean_w=bm_w, k_slot=32,
+        )
+        bi = int(np.argmin(tots))
+        sx0, br = j_sx[bi], j_br[bi]
+        use_x, use_base = float(-sx0), float(br)
 
-    for start in range(0, n_chars, chunk_size):
-        end = min(n_chars, start + chunk_size)
-        blurred_chunk = separable_gaussian_blur(raw_bank[start:end], use_sigma, use_sigma, bg=float(use_bg))
-        for i in range(use_count):
-            gx0 = int(round(use_x + i * use_adv + inset))
-            gx1 = int(round(use_x + (i + 1) * use_adv - inset))
-            gx0 = max(0, min(w - 1, gx0))
-            gx1 = max(gx0 + 1, min(w, gx1))
-            # Corresponding range inside the padded glyph cell (where glyph starts at x_off=pad)
-            cx0 = int(round(pad + inset))
-            cx1 = cx0 + (gx1 - gx0)
-            if cx1 > cell_w:
-                cx1 = cell_w
-                gx1 = gx0 + (cx1 - cx0)
-            diff = blurred_chunk[:, :, cx0:cx1] - arr[None, :, gx0:gx1]
-            slot_scores[i, start:end] = np.sqrt(np.mean(diff * diff, axis=(1, 2)))
-
-    for i in range(use_count):
-        order = np.argsort(slot_scores[i])
-        phys_chars.append(kept[int(order[0])])
-        slot_topk.append([(kept[int(idx)], float(slot_scores[i, idx])) for idx in order[: min(top_k, n_chars)]])
-
-    phys_only_text = "".join(phys_chars)
-
-    # Pass 2: Beam search with exact full-line Gaussian re-blurring (models neighbor bleed exactly)
-    beams: list[tuple[float, str]] = [(0.0, "")]
-    for i in range(use_count):
-        cands_i = slot_topk[i][: min(top_k, max(8, beam_width))]
-        expanded: list[tuple[float, str]] = []
-        for prev_obj, pref in beams:
-            for ch, ch_rmse in cands_i:
-                seq = pref + ch
-                lm_pen = -lm_weight * lm.score_sequence(seq) if lm_weight > 0.0 else 0.0
-                # Incremental heuristic estimate before exact batch re-blurring
-                base_err = sum(dict(slot_topk[j]).get(seq[j], 100.0) for j in range(len(seq))) / len(seq)
-                expanded.append((base_err + lm_pen, seq))
-        expanded.sort(key=lambda item: item[0])
-        beams = expanded[:beam_width]
-
-    beam_texts = [seq for _, seq in beams]
-    if phys_only_text not in beam_texts:
+    eff_lm_w = float(lm_weight) * 2.0 * (0.005 ** 2)
+    v_cands, phys_only_text, _unc, slot_costs = _decode_cjk_box_mean_final(
+        obs_sub, xs_rel, ys_rel, sp, g2, by_g, xp_g,
+        use_adv, sx0, br, use_count, chars, uni, bg_idx,
+        model=MODEL_EXACT, sigma_obs=0.04, sigma_pos=0.0,
+        eff_lm_w=eff_lm_w, uni_bias=0.5, box_mean_w=bm_w,
+        k_slot=80, top_k=max(8, int(top_k), int(beam_width)),
+    )
+    beam_texts = [s for _, s in v_cands]
+    if phys_only_text and phys_only_text not in beam_texts:
         beam_texts.append(phys_only_text)
 
     px = use_x - len(prefix) * use_adv
     clean_batch = np.stack(
         [
             render_line(
-                prefix + s + suffix,
-                font_path,
-                size=use_size,
-                width=w,
-                height=h,
-                x=px,
-                baseline=use_base,
-                advance=use_adv,
-                fg=use_fg,
-                bg=use_bg,
-                backend=backend,
+                prefix + s + suffix, font_path, size=use_size, width=w, height=h,
+                x=px, baseline=use_base, advance=use_adv, fg=use_fg, bg=use_bg, backend=backend,
             )
             for s in beam_texts
         ],
@@ -226,88 +187,31 @@ def solve_cjk_blur_line(
     best_text = beam_texts[best_idx]
     best_pred = blur_batch[best_idx]
 
-    # Pass 3: Fixed-context full-alphabet single-slot tie audit across [slot - 3σ, slot + adv + 3σ]
     positions: list[PositionInfo] = []
     honest_chars: list[str] = []
     for i in range(use_count):
-        ctx_list = list(prefix + best_text + suffix)
-        ctx_list[len(prefix) + i] = " "
-        ctx_clean = render_line(
-            "".join(ctx_list),
-            font_path,
-            size=use_size,
-            width=w,
-            height=h,
-            x=px,
-            baseline=use_base,
-            advance=use_adv,
-            fg=use_fg,
-            bg=use_bg,
-            backend=backend,
-        )
-        ctx_blur = separable_gaussian_blur(ctx_clean, use_sigma, use_sigma, bg=float(use_bg))
-        sx_f = use_x + i * use_adv
-        wx0 = max(0, int(math.floor(sx_f - pad)))
-        wx1 = min(w, int(math.ceil(sx_f + use_adv + pad)))
-        ww = wx1 - wx0
-        # Align padded glyph cell (glyph at x_off=pad) onto window [wx0, wx1]
-        insert_x = int(round(sx_f - wx0 - pad))
-        src_x0 = max(0, -insert_x)
-        dst_x0 = max(0, insert_x)
-        copy_w = min(cell_w - src_x0, ww - dst_x0)
-
-        local_bg = ctx_blur[:, wx0:wx1]
-        local_tgt = arr[:, wx0:wx1]
-        scores = np.empty(n_chars, dtype=np.float32)
-        bg_f = float(use_bg)
-        for start in range(0, n_chars, chunk_size):
-            end = min(n_chars, start + chunk_size)
-            blurred_chunk = separable_gaussian_blur(raw_bank[start:end], use_sigma, use_sigma, bg=bg_f)
-            # Linearity of Gaussian blur lets us superpose each glyph's delta onto ctx_blur in O(1)!
-            pred_win = np.broadcast_to(local_bg[None, :, :], (end - start, h, ww)).copy()
-            if copy_w > 0:
-                delta = blurred_chunk[:, :, src_x0 : src_x0 + copy_w] - bg_f
-                pred_win[:, :, dst_x0 : dst_x0 + copy_w] = np.clip(
-                    pred_win[:, :, dst_x0 : dst_x0 + copy_w] + delta,
-                    0.0,
-                    255.0,
-                )
-            diff = pred_win - local_tgt[None, :, :]
-            scores[start:end] = np.sqrt(np.mean(diff * diff, axis=(1, 2)))
-
+        sc_rmse = np.sqrt(np.maximum(0.0, slot_costs[i]) / n_sub) * contrast
         phys_ch, tied_best, local_gap, is_unc, cred95, top_list = calibrate_ties(
-            scores, kept, margin=margin, min_gap=min_gap, is_log_lik=False
+            sc_rmse, chars, margin=margin, min_gap=min_gap, is_log_lik=False
         )
         disp = "□" if is_unc else best_text[i]
         honest_chars.append(disp)
         positions.append(
             PositionInfo(
-                index=i,
-                best_char=best_text[i],
-                phys_char=phys_ch,
-                display_char=disp,
-                tied_best=tied_best,
-                local_gap=round(local_gap, 4),
-                is_uncertain=is_unc,
-                credible_set_95=cred95,
-                top=top_list,
+                index=i, best_char=best_text[i], phys_char=phys_ch, display_char=disp,
+                tied_best=tied_best, local_gap=round(local_gap, 4), is_uncertain=is_unc,
+                credible_set_95=cred95, top=top_list,
             )
         )
 
     metrics = score_residual(best_pred, arr)
     ranked = sorted(
         [
-            CandidateResult(
-                text=beam_texts[k],
-                score=round(float(rmses[k]), 4),
-                engine="unmosaic.cjk_blur",
-                note=f"obj={joint_objs[k]:.4f}",
-            )
+            CandidateResult(text=beam_texts[k], score=round(float(rmses[k]), 4), engine="unmosaic.cjk_blur", note=f"obj={joint_objs[k]:.4f}")
             for k in range(len(beam_texts))
         ],
         key=lambda c: c.score,
     )
-
     return RegionResult(
         region_id=1,
         box=RegionBox(x=0, y=0, w=w, h=h),
@@ -320,5 +224,5 @@ def solve_cjk_blur_line(
         positions=positions,
         candidates=ranked[:8],
         variants=get_variants(best_text),
-        notes=[f"size={use_size}", f"sigma={use_sigma:.2f}", f"alphabet={len(kept)}"],
+        notes=[f"size={use_size}", f"sigma={use_sigma:.2f}", f"sub={step}", f"alphabet={len(chars)}"],
     )

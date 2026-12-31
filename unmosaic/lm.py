@@ -11,17 +11,7 @@ from pathlib import Path
 from unmosaic.paths import UNPIXEL_DIR, WECHAT_MOSAIC_DIR
 
 _ZH_BIGRAM_CACHE: dict[str, float] | None = None
-
-_EN_COMMON_BIGRAMS = {
-    "th": 2.4, "he": 2.3, "in": 2.0, "er": 1.9, "an": 1.9, "re": 1.8, "on": 1.7,
-    "at": 1.7, "en": 1.6, "nd": 1.6, "ti": 1.6, "es": 1.6, "or": 1.6, "te": 1.5,
-    "of": 1.5, "ed": 1.5, "is": 1.5, "it": 1.5, "al": 1.4, "ar": 1.4, "st": 1.4,
-    "to": 1.4, "nt": 1.4, "ng": 1.3, "se": 1.3, "ha": 1.3, "as": 1.3, "ou": 1.3,
-    "io": 1.3, "le": 1.3, "ve": 1.2, "co": 1.2, "me": 1.2, "de": 1.2, "hi": 1.2,
-    "ri": 1.2, "ro": 1.2, "ic": 1.2, "ne": 1.2, "ea": 1.2, "ra": 1.2, "ce": 1.2,
-    "qu": 2.5, "ui": 1.4, "ck": 1.6, " e": 1.0, " t": 1.5, " a": 1.3, " o": 1.0,
-    "s ": 1.2, "e ": 1.4, "d ": 1.1, "t ": 1.1, "n ": 1.0,
-}
+_EN_NGRAM_CACHE: tuple[dict[str, float], set[str], float, dict[str, float], dict[str, float]] | None = None
 
 _ZH_COMMON_BIGRAMS = {
     "明天", "今天", "昨天", "公园", "去公", "吃饭", "我们", "你们", "他们", "一起",
@@ -43,6 +33,8 @@ class LanguageModel:
         self._zh_bigrams: dict[str, float] = {}
         self._zh_floor = -14.0
         self._en_unigram: dict[str, float] = {}
+        self._en_bigrams: dict[str, float] = {}
+        self._en_trigrams: dict[str, float] = {}
         self._en_words: set[str] = set()
         self._en_floor = -6.5
         if lang in ("zh", "mixed", "auto"):
@@ -84,21 +76,42 @@ class LanguageModel:
         self._zh_bigrams = _ZH_BIGRAM_CACHE
 
     def _load_en(self) -> None:
-        freq_file: Path = UNPIXEL_DIR / "internal" / "lang" / "freq_en.txt"
-        if not freq_file.is_file():
-            return
-        lines = [ln.strip().lower() for ln in freq_file.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()]
-        counts: dict[str, float] = {}
-        for rank, word in enumerate(lines[:10000], start=1):
-            self._en_words.add(word)
-            w = 1.0 / (rank + 5.0)
-            for ch in word:
-                counts[ch] = counts.get(ch, 0.0) + w
-            counts[" "] = counts.get(" ", 0.0) + w * 0.5
-        total = sum(counts.values()) or 1.0
-        for ch, v in counts.items():
-            self._en_unigram[ch] = math.log(v / total)
-        self._en_floor = min(self._en_unigram.values(), default=-5.0) - 2.5
+        global _EN_NGRAM_CACHE
+        if _EN_NGRAM_CACHE is None:
+            freq_file: Path = UNPIXEL_DIR / "internal" / "lang" / "freq_en.txt"
+            if not freq_file.is_file():
+                return
+            lines = [ln.strip().lower() for ln in freq_file.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()]
+            uni_c: dict[str, float] = {}
+            bi_c: dict[str, float] = {}
+            tri_c: dict[str, float] = {}
+            words: set[str] = set()
+            for rank, word in enumerate(lines[:10000], start=1):
+                words.add(word)
+                w = 1.0 / (rank + 5.0)
+                padded = f" {word} "
+                for ch in word:
+                    uni_c[ch] = uni_c.get(ch, 0.0) + w
+                uni_c[" "] = uni_c.get(" ", 0.0) + w * 0.5
+                for i in range(len(padded) - 1):
+                    bg = padded[i : i + 2]
+                    bi_c[bg] = bi_c.get(bg, 0.0) + w
+                for i in range(len(padded) - 2):
+                    tg = padded[i : i + 3]
+                    tri_c[tg] = tri_c.get(tg, 0.0) + w
+            u_tot = sum(uni_c.values()) or 1.0
+            en_uni = {ch: math.log(v / u_tot) for ch, v in uni_c.items()}
+            en_floor = min(en_uni.values(), default=-5.0) - 2.5
+            bi_ctx: dict[str, float] = {}
+            for bg, v in bi_c.items():
+                bi_ctx[bg[0]] = bi_ctx.get(bg[0], 0.0) + v
+            bi_lp = {bg: max(-2.0, min(2.5, math.log((v + 1e-4) / (bi_ctx.get(bg[0], 0.0) + 0.02)) + 2.8)) for bg, v in bi_c.items()}
+            tri_ctx: dict[str, float] = {}
+            for tg, v in tri_c.items():
+                tri_ctx[tg[:2]] = tri_ctx.get(tg[:2], 0.0) + v
+            tri_lp = {tg: max(-1.5, min(2.0, math.log((v + 1e-4) / (tri_ctx.get(tg[:2], 0.0) + 0.02)) + 2.4)) for tg, v in tri_c.items()}
+            _EN_NGRAM_CACHE = (en_uni, words, en_floor, bi_lp, tri_lp)
+        self._en_unigram, self._en_words, self._en_floor, self._en_bigrams, self._en_trigrams = _EN_NGRAM_CACHE
 
     def unigram_logp(self, ch: str) -> float:
         if ord(ch) > 127:
@@ -115,18 +128,26 @@ class LanguageModel:
             if val is not None:
                 return val * 0.25
             return 2.0 if pair in _ZH_COMMON_BIGRAMS else 0.0
-        return _EN_COMMON_BIGRAMS.get(pair.lower(), 0.0)
+        return self._en_bigrams.get(pair.lower(), -0.8)
+
+    def trigram_logp(self, p2: str, p1: str, curr: str) -> float:
+        if ord(p2) > 127 or ord(p1) > 127 or ord(curr) > 127:
+            return 0.0
+        return self._en_trigrams.get((p2 + p1 + curr).lower(), 0.0)
 
     def score_sequence(self, text: str) -> float:
         if not text:
             return 0.0
         score = 0.0
+        prev2 = ""
         prev = ""
         for ch in text:
             score += self.unigram_logp(ch)
             if prev:
                 score += self.bigram_logp(prev, ch)
-            prev = ch
+            if prev2 and prev:
+                score += 0.6 * self.trigram_logp(prev2, prev, ch)
+            prev2, prev = prev, ch
         if self.lang in ("en", "ascii", "mixed", "auto") and self._en_words:
             for token in text.lower().split():
                 clean = token.strip(".,!?;:\"'()")

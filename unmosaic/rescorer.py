@@ -63,6 +63,7 @@ class LocalNGramRescorer:
             return 0.0
         lm = self._lm
         score = 0.0
+        prev2 = ""
         prev = ""
         for ch in text:
             is_cjk = ord(ch) > 127
@@ -80,8 +81,10 @@ class LocalNGramRescorer:
                     score += lm.bigram_logp(prev, ch)
                 elif (not prev_cjk) and (not is_cjk):
                     score += lm.bigram_logp(prev, ch)
+                    if prev2 and ord(prev2) <= 127:
+                        score += 0.6 * lm.trigram_logp(prev2, prev, ch)
                 # Cross-script transitions (e.g. "明"->"3", "3"->"点", "ok"->"好") stay neutral (0.0).
-            prev = ch
+            prev2, prev = prev, ch
 
         if lang in ("en", "ascii", "mixed", "auto") and (lm._en_words or self._local_terms):
             for tok in re.findall(r"[A-Za-z0-9]+", text.lower()):

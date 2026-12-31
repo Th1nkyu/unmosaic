@@ -222,3 +222,32 @@ def test_box_mean_superposition_kernels_parity_rust_vs_numpy():
         assert float(np.max(np.abs(t_r - t_p))) <= 1e-4, (
             f"cjk_box_mean model={model} max_diff={float(np.max(np.abs(t_r - t_p)))}"
         )
+
+
+def test_strided_gmm_exact_and_trailing_tail_parity_rust_vs_numpy():
+    obs, xr, yr, sp, _g2, adv, by, xp, uni = _synth_problem(seed=71, n_c=8, n_rows=4, n_cols=9, m_frames=3)
+    sx_arr = np.array([0, 4, 8, 12], dtype=np.int32)
+    br_arr = np.array([12, 14, 12, 14], dtype=np.int32)
+    r_rust = dp_batch_score(
+        obs, xr, yr, sp, adv, by, xp, sx_arr, br_arr,
+        model=MODEL_GMM_EXACT, pert_r=5, sigma_obs=0.08, q=2, char_unigram=uni, lm_weight=0.1,
+    )
+    r_py = dp_batch_score(
+        obs, xr, yr, sp, adv, by, xp, sx_arr, br_arr,
+        model=MODEL_GMM_EXACT, pert_r=5, sigma_obs=0.08, q=2, char_unigram=uni, lm_weight=0.1,
+        force_python=True,
+    )
+    assert np.allclose(r_rust, r_py, rtol=1e-4, atol=1e-4), (
+        f"strided GMM_EXACT dp_batch_score max_diff={float(np.max(np.abs(r_rust - r_py)))}"
+    )
+
+    kw = dict(
+        model=MODEL_GMM_EXACT, pert_r=5, sigma_obs=0.08, q=2, k_keep=4,
+        char_unigram=uni, lm_weight=0.1, top_k=8, max_len=12,
+    )
+    vw_r = dp_variable_width(obs, xr, yr, sp, adv, by, xp, 4, 12, **kw)
+    vw_p = dp_variable_width(obs, xr, yr, sp, adv, by, xp, 4, 12, force_python=True, **kw)
+    assert len(vw_r) == len(vw_p) and len(vw_r) > 0
+    for (rt, rp, rs, rss), (pt, pp, ps, pss) in zip(vw_r, vw_p):
+        assert rs == ps and rss == pss
+        assert abs(rt - pt) <= 1e-4 and abs(rp - pp) <= 1e-4

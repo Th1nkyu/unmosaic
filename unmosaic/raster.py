@@ -132,6 +132,7 @@ def render_sprite_bank(
     backend: str = "freetype",
     params: RenderParams | None = None,
     box_mean: tuple[int, int] | None = None,
+    blur_sigma: float = 0.0,
     compute_grad2: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, int, int, int, int]:
     """Render alpha sprites for charset.
@@ -141,6 +142,7 @@ def render_sprite_bank(
     fp = Path(font_path)
     p = params or RenderParams()
     sz_f = float(size)
+    blur_s = max(0.0, float(blur_sigma))
     cache_key = (
         str(fp.resolve()),
         round(sz_f, 3),
@@ -149,6 +151,7 @@ def render_sprite_bank(
         backend,
         p,
         box_mean,
+        round(blur_s, 3),
         bool(compute_grad2),
     )
     cached = _SPRITE_BANK_CACHE.get(cache_key)
@@ -158,9 +161,10 @@ def render_sprite_bank(
 
     sz_ceil = int(math.ceil(sz_f))
     bm_h, bm_w = (max(1, int(box_mean[0])), max(1, int(box_mean[1]))) if box_mean is not None else (0, 0)
-    x_pad = max(10, bm_w + 2)
-    h_g = max(48, sz_ceil + 2 * bm_h + 32)
-    w_g = max(40, sz_ceil + x_pad + bm_w + 14)
+    blur_pad = max(4, math.ceil(3.0 * blur_s) + 2) if blur_s > 1e-4 else 0
+    x_pad = max(10, bm_w + 2, blur_pad)
+    h_g = max(48, sz_ceil + 2 * max(bm_h, blur_pad) + 32)
+    w_g = max(40, sz_ceil + x_pad + max(bm_w, blur_pad) + 14)
     base_y = int(round(h_g * 0.72))
     n = len(charset)
     sprites = np.zeros((n, h_g, w_g), dtype=np.float32)
@@ -242,7 +246,11 @@ def render_sprite_bank(
     if abs(float(p.gamma) - 1.0) > 1e-6:
         sprites = np.power(np.clip(sprites, 0.0, 1.0), max(0.1, float(p.gamma))).astype(np.float32)
 
-    if box_mean is not None:
+    if blur_s > 1e-4:
+        from unmosaic.kernel import separable_gaussian_blur
+
+        sprites = separable_gaussian_blur(sprites, blur_s, blur_s, bg=0.0).astype(np.float32)
+    elif box_mean is not None:
         sprites = _box_mean_2d(sprites, box_mean[0], box_mean[1]).astype(np.float32)
 
     grad2: np.ndarray | None = None

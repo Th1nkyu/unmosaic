@@ -14,8 +14,10 @@ use std::thread;
 const ABI_VERSION: u32 = 1;
 const MODEL_EXACT: i32 = 0;
 const MODEL_CONTINUOUS_PSF: i32 = 1;
+#[allow(dead_code)]
 const MODEL_GMM_EXACT: i32 = 2;
 const INF_COST: f32 = 1.0e30;
+const MAX_OPEN: usize = 5;
 
 #[inline]
 fn round_even_i32(x: f64) -> i32 {
@@ -96,7 +98,9 @@ impl<'a> SpriteView<'a> {
 struct ModelParams {
     model: i32,
     pert_r: i32,
+    #[allow(dead_code)]
     sigma_obs: f32,
+    #[allow(dead_code)]
     sigma_pos: f32,
     sig2: f32,
     var0: f32,
@@ -197,12 +201,15 @@ impl ModelParams {
                 let pr = self.pert_r;
                 let mut acc = 0.0f32;
                 if yi >= 0 && yi < sp.h_g as i32 && xi >= 0 && xi < sp.w_g as i32 {
+                    let step = if pr > 2 { (pr / 2).max(1) } else { 1 };
                     for m in 0..obs.m_frames {
                         let o = obs.get(m, ri, ka);
                         let mut mx = f32::NEG_INFINITY;
                         let mut idx = 0usize;
-                        for dy in -pr..=pr {
-                            for dx in -pr..=pr {
+                        let mut dy = -pr;
+                        while dy <= pr {
+                            let mut dx = -pr;
+                            while dx <= pr {
                                 let v = sp.alpha(ci, yi + dy, xi + dx);
                                 let d = v - o;
                                 let d2 = -(d * d) / self.sig2;
@@ -211,13 +218,16 @@ impl ModelParams {
                                 }
                                 d2_buf[idx] = d2;
                                 idx += 1;
+                                dx += step;
                             }
+                            dy += step;
                         }
                         let mut sum_e = 0.0f32;
                         for &d2 in &d2_buf[..idx] {
                             sum_e += (d2 - mx).exp();
                         }
-                        acc -= mx + (sum_e * self.inv_n_off).ln();
+                        let inv_n = if idx > 0 { 1.0 / (idx as f32) } else { self.inv_n_off };
+                        acc -= mx + (sum_e * inv_n).ln();
                     }
                 } else {
                     for m in 0..obs.m_frames {
@@ -287,7 +297,8 @@ fn build_grid_context(
     let min_end = if open_right {
         (last_x as f64) + 0.5
     } else if obs.n_cols >= 2 {
-        (0.5 * mean_adv).max((xs_int[obs.n_cols - 2] - 2) as f64)
+        let end_pad = if mp.model == MODEL_GMM_EXACT { mp.pert_r.max(2) } else { 2 };
+        (0.5 * mean_adv).max((xs_int[obs.n_cols - 2] - end_pad) as f64)
     } else {
         1.0
     };
@@ -385,19 +396,31 @@ fn solve_dp_single_score(
     }
 
     let _ = gc.k_start;
-    let mut buckets: Vec<Option<(f32, f32, f64)>> = vec![None; max_b + 1];
-    buckets[0] = Some((gc.init_cost, gc.init_cost, 0.0));
+    let mut buckets: Vec<Option<(f32, f32, f64, i32, i32)>> = vec![None; max_b + 1];
+    buckets[0] = Some((gc.init_cost, gc.init_cost, 0.0, -1, 0));
     let mut best_term = INF_COST;
 
     for b in 0..max_b {
-        let Some((tot, phys, pen)) = buckets[b] else {
+        let Some((tot, phys, pen, last_ci, prev_p)) = buckets[b] else {
             continue;
         };
         let p_int = round_even_i32(pen);
         let p_u = p_int.max(0) as usize;
         let ke = gc.k_of_x[p_u.min(gc.k_of_x.len() - 1)];
         if pen >= gc.min_end {
-            let tail = gc.cum_bg[obs.n_cols] - gc.cum_bg[ke];
+            let tail = if mp.model == MODEL_GMM_EXACT && mp.pert_r > 0 && last_ci >= 0 {
+                let ke_bg = searchsorted_i32(&gc.xs_int, p_int + mp.pert_r + 1).max(ke).min(obs.n_cols);
+                let mut t_acc = gc.cum_bg[obs.n_cols] - gc.cum_bg[ke_bg];
+                for ka in ke..ke_bg {
+                    let xi = gc.xs_int[ka] - prev_p + sp.x_pad;
+                    for ri in 0..obs.n_rows {
+                        t_acc += mp.cell_cost(obs, sp, last_ci as usize, gc.ys_int[ri], xi, ri, ka, &mut d2_buf);
+                    }
+                }
+                t_acc
+            } else {
+                gc.cum_bg[obs.n_cols] - gc.cum_bg[ke]
+            };
             let cand_tot = tot + tail;
             if cand_tot < best_term {
                 best_term = cand_tot;
@@ -427,8 +450,8 @@ fn solve_dp_single_score(
             let nphys = phys + step_phys;
             let nbu = nb as usize;
             match buckets[nbu] {
-                None => buckets[nbu] = Some((ntot, nphys, np_x)),
-                Some((prev_tot, _, _)) if ntot < prev_tot => buckets[nbu] = Some((ntot, nphys, np_x)),
+                None => buckets[nbu] = Some((ntot, nphys, np_x, ci as i32, p_int)),
+                Some((prev_tot, _, _, _, _)) if ntot < prev_tot => buckets[nbu] = Some((ntot, nphys, np_x, ci as i32, p_int)),
                 _ => {}
             }
         }
@@ -448,6 +471,7 @@ struct DpEntry {
     tot: f32,
     phys: f32,
     pen: f64,
+    prev_p: i32,
     node: i32,
 }
 
@@ -789,7 +813,7 @@ pub extern "C" fn unmosaic_dp_variable_width(
         let prune_gap = if model == MODEL_EXACT { 2.5f32 } else { 18.0f32 };
         let mut arena: Vec<ArenaNode> = Vec::with_capacity(4096);
         let mut buckets: Vec<HashMap<usize, Vec<DpEntry>>> = (0..=max_b).map(|_| HashMap::new()).collect();
-        buckets[0].insert(0, vec![DpEntry { tot: gc.init_cost, phys: gc.init_cost, pen: 0.0, node: -1 }]);
+        buckets[0].insert(0, vec![DpEntry { tot: gc.init_cost, phys: gc.init_cost, pen: 0.0, prev_p: 0, node: -1 }]);
         let mut term: Vec<(f32, f32, usize, i32)> = Vec::new();
 
         for b in 0..max_b {
@@ -823,7 +847,20 @@ pub extern "C" fn unmosaic_dp_variable_width(
                         && (cur_depth as usize) >= pref_s.len()
                         && matches_suffix(&arena, ent.node, suff_s)
                     {
-                        let tail = gc.cum_bg[c_u] - gc.cum_bg[ke];
+                        let last_ci = if ent.node >= 0 { arena[ent.node as usize].ch } else { -1 };
+                        let tail = if mp.model == MODEL_GMM_EXACT && mp.pert_r > 0 && last_ci >= 0 {
+                            let ke_bg = searchsorted_i32(&gc.xs_int, p_int + mp.pert_r + 1).max(ke).min(c_u);
+                            let mut t_acc = gc.cum_bg[c_u] - gc.cum_bg[ke_bg];
+                            for ka in ke..ke_bg {
+                                let xi = gc.xs_int[ka] - ent.prev_p + x_pad;
+                                for ri in 0..r_u {
+                                    t_acc += mp.cell_cost(&obs_view, &sp_view, last_ci as usize, gc.ys_int[ri], xi, ri, ka, &mut d2_buf);
+                                }
+                            }
+                            t_acc
+                        } else {
+                            gc.cum_bg[c_u] - gc.cum_bg[ke]
+                        };
                         term.push((ent.tot + tail, ent.phys + tail, ss, ent.node));
                     }
                     if p_int >= gc.max_x || p_u > max_x_u || (cur_depth as usize) >= max_lu {
@@ -878,7 +915,7 @@ pub extern "C" fn unmosaic_dp_variable_width(
                         }
                         let new_node = arena.len() as i32;
                         arena.push(ArenaNode { parent: ent.node, ch: ci as i32, depth: cur_depth + 1 });
-                        let new_ent = DpEntry { tot: ntot, phys: nphys, pen: np_x, node: new_node };
+                        let new_ent = DpEntry { tot: ntot, phys: nphys, pen: np_x, prev_p: p_int, node: new_node };
                         let mut pos = dst_vec.len();
                         dst_vec.push(new_ent);
                         while pos > 0 && dst_vec[pos - 1].tot > dst_vec[pos].tot {
@@ -1249,12 +1286,38 @@ struct BoxScoreEntry {
     carry_off: usize,
 }
 
+fn build_sp_y(sp: &SpriteView, ys_int: &[i32], use_g2: bool) -> (Vec<f32>, Vec<f32>) {
+    let r_u = ys_int.len();
+    let wg_u = sp.w_g;
+    let total = sp.n_c * wg_u * r_u;
+    let mut sp_y = vec![0.0f32; total];
+    let mut g2_y = if use_g2 { vec![0.0f32; total] } else { Vec::new() };
+    for ci in 0..sp.n_c {
+        let base_c = ci * wg_u * r_u;
+        for (r, &yi) in ys_int.iter().enumerate() {
+            if yi < 0 || yi >= sp.h_g as i32 {
+                continue;
+            }
+            for xi in 0..wg_u {
+                let dst_i = base_c + xi * r_u + r;
+                sp_y[dst_i] = sp.alpha(ci, yi, xi as i32);
+                if use_g2 {
+                    g2_y[dst_i] = sp.g2(ci, yi, xi as i32);
+                }
+            }
+        }
+    }
+    (sp_y, g2_y)
+}
+
 #[inline]
 fn build_carry_and_lb(
     obs: &ObsView,
-    sp: &SpriteView,
+    sp_y: &[f32],
+    g2_y: &[f32],
+    wg_u: usize,
+    x_pad: i32,
     xs_int: &[i32],
-    ys_int: &[i32],
     ci: usize,
     p_int: i32,
     np_int: i32,
@@ -1270,15 +1333,16 @@ fn build_carry_and_lb(
 ) -> f32 {
     let r_u = obs.n_rows;
     let c_u = obs.n_cols;
-    let base_g = 3 * r_u;
+    let base_g = MAX_OPEN * r_u;
     let (all_a, all_g) = if use_g2 {
         dst_carry.split_at_mut(base_g)
     } else {
         let empty: &mut [f32] = &mut [];
         (dst_carry, empty)
     };
+    let sp_c_off = ci * wg_u * r_u;
     let mut lb = 0.0f32;
-    for s in 0..3usize {
+    for s in 0..MAX_OPEN {
         let kk = new_ko + s;
         let dst_a = &mut all_a[s * r_u..(s + 1) * r_u];
         if kk >= c_u {
@@ -1289,7 +1353,7 @@ fn build_carry_and_lb(
             continue;
         }
         let old_s = kk as isize - old_ko as isize;
-        if old_s >= 0 && (old_s as usize) < 3 {
+        if old_s >= 0 && (old_s as usize) < MAX_OPEN {
             let os = old_s as usize;
             dst_a.copy_from_slice(&old_carry[os * r_u..(os + 1) * r_u]);
             if use_g2 {
@@ -1301,15 +1365,18 @@ fn build_carry_and_lb(
                 all_g[s * r_u..(s + 1) * r_u].fill(0.0);
             }
         }
-        let xi = xs_int[kk] - p_int + sp.x_pad;
-        if xi >= 0 && (xi as usize) < sp.w_g {
+        let xi = xs_int[kk] - p_int + x_pad;
+        if xi >= 0 && (xi as usize) < wg_u {
+            let src_off = sp_c_off + (xi as usize) * r_u;
+            let src_a = &sp_y[src_off..src_off + r_u];
             for r in 0..r_u {
-                dst_a[r] += sp.alpha(ci, ys_int[r], xi);
+                dst_a[r] += src_a[r];
             }
             if use_g2 {
                 let dst_g = &mut all_g[s * r_u..(s + 1) * r_u];
+                let src_g = &g2_y[src_off..src_off + r_u];
                 for r in 0..r_u {
-                    dst_g[r] += sp.g2(ci, ys_int[r], xi);
+                    dst_g[r] += src_g[r];
                 }
             }
         }
@@ -1340,7 +1407,7 @@ fn flush_open_cols(
             return 0.0;
         }
         let mut lb = 0.0f32;
-        for s in 0..3usize {
+        for s in 0..MAX_OPEN {
             let kk = k_open + s;
             if kk >= c_u {
                 break;
@@ -1350,20 +1417,20 @@ fn flush_open_cols(
         return lb;
     }
     let mut acc = 0.0f32;
-    for s in 0..3usize {
+    for s in 0..MAX_OPEN {
         let kk = k_open + s;
         if kk >= c_u {
             break;
         }
         let g2_sl = if use_g2 {
-            Some(&carry[3 * r_u + s * r_u..3 * r_u + (s + 1) * r_u])
+            Some(&carry[MAX_OPEN * r_u + s * r_u..MAX_OPEN * r_u + (s + 1) * r_u])
         } else {
             None
         };
         acc += score_col_pred(obs, kk, &carry[s * r_u..(s + 1) * r_u], g2_sl, mp);
     }
-    if k_open + 3 < c_u {
-        acc += cum_bg[c_u] - cum_bg[k_open + 3];
+    if k_open + MAX_OPEN < c_u {
+        acc += cum_bg[c_u] - cum_bg[k_open + MAX_OPEN];
     }
     acc
 }
@@ -1421,7 +1488,9 @@ fn solve_dp_box_mean_single_score(
     let q = q.max(1);
     let beam_ku = beam_k.max(4) as usize;
     let use_g2 = mp.model == MODEL_CONTINUOUS_PSF;
-    let c_stride = if use_g2 { 6 * r_u } else { 3 * r_u };
+    let c_stride = if use_g2 { 2 * MAX_OPEN * r_u } else { MAX_OPEN * r_u };
+    let (sp_y, g2_y) = build_sp_y(sp, &ys_int, use_g2);
+    let wg_u = sp.w_g;
     let max_b = ((max_x as f64) * (q as f64)).ceil() as usize + ((max_adv_f * (q as f64)).ceil() as usize).max(12) + 8;
 
     let mut carry_pool: Vec<f32> = vec![0.0f32; c_stride];
@@ -1481,10 +1550,10 @@ fn solve_dp_box_mean_single_score(
                 let mut close_cost = 0.0f32;
                 for kk in ent.k_open..new_ko {
                     let s = kk - ent.k_open;
-                    if s < 3 {
+                    if s < MAX_OPEN {
                         tmp_pred.copy_from_slice(&old_carry[s * r_u..(s + 1) * r_u]);
                         if use_g2 {
-                            tmp_g2.copy_from_slice(&old_carry[3 * r_u + s * r_u..3 * r_u + (s + 1) * r_u]);
+                            tmp_g2.copy_from_slice(&old_carry[MAX_OPEN * r_u + s * r_u..MAX_OPEN * r_u + (s + 1) * r_u]);
                         }
                     } else {
                         tmp_pred.fill(0.0);
@@ -1493,13 +1562,16 @@ fn solve_dp_box_mean_single_score(
                         }
                     }
                     let xi = xs_int[kk] - p_int + sp.x_pad;
-                    if xi >= 0 && (xi as usize) < sp.w_g {
+                    if xi >= 0 && (xi as usize) < wg_u {
+                        let src_off = (ci * wg_u + (xi as usize)) * r_u;
+                        let src_a = &sp_y[src_off..src_off + r_u];
                         for r in 0..r_u {
-                            tmp_pred[r] += sp.alpha(ci, ys_int[r], xi);
+                            tmp_pred[r] += src_a[r];
                         }
                         if use_g2 {
+                            let src_g = &g2_y[src_off..src_off + r_u];
                             for r in 0..r_u {
-                                tmp_g2[r] += sp.g2(ci, ys_int[r], xi);
+                                tmp_g2[r] += src_g[r];
                             }
                         }
                     }
@@ -1513,23 +1585,48 @@ fn solve_dp_box_mean_single_score(
                 let n_phys = ent.closed_phys + close_cost;
                 let n_tot = ent.closed_tot + close_cost + u_bonus;
                 let lb = build_carry_and_lb(
-                    obs, sp, &xs_int, &ys_int, ci, p_int, np_int, ent.k_open, new_ko,
+                    obs, &sp_y, &g2_y, wg_u, sp.x_pad, &xs_int, ci, p_int, np_int, ent.k_open, new_ko,
                     old_carry, &mut tmp_carry, use_g2, mp, half_r, bw, open_right,
                 );
                 let skey = n_tot + lb;
                 if can_prune && skey >= best_term + 0.05 {
                     continue;
                 }
-                let c_off = carry_pool.len();
-                carry_pool.extend_from_slice(&tmp_carry);
-                buckets[nb as usize].push(BoxScoreEntry {
-                    sort_key: skey,
-                    closed_tot: n_tot,
-                    closed_phys: n_phys,
-                    pen: np_x,
-                    k_open: new_ko,
-                    carry_off: c_off,
-                });
+                let b_vec = &mut buckets[nb as usize];
+                if b_vec.len() >= beam_ku {
+                    let mut worst_i = 0usize;
+                    let mut worst_k = b_vec[0].sort_key;
+                    for (idx, e) in b_vec.iter().enumerate().skip(1) {
+                        if e.sort_key > worst_k {
+                            worst_k = e.sort_key;
+                            worst_i = idx;
+                        }
+                    }
+                    if skey >= worst_k {
+                        continue;
+                    }
+                    let c_off = b_vec[worst_i].carry_off;
+                    carry_pool[c_off..c_off + c_stride].copy_from_slice(&tmp_carry);
+                    b_vec[worst_i] = BoxScoreEntry {
+                        sort_key: skey,
+                        closed_tot: n_tot,
+                        closed_phys: n_phys,
+                        pen: np_x,
+                        k_open: new_ko,
+                        carry_off: c_off,
+                    };
+                } else {
+                    let c_off = carry_pool.len();
+                    carry_pool.extend_from_slice(&tmp_carry);
+                    b_vec.push(BoxScoreEntry {
+                        sort_key: skey,
+                        closed_tot: n_tot,
+                        closed_phys: n_phys,
+                        pen: np_x,
+                        k_open: new_ko,
+                        carry_off: c_off,
+                    });
+                }
             }
         }
     }
@@ -1816,7 +1913,8 @@ pub extern "C" fn unmosaic_dp_box_mean_variable_width(
         let nf = n_forb_u.max(1);
         let per_state_cap = (beam_k.max(k_keep)).max(4) as usize;
         let use_g2 = mp.model == MODEL_CONTINUOUS_PSF;
-        let c_stride = if use_g2 { 6 * r_u } else { 3 * r_u };
+        let c_stride = if use_g2 { 2 * MAX_OPEN * r_u } else { MAX_OPEN * r_u };
+        let (sp_y, g2_y) = build_sp_y(&sp_view, &ys_int, use_g2);
         let max_b = ((max_x as f64) * (q as f64)).ceil() as usize + ((max_adv_f * (q as f64)).ceil() as usize).max(12) + 8;
 
         let mut arena: Vec<ArenaNode> = Vec::with_capacity(8192);
@@ -1908,10 +2006,10 @@ pub extern "C" fn unmosaic_dp_box_mean_variable_width(
                         let mut close_cost = 0.0f32;
                         for kk in ent.k_open..new_ko {
                             let s = kk - ent.k_open;
-                            if s < 3 {
+                            if s < MAX_OPEN {
                                 tmp_pred.copy_from_slice(&old_carry[s * r_u..(s + 1) * r_u]);
                                 if use_g2 {
-                                    tmp_g2.copy_from_slice(&old_carry[3 * r_u + s * r_u..3 * r_u + (s + 1) * r_u]);
+                                    tmp_g2.copy_from_slice(&old_carry[MAX_OPEN * r_u + s * r_u..MAX_OPEN * r_u + (s + 1) * r_u]);
                                 }
                             } else {
                                 tmp_pred.fill(0.0);
@@ -1921,12 +2019,15 @@ pub extern "C" fn unmosaic_dp_box_mean_variable_width(
                             }
                             let xi = xs_int[kk] - p_int + x_pad;
                             if xi >= 0 && (xi as usize) < wg_u {
+                                let src_off = (ci * wg_u + (xi as usize)) * r_u;
+                                let src_a = &sp_y[src_off..src_off + r_u];
                                 for r in 0..r_u {
-                                    tmp_pred[r] += sp_view.alpha(ci, ys_int[r], xi);
+                                    tmp_pred[r] += src_a[r];
                                 }
                                 if use_g2 {
+                                    let src_g = &g2_y[src_off..src_off + r_u];
                                     for r in 0..r_u {
-                                        tmp_g2[r] += sp_view.g2(ci, ys_int[r], xi);
+                                        tmp_g2[r] += src_g[r];
                                     }
                                 }
                             }
@@ -1940,7 +2041,7 @@ pub extern "C" fn unmosaic_dp_box_mean_variable_width(
                         let n_phys = ent.closed_phys + close_cost;
                         let n_tot = ent.closed_tot + close_cost + u_bonus;
                         let lb = build_carry_and_lb(
-                            &obs_view, &sp_view, &xs_int, &ys_int, ci, p_int, np_int, ent.k_open, new_ko,
+                            &obs_view, &sp_y, &g2_y, wg_u, x_pad, &xs_int, ci, p_int, np_int, ent.k_open, new_ko,
                             old_carry, &mut tmp_carry, use_g2, mp, half_r, bw, open_r,
                         );
                         let skey = n_tot + lb;
@@ -1949,19 +2050,47 @@ pub extern "C" fn unmosaic_dp_box_mean_variable_width(
                         }
                         let nss = if n_sub_u > 0 && ss < n_sub_u && (ci as i32) == sub_s[ss] { ss + 1 } else { ss };
                         let nst = nss * nf + nks;
-                        let c_off = carry_pool.len();
-                        carry_pool.extend_from_slice(&tmp_carry);
-                        let new_node = arena.len() as i32;
-                        arena.push(ArenaNode { parent: ent.node, ch: ci as i32, depth: cur_depth + 1 });
-                        buckets[nb as usize].entry(nst).or_default().push(BoxDpEntry {
-                            sort_key: skey,
-                            closed_tot: n_tot,
-                            closed_phys: n_phys,
-                            pen: np_x,
-                            k_open: new_ko,
-                            carry_off: c_off,
-                            node: new_node,
-                        });
+                        let b_vec = buckets[nb as usize].entry(nst).or_default();
+                        if b_vec.len() >= per_state_cap {
+                            let mut worst_i = 0usize;
+                            let mut worst_k = b_vec[0].sort_key;
+                            for (idx, e) in b_vec.iter().enumerate().skip(1) {
+                                if e.sort_key > worst_k {
+                                    worst_k = e.sort_key;
+                                    worst_i = idx;
+                                }
+                            }
+                            if skey >= worst_k {
+                                continue;
+                            }
+                            let c_off = b_vec[worst_i].carry_off;
+                            carry_pool[c_off..c_off + c_stride].copy_from_slice(&tmp_carry);
+                            let new_node = arena.len() as i32;
+                            arena.push(ArenaNode { parent: ent.node, ch: ci as i32, depth: cur_depth + 1 });
+                            b_vec[worst_i] = BoxDpEntry {
+                                sort_key: skey,
+                                closed_tot: n_tot,
+                                closed_phys: n_phys,
+                                pen: np_x,
+                                k_open: new_ko,
+                                carry_off: c_off,
+                                node: new_node,
+                            };
+                        } else {
+                            let c_off = carry_pool.len();
+                            carry_pool.extend_from_slice(&tmp_carry);
+                            let new_node = arena.len() as i32;
+                            arena.push(ArenaNode { parent: ent.node, ch: ci as i32, depth: cur_depth + 1 });
+                            b_vec.push(BoxDpEntry {
+                                sort_key: skey,
+                                closed_tot: n_tot,
+                                closed_phys: n_phys,
+                                pen: np_x,
+                                k_open: new_ko,
+                                carry_off: c_off,
+                                node: new_node,
+                            });
+                        }
                     }
                 }
             }
