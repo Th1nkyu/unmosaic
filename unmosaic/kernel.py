@@ -412,6 +412,40 @@ def score_marginal_log_likelihood(
     return log_p.astype(np.float32)
 
 
+def default_psf_sigmas(spec: DegradationSpec, *, auto_escalated: bool = False) -> tuple[float, float]:
+    """Return default (sigma_obs, sigma_pos) for continuous_psf likelihood."""
+    sigma_obs = max(0.035, (float(spec.noise_std) + 0.6 * float(spec.dither_bound)) / 255.0)
+    if auto_escalated and float(spec.jitter_radius) <= 0.0:
+        sigma_pos = 0.45
+    else:
+        sigma_pos = max(0.35, 0.5 * float(spec.jitter_radius))
+    return float(sigma_obs), float(sigma_pos)
+
+
+def score_continuous_psf_nll(
+    obs_stack: np.ndarray,
+    pred_alpha: np.ndarray,
+    grad2_alpha: np.ndarray,
+    *,
+    sigma_obs: float = 0.04,
+    sigma_pos: float = 0.45,
+) -> float:
+    """Anisotropic local gradient-covariance Gaussian NLL matching Rust MODEL_CONTINUOUS_PSF."""
+    so = max(1e-3, float(sigma_obs))
+    sp = max(0.0, float(sigma_pos))
+    var0 = max(1e-6, so * so)
+    sp2 = sp * sp
+    obs = np.asarray(obs_stack, dtype=np.float32)
+    if obs.ndim == 2:
+        obs = obs[None, :, :]
+    pred = np.asarray(pred_alpha, dtype=np.float32)
+    g2 = np.asarray(grad2_alpha, dtype=np.float32)
+    var = np.maximum(1e-6, var0 + sp2 * g2[None, :, :])
+    diff = pred[None, :, :] - obs
+    nll = 0.5 * ((diff * diff) / var + np.log(2.0 * math.pi * var))
+    return float(np.sum(nll, dtype=np.float64))
+
+
 def score_residual(
     pred: np.ndarray,
     target: np.ndarray,

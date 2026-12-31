@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import ctypes
+from dataclasses import dataclass
 import hashlib
 import importlib.util
+import math
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -60,22 +63,161 @@ def get_variants(text: str) -> list[dict[str, Any]]:
     return _alphabets_mod().variants(text)
 
 
+_DWRITE_EXACT_FAMILIES: dict[str, str] = {
+    "msyh": "Microsoft YaHei",
+    "msyhbd": "Microsoft YaHei",
+    "msyhl": "Microsoft YaHei",
+    "simhei": "SimHei",
+    "simsun": "SimSun",
+    "deng": "DengXian",
+    "simkai": "KaiTi",
+    "simfang": "FangSong",
+    "consola": "Consolas",
+    "arial": "Arial",
+    "cour": "Courier New",
+}
+
+
+@dataclass(frozen=True)
+class RenderParams:
+    embolden: float = 0.0
+    gamma: float = 1.0
+    subpixel_dx: float = 0.0
+    subpixel_dy: float = 0.0
+
+
+def directwrite_family_exact(font_path: Path | str) -> str | None:
+    """Return exact DirectWrite family name for known installed Windows fonts, else None."""
+    return _DWRITE_EXACT_FAMILIES.get(Path(font_path).stem.lower())
+
+
 def _font_family_from_path(font_path: Path) -> str:
-    stem = font_path.stem.lower()
-    mapping = {
-        "msyh": "Microsoft YaHei",
-        "msyhbd": "Microsoft YaHei",
-        "msyhl": "Microsoft YaHei",
-        "simhei": "SimHei",
-        "simsun": "SimSun",
-        "deng": "DengXian",
-        "simkai": "KaiTi",
-        "simfang": "FangSong",
-        "consola": "Consolas",
-        "arial": "Arial",
-        "cour": "Courier New",
-    }
-    return mapping.get(stem, "Microsoft YaHei")
+    return directwrite_family_exact(font_path) or "Microsoft YaHei"
+
+
+def _box_mean_2d(sprites: np.ndarray, bh: int, bw: int) -> np.ndarray:
+    """2D box-average each sprite over a (bh, bw) window matching cell_boxes alignment."""
+    bh, bw = max(1, int(bh)), max(1, int(bw))
+    py0, py1 = bh // 2, bh - 1 - bh // 2
+    px0, px1 = bw // 2, bw - 1 - bw // 2
+    p = np.pad(sprites, ((0, 0), (py0 + 1, py1), (px0 + 1, px1)), mode="constant")
+    cs = p.cumsum(axis=1).cumsum(axis=2)
+    return (cs[:, bh:, bw:] - cs[:, :-bh, bw:] - cs[:, bh:, :-bw] + cs[:, :-bh, :-bw]) / float(bh * bw)
+
+
+def render_sprite_bank(
+    font_path: Path | str,
+    size: float,
+    charset: str,
+    *,
+    no_hint: bool = False,
+    backend: str = "freetype",
+    params: RenderParams | None = None,
+    box_mean: tuple[int, int] | None = None,
+    compute_grad2: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, int, int, int, int]:
+    """Render alpha sprites for charset.
+
+    Returns (sprites: (N, H, W), advances: (N,), grad2: (N, H, W) | None, H, W, base_y, x_pad).
+    """
+    fp = Path(font_path)
+    p = params or RenderParams()
+    sz_f = float(size)
+    sz_ceil = int(math.ceil(sz_f))
+    h_g = max(48, sz_ceil + 32)
+    w_g = max(40, sz_ceil + 24)
+    base_y = int(round(h_g * 0.72))
+    x_pad = 10
+    n = len(charset)
+    sprites = np.zeros((n, h_g, w_g), dtype=np.float32)
+    advances = np.zeros(n, dtype=np.float32)
+
+    if backend == "directwrite":
+        family = directwrite_family_exact(fp)
+        clamped_size = int(round(sz_f))
+        if family is None:
+            raise ValueError(f"Font {fp.name!r} has no exact DirectWrite family mapping")
+        if not (10 <= clamped_size <= 42):
+            raise ValueError(f"DirectWrite size {clamped_size} outside supported range [10, 42]")
+        dw = _dwrite_mod()
+        gh = clamped_size + (clamped_size + 2) // 3 + 2
+        stride = clamped_size * gh * 3
+        for start in range(0, n, 2048):
+            chunk = charset[start : start + 2048]
+            raw = dw.subpixels(chunk, clamped_size, family, 400)
+            for i in range(len(chunk)):
+                idx = start + i
+                advances[idx] = float(clamped_size)
+                rgb = np.frombuffer(raw[i * stride : (i + 1) * stride], dtype=np.uint8).reshape(gh, clamped_size, 3)
+                alpha = rgb.astype(np.float32).mean(axis=2) / 255.0
+                gx0 = x_pad
+                gy0 = base_y - clamped_size
+                sx0, sy0 = max(0, -gx0), max(0, -gy0)
+                dx0, dy0 = max(0, gx0), max(0, gy0)
+                cw = min(clamped_size - sx0, w_g - dx0)
+                ch_h = min(gh - sy0, h_g - dy0)
+                if cw > 0 and ch_h > 0:
+                    sprites[idx, dy0 : dy0 + ch_h, dx0 : dx0 + cw] = alpha[sy0 : sy0 + ch_h, sx0 : sx0 + cw]
+    elif backend == "pillow":
+        font = ImageFont.truetype(str(fp), max(1, int(round(sz_f))))
+        for idx, ch in enumerate(charset):
+            im = Image.new("L", (w_g, h_g), 0)
+            ImageDraw.Draw(im).text((float(x_pad), float(base_y)), ch, fill=255, font=font, anchor="ls")
+            sprites[idx] = np.asarray(im, dtype=np.float32) / 255.0
+            advances[idx] = max(1.0, float(font.getlength(ch)))
+    elif backend == "freetype":
+        from freetype.raw import FT_Outline_Embolden, FT_Set_Transform
+
+        face = ft.Face(str(fp))
+        if no_hint or not sz_f.is_integer():
+            face.set_char_size(0, int(round(sz_f * 64.0)), 72, 72)
+        else:
+            face.set_pixel_sizes(0, int(sz_f))
+        if p.subpixel_dx != 0.0 or p.subpixel_dy != 0.0:
+            delta = ft.Vector(int(round(p.subpixel_dx * 64.0)), int(round(-p.subpixel_dy * 64.0)))
+            FT_Set_Transform(face._FT_Face, None, ctypes.byref(delta))
+        base_flags = ft.FT_LOAD_NO_HINTING if no_hint else ft.FT_LOAD_TARGET_NORMAL
+        use_embolden = p.embolden > 1e-6
+        emb_strength = int(round(float(p.embolden) * 64.0))
+        for idx, ch in enumerate(charset):
+            if use_embolden:
+                face.load_char(ch, ft.FT_LOAD_DEFAULT | base_flags)
+                if face.glyph.format == ft.FT_GLYPH_FORMAT_OUTLINE:
+                    FT_Outline_Embolden(ctypes.byref(face._FT_Face.contents.glyph.contents.outline), emb_strength)
+                face.glyph.render(ft.FT_RENDER_MODE_NORMAL)
+            else:
+                face.load_char(ch, ft.FT_LOAD_RENDER | base_flags)
+            g = face.glyph
+            bmp = g.bitmap
+            adv = (float(g.linearHoriAdvance) / 65536.0) if no_hint else (float(g.advance.x) / 64.0)
+            advances[idx] = max(1.0, adv)
+            if bmp.rows > 0 and bmp.width > 0:
+                buf = np.array(bmp.buffer, dtype=np.float32).reshape(bmp.rows, bmp.pitch)[:, : bmp.width] / 255.0
+                gx0 = int(round(x_pad + g.bitmap_left))
+                gy0 = int(round(base_y - g.bitmap_top))
+                sx0, sy0 = max(0, -gx0), max(0, -gy0)
+                dx0, dy0 = max(0, gx0), max(0, gy0)
+                cw = min(bmp.width - sx0, w_g - dx0)
+                ch_h = min(bmp.rows - sy0, h_g - dy0)
+                if cw > 0 and ch_h > 0:
+                    sprites[idx, dy0 : dy0 + ch_h, dx0 : dx0 + cw] = buf[sy0 : sy0 + ch_h, sx0 : sx0 + cw]
+    else:
+        raise ValueError(f"Unknown raster backend: {backend!r}")
+
+    if abs(float(p.gamma) - 1.0) > 1e-6:
+        sprites = np.power(np.clip(sprites, 0.0, 1.0), max(0.1, float(p.gamma))).astype(np.float32)
+
+    if box_mean is not None:
+        sprites = _box_mean_2d(sprites, box_mean[0], box_mean[1]).astype(np.float32)
+
+    grad2: np.ndarray | None = None
+    if compute_grad2:
+        if n > 0:
+            gy, gx = np.gradient(sprites, axis=(1, 2))
+            grad2 = (gx * gx + gy * gy).astype(np.float32)
+        else:
+            grad2 = np.zeros_like(sprites, dtype=np.float32)
+    return sprites, advances, grad2, h_g, w_g, base_y, x_pad
 
 
 def _render_freetype_line(
