@@ -1,0 +1,774 @@
+"""ctypes bridge for the zero-dependency Rust native core with exact pure-NumPy fallback."""
+
+from __future__ import annotations
+
+import ctypes
+import math
+import os
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from unmosaic.paths import BIN_DIR
+
+ABI_VERSION = 1
+MODEL_EXACT = 0
+MODEL_CONTINUOUS_PSF = 1
+MODEL_GMM_EXACT = 2
+INF_COST = 1.0e30
+NATIVE_DLL_PATH = BIN_DIR / "unmosaic_core.dll"
+
+_LIB: ctypes.CDLL | None = None
+_LOAD_ATTEMPTED = False
+_LOAD_ERROR: str | None = None
+
+_F32_P = ctypes.POINTER(ctypes.c_float)
+_I32_P = ctypes.POINTER(ctypes.c_int32)
+
+
+def _bind_signatures(lib: ctypes.CDLL) -> None:
+    lib.unmosaic_core_version.argtypes = []
+    lib.unmosaic_core_version.restype = ctypes.c_uint32
+
+    lib.unmosaic_dp_batch_score.argtypes = [
+        _F32_P, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+        _I32_P, _I32_P,
+        _F32_P, _F32_P, _F32_P,
+        ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+        _I32_P, _I32_P, ctypes.c_int32,
+        ctypes.c_int32, ctypes.c_int32, ctypes.c_float, ctypes.c_float,
+        ctypes.c_int32, ctypes.c_int32,
+        _F32_P, ctypes.c_float, ctypes.c_int32,
+        _F32_P,
+    ]
+    lib.unmosaic_dp_batch_score.restype = ctypes.c_int32
+
+    lib.unmosaic_dp_variable_width.argtypes = [
+        _F32_P, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+        _I32_P, _I32_P,
+        _F32_P, _F32_P, _F32_P,
+        ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+        ctypes.c_int32, ctypes.c_int32,
+        ctypes.c_int32, ctypes.c_int32, ctypes.c_float, ctypes.c_float,
+        ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+        _I32_P, ctypes.c_int32,
+        _I32_P, ctypes.c_int32,
+        _I32_P, ctypes.c_int32,
+        _I32_P, ctypes.c_int32,
+        ctypes.c_int32,
+        _I32_P, ctypes.c_int32,
+        _F32_P, ctypes.c_float,
+        ctypes.c_int32, ctypes.c_int32,
+        _I32_P, _I32_P, _F32_P, _F32_P, _I32_P, _I32_P,
+    ]
+    lib.unmosaic_dp_variable_width.restype = ctypes.c_int32
+
+    lib.unmosaic_cjk_slot_batch.argtypes = [
+        _F32_P, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+        _I32_P, _I32_P,
+        _F32_P, _F32_P,
+        ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+        ctypes.c_float,
+        _I32_P, _I32_P, _I32_P, ctypes.c_int32,
+        ctypes.c_int32, ctypes.c_int32, ctypes.c_float, ctypes.c_float, ctypes.c_float,
+        ctypes.c_int32,
+        _F32_P, _F32_P, _F32_P,
+    ]
+    lib.unmosaic_cjk_slot_batch.restype = ctypes.c_int32
+
+
+def _native_disabled() -> bool:
+    return os.environ.get("UNMOSAIC_NO_NATIVE", "").strip().lower() in ("1", "true", "yes")
+
+
+def _load_lib() -> ctypes.CDLL | None:
+    global _LIB, _LOAD_ATTEMPTED, _LOAD_ERROR
+    if _native_disabled():
+        return None
+    if _LOAD_ATTEMPTED:
+        return _LIB
+    _LOAD_ATTEMPTED = True
+    if not NATIVE_DLL_PATH.is_file():
+        _LOAD_ERROR = f"missing {NATIVE_DLL_PATH}"
+        return None
+    try:
+        lib = ctypes.CDLL(str(NATIVE_DLL_PATH))
+        _bind_signatures(lib)
+        ver = int(lib.unmosaic_core_version())
+        if ver != ABI_VERSION:
+            _LOAD_ERROR = f"ABI mismatch: got {ver}, expected {ABI_VERSION}"
+            return None
+        _LIB = lib
+        _LOAD_ERROR = None
+        return lib
+    except Exception as exc:
+        _LOAD_ERROR = str(exc)
+        _LIB = None
+        return None
+
+
+def reset_native_loader() -> None:
+    """Clear cached DLL handle (useful in tests toggling UNMOSAIC_NO_NATIVE)."""
+    global _LIB, _LOAD_ATTEMPTED, _LOAD_ERROR
+    _LIB = None
+    _LOAD_ATTEMPTED = False
+    _LOAD_ERROR = None
+
+
+def has_native_core() -> bool:
+    """Return True when the Rust native DLL is loaded and ABI-compatible."""
+    return _load_lib() is not None
+
+
+def native_core_version() -> int | None:
+    lib = _load_lib()
+    return int(lib.unmosaic_core_version()) if lib is not None else None
+
+
+def native_core_info() -> str:
+    if _native_disabled():
+        return "disabled (UNMOSAIC_NO_NATIVE=1, fallback=numpy)"
+    lib = _load_lib()
+    if lib is not None:
+        return f"v{int(lib.unmosaic_core_version())} ({NATIVE_DLL_PATH})"
+    return f"fallback=numpy ({_LOAD_ERROR or 'unavailable'})"
+
+
+def _round_even(x: float) -> int:
+    return int(round(x))
+
+
+def _py_bg_col_cost(obs: np.ndarray, k: int, model: int, var0: float, sig2: float) -> float:
+    col = obs[:, :, k]
+    if model == MODEL_EXACT:
+        return float(np.sum(col * col))
+    if model == MODEL_CONTINUOUS_PSF:
+        log_term = math.log(2.0 * math.pi * var0)
+        return float(np.sum(0.5 * ((col * col) / var0 + log_term)))
+    return float(np.sum((col * col) / sig2))
+
+
+def _py_cell_cost(
+    obs: np.ndarray,
+    sprites: np.ndarray,
+    grad2: np.ndarray | None,
+    ci: int,
+    yi: int,
+    xi: int,
+    ri: int,
+    ka: int,
+    model: int,
+    pert_r: int,
+    var0: float,
+    sp2: float,
+    sig2: float,
+) -> float:
+    h_g, w_g = sprites.shape[1], sprites.shape[2]
+    o_vec = obs[:, ri, ka]
+    if model == MODEL_EXACT:
+        val = float(sprites[ci, yi, xi]) if (0 <= yi < h_g and 0 <= xi < w_g) else 0.0
+        d = val - o_vec
+        return float(np.sum(d * d))
+    if model == MODEL_CONTINUOUS_PSF:
+        val = float(sprites[ci, yi, xi]) if (0 <= yi < h_g and 0 <= xi < w_g) else 0.0
+        g2 = float(grad2[ci, yi, xi]) if (grad2 is not None and 0 <= yi < h_g and 0 <= xi < w_g) else 0.0
+        var = max(1e-6, var0 + sp2 * g2)
+        d = val - o_vec
+        return float(np.sum(0.5 * ((d * d) / var + math.log(2.0 * math.pi * var))))
+    if 0 <= yi < h_g and 0 <= xi < w_g:
+        pr = max(0, pert_r)
+        win_vals = np.zeros((2 * pr + 1) * (2 * pr + 1), dtype=np.float32)
+        idx = 0
+        for dy in range(-pr, pr + 1):
+            yy = yi + dy
+            for dx in range(-pr, pr + 1):
+                xx = xi + dx
+                if 0 <= yy < h_g and 0 <= xx < w_g:
+                    win_vals[idx] = sprites[ci, yy, xx]
+                idx += 1
+        d2 = -((win_vals[None, :] - o_vec[:, None]) ** 2) / sig2
+        mx = d2.max(axis=1)
+        lse = mx + np.log(np.mean(np.exp(d2 - mx[:, None]), axis=1))
+        return float(-np.sum(lse))
+    return float(np.sum((o_vec * o_vec) / sig2))
+
+
+def _py_build_grid_ctx(
+    obs: np.ndarray,
+    xs_rel: np.ndarray,
+    ys_rel: np.ndarray,
+    advances: np.ndarray,
+    base_y: int,
+    sx0: int,
+    br: int,
+    model: int,
+    var0: float,
+    sig2: float,
+    open_right: bool,
+) -> dict[str, Any] | None:
+    _, n_rows, n_cols = obs.shape
+    if n_cols == 0 or n_rows == 0 or advances.size == 0:
+        return None
+    xs_int = sx0 + xs_rel
+    ys_int = base_y - br + ys_rel
+    bg_cols = np.array([_py_bg_col_cost(obs, k, model, var0, sig2) for k in range(n_cols)], dtype=np.float32)
+    cum_bg = np.concatenate([[0.0], np.cumsum(bg_cols)]).astype(np.float32)
+    k_start = int(np.searchsorted(xs_int, 0))
+    adv_f = np.maximum(1.0, advances.astype(np.float64))
+    adv_i = np.array([_round_even(float(a)) for a in adv_f], dtype=np.int32)
+    mean_adv = float(np.mean(adv_f))
+    max_adv = int(math.ceil(float(np.max(adv_f))))
+    last_x = int(xs_int[-1])
+    max_x = max(1, last_x + 1) if open_right else max(1, last_x)
+    if open_right:
+        min_end = float(last_x) + 0.5
+    elif n_cols >= 2:
+        min_end = max(0.5 * mean_adv, float(int(xs_int[-2]) - 2))
+    else:
+        min_end = 1.0
+    k_len = max(1, max_x + max_adv + 16)
+    k_of_x = [int(np.searchsorted(xs_int, x)) for x in range(k_len)]
+    return {
+        "xs_int": xs_int, "ys_int": ys_int, "cum_bg": cum_bg,
+        "init_cost": float(cum_bg[k_start]), "max_x": max_x, "min_end": min_end,
+        "max_adv": max_adv, "adv_f": adv_f, "adv_i": adv_i, "k_of_x": k_of_x,
+    }
+
+
+def _py_cost_mat(
+    obs: np.ndarray,
+    sprites: np.ndarray,
+    grad2: np.ndarray | None,
+    gc: dict[str, Any],
+    x_pad: int,
+    model: int,
+    pert_r: int,
+    var0: float,
+    sp2: float,
+    sig2: float,
+    col_masks: list[set[int]] | None = None,
+) -> np.ndarray:
+    n_c = sprites.shape[0]
+    n_rows = obs.shape[1]
+    max_x = gc["max_x"]
+    k_of_x = gc["k_of_x"]
+    xs_int = gc["xs_int"]
+    ys_int = gc["ys_int"]
+    adv_i = gc["adv_i"]
+    cost_mat = np.zeros((3, max_x + 1, n_c), dtype=np.float32)
+    for d_idx, delta in enumerate((-1, 0, 1)):
+        for p_int in range(max_x + 1):
+            k0 = k_of_x[p_int]
+            mask = col_masks[k0] if (col_masks is not None and k0 < len(col_masks)) else None
+            for ci in range(n_c):
+                if mask is not None and ci not in mask:
+                    continue
+                xe = max(0, p_int + int(adv_i[ci]) + delta)
+                k1 = k_of_x[min(xe, len(k_of_x) - 1)]
+                if k1 <= k0:
+                    continue
+                acc = 0.0
+                for ka in range(k0, k1):
+                    xi = int(xs_int[ka]) - p_int + x_pad
+                    for ri in range(n_rows):
+                        acc += _py_cell_cost(obs, sprites, grad2, ci, int(ys_int[ri]), xi, ri, ka, model, pert_r, var0, sp2, sig2)
+                cost_mat[d_idx, p_int, ci] = acc
+    return cost_mat
+
+
+def _py_dp_batch_score(
+    obs: np.ndarray,
+    xs_rel: np.ndarray,
+    ys_rel: np.ndarray,
+    sprites: np.ndarray,
+    grad2: np.ndarray | None,
+    advances: np.ndarray,
+    base_y: int,
+    x_pad: int,
+    sx0_arr: np.ndarray,
+    br_arr: np.ndarray,
+    model: int,
+    pert_r: int,
+    sigma_obs: float,
+    sigma_pos: float,
+    q: int,
+    open_right: bool,
+    char_unigram: np.ndarray | None,
+    lm_weight: float,
+) -> np.ndarray:
+    so = max(1e-3, float(sigma_obs))
+    sp = max(0.0, float(sigma_pos))
+    var0 = max(1e-6, so * so)
+    sp2 = sp * sp
+    sig2 = max(1e-6, 2.0 * so * so)
+    q = max(1, int(q))
+    n_c = sprites.shape[0]
+    n_cols = obs.shape[2]
+    out = np.full(sx0_arr.size, INF_COST, dtype=np.float32)
+    for ji in range(sx0_arr.size):
+        gc = _py_build_grid_ctx(obs, xs_rel, ys_rel, advances, base_y, int(sx0_arr[ji]), int(br_arr[ji]), model, var0, sig2, open_right)
+        if gc is None:
+            continue
+        cost_mat = _py_cost_mat(obs, sprites, grad2, gc, x_pad, model, pert_r, var0, sp2, sig2)
+        max_x = gc["max_x"]
+        max_b = int(math.ceil(max_x * q)) + max(20, gc["max_adv"] * q)
+        k_of_x = gc["k_of_x"]
+        cum_bg = gc["cum_bg"]
+        adv_f = gc["adv_f"]
+        adv_i = gc["adv_i"]
+        buckets: list[tuple[float, float, float] | None] = [None] * (max_b + 1)
+        buckets[0] = (gc["init_cost"], gc["init_cost"], 0.0)
+        best_term = INF_COST
+        for b in range(max_b):
+            st = buckets[b]
+            if st is None:
+                continue
+            tot, phys, pen = st
+            p_int = _round_even(pen)
+            p_u = max(0, p_int)
+            ke = k_of_x[min(p_u, len(k_of_x) - 1)]
+            if pen >= gc["min_end"]:
+                cand = tot + float(cum_bg[n_cols] - cum_bg[ke])
+                if cand < best_term:
+                    best_term = cand
+            if p_int >= max_x or p_u > max_x:
+                continue
+            for ci in range(n_c):
+                np_x = pen + float(adv_f[ci])
+                nb = _round_even(np_x * q)
+                if nb < 0 or nb > max_b:
+                    continue
+                np_int = _round_even(np_x)
+                nk = k_of_x[min(max(0, np_int), len(k_of_x) - 1)]
+                if pen >= gc["min_end"] and nk <= ke:
+                    continue
+                d_idx = max(0, min(2, np_int - p_int - int(adv_i[ci]) + 1))
+                step_phys = float(cost_mat[d_idx, p_u, ci])
+                u_b = (-lm_weight * float(char_unigram[ci])) if (char_unigram is not None and lm_weight != 0.0) else 0.0
+                ntot = tot + step_phys + u_b
+                prev = buckets[nb]
+                if prev is None or ntot < prev[0]:
+                    buckets[nb] = (ntot, phys + step_phys, np_x)
+        out[ji] = best_term
+    return out
+
+
+def _py_dp_variable_width(
+    obs: np.ndarray,
+    xs_rel: np.ndarray,
+    ys_rel: np.ndarray,
+    sprites: np.ndarray,
+    grad2: np.ndarray | None,
+    advances: np.ndarray,
+    base_y: int,
+    x_pad: int,
+    sx0: int,
+    br: int,
+    model: int,
+    pert_r: int,
+    sigma_obs: float,
+    sigma_pos: float,
+    q: int,
+    open_right: bool,
+    k_keep: int,
+    subseq_ids: list[int],
+    kmp_table: np.ndarray | None,
+    prefix_ids: list[int],
+    suffix_ids: list[int],
+    accept_any_subseq: bool,
+    col_cand_ids: np.ndarray | None,
+    char_unigram: np.ndarray | None,
+    lm_weight: float,
+    top_k: int,
+    max_len: int,
+) -> list[tuple[float, float, list[int], int]]:
+    if top_k <= 0 or max_len <= 0 or obs.size == 0 or sprites.size == 0:
+        return []
+    so = max(1e-3, float(sigma_obs))
+    sp = max(0.0, float(sigma_pos))
+    var0 = max(1e-6, so * so)
+    sp2 = sp * sp
+    sig2 = max(1e-6, 2.0 * so * so)
+    gc = _py_build_grid_ctx(obs, xs_rel, ys_rel, advances, base_y, sx0, br, model, var0, sig2, open_right)
+    if gc is None:
+        return []
+    n_c = sprites.shape[0]
+    n_cols = obs.shape[2]
+    col_masks: list[set[int]] | None = None
+    if col_cand_ids is not None and col_cand_ids.size > 0 and col_cand_ids.shape[1] > 0:
+        col_masks = [{int(v) for v in col_cand_ids[k] if 0 <= int(v) < n_c} for k in range(min(n_cols, col_cand_ids.shape[0]))]
+    cost_mat = _py_cost_mat(obs, sprites, grad2, gc, x_pad, model, pert_r, var0, sp2, sig2, col_masks=col_masks)
+    q = max(1, int(q))
+    k_keep = max(1, int(k_keep))
+    n_sub = len(subseq_ids)
+    n_forb = int(kmp_table.shape[0]) if (kmp_table is not None and kmp_table.ndim == 2) else 0
+    nf = max(1, n_forb)
+    max_x = gc["max_x"]
+    max_b = int(math.ceil(max_x * q)) + max(20, gc["max_adv"] * q)
+    k_of_x = gc["k_of_x"]
+    cum_bg = gc["cum_bg"]
+    adv_f = gc["adv_f"]
+    adv_i = gc["adv_i"]
+    prune_gap = 2.5 if model == MODEL_EXACT else 18.0
+    buckets: list[dict[int, list[tuple[float, float, float, tuple[int, ...]]]]] = [{} for _ in range(max_b + 1)]
+    buckets[0][0] = [(gc["init_cost"], gc["init_cost"], 0.0, ())]
+    term: list[tuple[float, float, int, tuple[int, ...]]] = []
+    pref_t = tuple(prefix_ids)
+    suff_t = tuple(suffix_ids)
+    for b in range(max_b):
+        st_map = buckets[b]
+        if not st_map:
+            continue
+        min_b_tot = min(lst[0][0] for lst in st_map.values())
+        tot_ent = sum(len(lst) for lst in st_map.values())
+        prune_active = tot_ent > 1 and not suff_t
+        for st, entries in st_map.items():
+            ss = st // nf
+            ks = st % nf
+            for tot, phys, pen, seq in entries:
+                if prune_active and tot > min_b_tot + prune_gap:
+                    continue
+                p_int = _round_even(pen)
+                p_u = max(0, p_int)
+                ke = k_of_x[min(p_u, len(k_of_x) - 1)]
+                if pen >= gc["min_end"] and len(seq) >= len(pref_t) and (not suff_t or seq[-len(suff_t):] == suff_t):
+                    tail = float(cum_bg[n_cols] - cum_bg[ke])
+                    term.append((tot + tail, phys + tail, ss, seq))
+                if p_int >= max_x or p_u > max_x or len(seq) >= max_len:
+                    continue
+                mask = col_masks[ke] if (col_masks is not None and ke < len(col_masks)) else None
+                for ci in range(n_c):
+                    if mask is not None and ci not in mask:
+                        continue
+                    if len(seq) < len(pref_t) and ci != pref_t[len(seq)]:
+                        continue
+                    if n_forb > 0:
+                        assert kmp_table is not None
+                        nks = int(kmp_table[ks, ci])
+                        if nks == n_forb or nks < 0:
+                            continue
+                    else:
+                        nks = 0
+                    np_x = pen + float(adv_f[ci])
+                    nb = _round_even(np_x * q)
+                    if nb < 0 or nb > max_b:
+                        continue
+                    np_int = _round_even(np_x)
+                    nk = k_of_x[min(max(0, np_int), len(k_of_x) - 1)]
+                    if pen >= gc["min_end"] and nk <= ke:
+                        continue
+                    d_idx = max(0, min(2, np_int - p_int - int(adv_i[ci]) + 1))
+                    step_phys = float(cost_mat[d_idx, p_u, ci])
+                    u_b = (-lm_weight * float(char_unigram[ci])) if (char_unigram is not None and lm_weight != 0.0) else 0.0
+                    ntot = tot + step_phys + u_b
+                    nss = ss + 1 if (n_sub > 0 and ss < n_sub and ci == subseq_ids[ss]) else ss
+                    nst = nss * nf + nks
+                    dst = buckets[nb].setdefault(nst, [])
+                    if len(dst) >= k_keep and ntot >= dst[-1][0]:
+                        continue
+                    dst.append((ntot, phys + step_phys, np_x, seq + (ci,)))
+                    dst.sort(key=lambda e: e[0])
+                    if len(dst) > k_keep:
+                        del dst[k_keep:]
+    filt = term if (accept_any_subseq or n_sub == 0) else [t for t in term if t[2] == n_sub]
+    filt.sort(key=lambda t: t[0])
+    out: list[tuple[float, float, list[int], int]] = []
+    seen: set[tuple[int, ...]] = set()
+    for tot, phys, ss, seq in filt:
+        if not seq or seq in seen:
+            continue
+        seen.add(seq)
+        out.append((float(tot), float(phys), list(seq), int(ss)))
+        if len(out) >= top_k:
+            break
+    return out
+
+
+def _py_cjk_slot_batch(
+    obs: np.ndarray,
+    xs_rel: np.ndarray,
+    ys_rel: np.ndarray,
+    sprites: np.ndarray,
+    grad2: np.ndarray | None,
+    base_y: int,
+    x_pad: int,
+    adv: float,
+    sx0_arr: np.ndarray,
+    br_arr: np.ndarray,
+    n_chars_arr: np.ndarray,
+    model: int,
+    pert_r: int,
+    sigma_obs: float,
+    sigma_pos: float,
+    pen_n: float,
+    return_matrix: bool,
+) -> tuple[np.ndarray, np.ndarray | None, float]:
+    so = max(1e-3, float(sigma_obs))
+    sp = max(0.0, float(sigma_pos))
+    var0 = max(1e-6, so * so)
+    sp2 = sp * sp
+    sig2 = max(1e-6, 2.0 * so * so)
+    n_c = sprites.shape[0]
+    n_rows = obs.shape[1]
+    n_cols = obs.shape[2]
+    adv_f = max(1.0, float(adv))
+    out_t = np.full(sx0_arr.size, INF_COST, dtype=np.float32)
+    out_mat: np.ndarray | None = None
+    out_unc = 0.0
+    for ji in range(sx0_arr.size):
+        sx0 = int(sx0_arr[ji])
+        br = int(br_arr[ji])
+        n_ch = max(0, int(n_chars_arr[ji]))
+        covered = np.zeros(n_cols, dtype=bool)
+        mat = np.zeros((n_ch, n_c), dtype=np.float32) if (return_matrix and sx0_arr.size == 1) else None
+        sum_min = 0.0
+        for pos in range(n_ch):
+            p0 = pos * adv_f
+            p1 = (pos + 1) * adv_f
+            p0_i = _round_even(p0)
+            pairs = []
+            for c_idx in range(n_cols):
+                x = sx0 + int(xs_rel[c_idx])
+                if p0 <= x < p1:
+                    ix = x - p0_i + x_pad
+                    if 0 <= ix < sprites.shape[2]:
+                        covered[c_idx] = True
+                        pairs.append((c_idx, ix))
+            sc = np.zeros(n_c, dtype=np.float32)
+            if pairs:
+                for ci in range(n_c):
+                    acc = 0.0
+                    for ri in range(n_rows):
+                        yi = base_y - br + int(ys_rel[ri])
+                        for ck, xi in pairs:
+                            acc += _py_cell_cost(obs, sprites, grad2, ci, yi, xi, ri, ck, model, pert_r, var0, sp2, sig2)
+                    sc[ci] = acc
+            sum_min += float(sc.min()) if sc.size else 0.0
+            if mat is not None:
+                mat[pos] = sc
+        unc = sum(_py_bg_col_cost(obs, k, model, var0, sig2) for k in range(n_cols) if not covered[k])
+        out_t[ji] = unc + sum_min + float(pen_n) * n_ch
+        if mat is not None:
+            out_mat = mat
+            out_unc = float(unc)
+    return out_t, out_mat, out_unc
+
+
+def dp_batch_score(
+    obs_stack: np.ndarray,
+    xs_rel: np.ndarray,
+    ys_rel: np.ndarray,
+    sprites: np.ndarray,
+    advances: np.ndarray,
+    base_y: int,
+    x_pad: int,
+    sx0_arr: np.ndarray,
+    br_arr: np.ndarray,
+    *,
+    grad2: np.ndarray | None = None,
+    model: int = MODEL_EXACT,
+    pert_r: int = 0,
+    sigma_obs: float = 0.05,
+    sigma_pos: float = 0.0,
+    q: int = 2,
+    open_right: bool = False,
+    char_unigram: np.ndarray | None = None,
+    lm_weight: float = 0.0,
+    max_threads: int = 12,
+    force_python: bool = False,
+) -> np.ndarray:
+    """Parallel unconstrained variable-width DP best score for each (sx0, br) job."""
+    obs_c = np.ascontiguousarray(obs_stack, dtype=np.float32)
+    xr_c = np.ascontiguousarray(xs_rel, dtype=np.int32)
+    yr_c = np.ascontiguousarray(ys_rel, dtype=np.int32)
+    sp_c = np.ascontiguousarray(sprites, dtype=np.float32)
+    g2_c = np.ascontiguousarray(grad2, dtype=np.float32) if grad2 is not None else None
+    adv_c = np.ascontiguousarray(advances, dtype=np.float32)
+    sx_c = np.ascontiguousarray(sx0_arr, dtype=np.int32)
+    br_c = np.ascontiguousarray(br_arr, dtype=np.int32)
+    uni_c = np.ascontiguousarray(char_unigram, dtype=np.float32) if char_unigram is not None else None
+
+    lib = None if force_python else _load_lib()
+    if lib is not None and sx_c.size > 0:
+        out = np.full(sx_c.size, INF_COST, dtype=np.float32)
+        rc = int(lib.unmosaic_dp_batch_score(
+            obs_c.ctypes.data_as(_F32_P), obs_c.shape[0], obs_c.shape[1], obs_c.shape[2],
+            xr_c.ctypes.data_as(_I32_P), yr_c.ctypes.data_as(_I32_P),
+            sp_c.ctypes.data_as(_F32_P),
+            g2_c.ctypes.data_as(_F32_P) if g2_c is not None else None,
+            adv_c.ctypes.data_as(_F32_P),
+            sp_c.shape[0], sp_c.shape[1], sp_c.shape[2], int(base_y), int(x_pad),
+            sx_c.ctypes.data_as(_I32_P), br_c.ctypes.data_as(_I32_P), sx_c.size,
+            int(model), int(pert_r), float(sigma_obs), float(sigma_pos),
+            int(q), 1 if open_right else 0,
+            uni_c.ctypes.data_as(_F32_P) if uni_c is not None else None,
+            float(lm_weight), int(max_threads),
+            out.ctypes.data_as(_F32_P),
+        ))
+        if rc == 0:
+            return out
+    return _py_dp_batch_score(
+        obs_c, xr_c, yr_c, sp_c, g2_c, adv_c, int(base_y), int(x_pad),
+        sx_c, br_c, int(model), int(pert_r), float(sigma_obs), float(sigma_pos),
+        int(q), open_right, uni_c, float(lm_weight),
+    )
+
+
+def dp_variable_width(
+    obs_stack: np.ndarray,
+    xs_rel: np.ndarray,
+    ys_rel: np.ndarray,
+    sprites: np.ndarray,
+    advances: np.ndarray,
+    base_y: int,
+    x_pad: int,
+    sx0: int,
+    br: int,
+    *,
+    grad2: np.ndarray | None = None,
+    model: int = MODEL_EXACT,
+    pert_r: int = 0,
+    sigma_obs: float = 0.05,
+    sigma_pos: float = 0.0,
+    q: int = 4,
+    open_right: bool = False,
+    k_keep: int = 4,
+    subseq_ids: list[int] | None = None,
+    kmp_table: np.ndarray | None = None,
+    prefix_ids: list[int] | None = None,
+    suffix_ids: list[int] | None = None,
+    accept_any_subseq: bool = False,
+    col_cand_ids: np.ndarray | None = None,
+    char_unigram: np.ndarray | None = None,
+    lm_weight: float = 0.0,
+    top_k: int = 32,
+    max_len: int = 64,
+    force_python: bool = False,
+) -> list[tuple[float, float, list[int], int]]:
+    """Run unified variable-width quantized-pen DFA DP; returns (tot_cost, raw_phys_cost, char_ids, ss_state)."""
+    obs_c = np.ascontiguousarray(obs_stack, dtype=np.float32)
+    xr_c = np.ascontiguousarray(xs_rel, dtype=np.int32)
+    yr_c = np.ascontiguousarray(ys_rel, dtype=np.int32)
+    sp_c = np.ascontiguousarray(sprites, dtype=np.float32)
+    g2_c = np.ascontiguousarray(grad2, dtype=np.float32) if grad2 is not None else None
+    adv_c = np.ascontiguousarray(advances, dtype=np.float32)
+    sub_l = list(subseq_ids or [])
+    pref_l = list(prefix_ids or [])
+    suff_l = list(suffix_ids or [])
+    sub_c = np.ascontiguousarray(sub_l, dtype=np.int32) if sub_l else None
+    kmp_c = np.ascontiguousarray(kmp_table, dtype=np.int32) if (kmp_table is not None and kmp_table.size > 0) else None
+    n_forb = int(kmp_c.shape[0]) if (kmp_c is not None and kmp_c.ndim == 2) else 0
+    pref_c = np.ascontiguousarray(pref_l, dtype=np.int32) if pref_l else None
+    suff_c = np.ascontiguousarray(suff_l, dtype=np.int32) if suff_l else None
+    cand_c = np.ascontiguousarray(col_cand_ids, dtype=np.int32) if (col_cand_ids is not None and col_cand_ids.size > 0) else None
+    m_cand = int(cand_c.shape[1]) if (cand_c is not None and cand_c.ndim == 2) else 0
+    uni_c = np.ascontiguousarray(char_unigram, dtype=np.float32) if char_unigram is not None else None
+
+    lib = None if force_python else _load_lib()
+    if lib is not None and top_k > 0 and max_len > 0:
+        out_seqs = np.full((top_k, max_len), -1, dtype=np.int32)
+        out_lens = np.zeros(top_k, dtype=np.int32)
+        out_phys = np.zeros(top_k, dtype=np.float32)
+        out_tot = np.zeros(top_k, dtype=np.float32)
+        out_ss = np.zeros(top_k, dtype=np.int32)
+        out_cnt = ctypes.c_int32(0)
+        rc = int(lib.unmosaic_dp_variable_width(
+            obs_c.ctypes.data_as(_F32_P), obs_c.shape[0], obs_c.shape[1], obs_c.shape[2],
+            xr_c.ctypes.data_as(_I32_P), yr_c.ctypes.data_as(_I32_P),
+            sp_c.ctypes.data_as(_F32_P),
+            g2_c.ctypes.data_as(_F32_P) if g2_c is not None else None,
+            adv_c.ctypes.data_as(_F32_P),
+            sp_c.shape[0], sp_c.shape[1], sp_c.shape[2], int(base_y), int(x_pad),
+            int(sx0), int(br),
+            int(model), int(pert_r), float(sigma_obs), float(sigma_pos),
+            int(q), 1 if open_right else 0, int(k_keep),
+            sub_c.ctypes.data_as(_I32_P) if sub_c is not None else None, len(sub_l),
+            kmp_c.ctypes.data_as(_I32_P) if kmp_c is not None else None, n_forb,
+            pref_c.ctypes.data_as(_I32_P) if pref_c is not None else None, len(pref_l),
+            suff_c.ctypes.data_as(_I32_P) if suff_c is not None else None, len(suff_l),
+            1 if accept_any_subseq else 0,
+            cand_c.ctypes.data_as(_I32_P) if cand_c is not None else None, m_cand,
+            uni_c.ctypes.data_as(_F32_P) if uni_c is not None else None, float(lm_weight),
+            int(top_k), int(max_len),
+            out_seqs.ctypes.data_as(_I32_P),
+            out_lens.ctypes.data_as(_I32_P),
+            out_phys.ctypes.data_as(_F32_P),
+            out_tot.ctypes.data_as(_F32_P),
+            out_ss.ctypes.data_as(_I32_P),
+            ctypes.byref(out_cnt),
+        ))
+        if rc == 0:
+            n = int(out_cnt.value)
+            return [
+                (float(out_tot[i]), float(out_phys[i]), [int(v) for v in out_seqs[i, : int(out_lens[i])]], int(out_ss[i]))
+                for i in range(n)
+            ]
+    return _py_dp_variable_width(
+        obs_c, xr_c, yr_c, sp_c, g2_c, adv_c, int(base_y), int(x_pad),
+        int(sx0), int(br), int(model), int(pert_r), float(sigma_obs), float(sigma_pos),
+        int(q), open_right, int(k_keep), sub_l, kmp_c, pref_l, suff_l, accept_any_subseq,
+        cand_c, uni_c, float(lm_weight), int(top_k), int(max_len),
+    )
+
+
+def cjk_slot_batch(
+    obs_stack: np.ndarray,
+    xs_rel: np.ndarray,
+    ys_rel: np.ndarray,
+    sprites: np.ndarray,
+    base_y: int,
+    x_pad: int,
+    adv: float,
+    sx0_arr: np.ndarray,
+    br_arr: np.ndarray,
+    n_chars_arr: np.ndarray,
+    *,
+    grad2: np.ndarray | None = None,
+    model: int = MODEL_EXACT,
+    pert_r: int = 0,
+    sigma_obs: float = 0.055,
+    sigma_pos: float = 0.0,
+    pen_n: float = 0.0,
+    return_matrix: bool = False,
+    max_threads: int = 12,
+    force_python: bool = False,
+) -> tuple[np.ndarray, np.ndarray | None, float]:
+    """Parallel CJK slot scoring batch; when n_jobs==1 and return_matrix=True returns (totals, slot_matrix, unc_cost)."""
+    obs_c = np.ascontiguousarray(obs_stack, dtype=np.float32)
+    xr_c = np.ascontiguousarray(xs_rel, dtype=np.int32)
+    yr_c = np.ascontiguousarray(ys_rel, dtype=np.int32)
+    sp_c = np.ascontiguousarray(sprites, dtype=np.float32)
+    g2_c = np.ascontiguousarray(grad2, dtype=np.float32) if grad2 is not None else None
+    sx_c = np.ascontiguousarray(sx0_arr, dtype=np.int32)
+    br_c = np.ascontiguousarray(br_arr, dtype=np.int32)
+    nc_c = np.ascontiguousarray(n_chars_arr, dtype=np.int32)
+
+    lib = None if force_python else _load_lib()
+    if lib is not None and sx_c.size > 0:
+        out_t = np.full(sx_c.size, INF_COST, dtype=np.float32)
+        out_mat: np.ndarray | None = None
+        out_unc = ctypes.c_float(0.0)
+        if return_matrix and sx_c.size == 1:
+            out_mat = np.zeros((max(0, int(nc_c[0])), sp_c.shape[0]), dtype=np.float32)
+        rc = int(lib.unmosaic_cjk_slot_batch(
+            obs_c.ctypes.data_as(_F32_P), obs_c.shape[0], obs_c.shape[1], obs_c.shape[2],
+            xr_c.ctypes.data_as(_I32_P), yr_c.ctypes.data_as(_I32_P),
+            sp_c.ctypes.data_as(_F32_P),
+            g2_c.ctypes.data_as(_F32_P) if g2_c is not None else None,
+            sp_c.shape[0], sp_c.shape[1], sp_c.shape[2], int(base_y), int(x_pad),
+            float(adv),
+            sx_c.ctypes.data_as(_I32_P), br_c.ctypes.data_as(_I32_P), nc_c.ctypes.data_as(_I32_P), sx_c.size,
+            int(model), int(pert_r), float(sigma_obs), float(sigma_pos), float(pen_n),
+            int(max_threads),
+            out_t.ctypes.data_as(_F32_P),
+            out_mat.ctypes.data_as(_F32_P) if out_mat is not None else None,
+            ctypes.byref(out_unc),
+        ))
+        if rc == 0:
+            return out_t, out_mat, float(out_unc.value)
+    return _py_cjk_slot_batch(
+        obs_c, xr_c, yr_c, sp_c, g2_c, int(base_y), int(x_pad), float(adv),
+        sx_c, br_c, nc_c, int(model), int(pert_r), float(sigma_obs), float(sigma_pos),
+        float(pen_n), return_matrix,
+    )

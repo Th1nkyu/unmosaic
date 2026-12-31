@@ -9,3 +9,4 @@ bench_out/
 *.pyc
 .DS_Store
 fonts/
+native/unmosaic_core/target/

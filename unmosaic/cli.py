@@ -89,6 +89,9 @@ def _cmd_check() -> int:
     local_root = LOCAL_FONTS_DIR.resolve() if LOCAL_FONTS_DIR.is_dir() else None
     n_local = sum(1 for fp in prop_fonts if local_root is not None and fp.parent == local_root)
     checks.append(("fonts:proportional", len(prop_fonts) > 0, f"{len(prop_fonts)} total ({n_local} local, {len(prop_fonts) - n_local} system/user)"))
+    from unmosaic.native import native_core_info
+
+    checks.append(("native:unmosaic_core", True, native_core_info()))
 
     all_ok = True
     for name, ok, info in checks:
