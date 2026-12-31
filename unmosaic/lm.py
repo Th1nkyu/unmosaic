@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import gzip
 import json
 import math
+import struct
 from pathlib import Path
 
 from unmosaic.paths import UNPIXEL_DIR, WECHAT_MOSAIC_DIR
+
+_ZH_BIGRAM_CACHE: dict[str, float] | None = None
 
 _EN_COMMON_BIGRAMS = {
     "th": 2.4, "he": 2.3, "in": 2.0, "er": 1.9, "an": 1.9, "re": 1.8, "on": 1.7,
@@ -36,6 +40,7 @@ class LanguageModel:
     def __init__(self, lang: str = "zh") -> None:
         self.lang = lang
         self._zh_unigram: dict[str, float] = {}
+        self._zh_bigrams: dict[str, float] = {}
         self._zh_floor = -14.0
         self._en_unigram: dict[str, float] = {}
         self._en_words: set[str] = set()
@@ -46,6 +51,7 @@ class LanguageModel:
             self._load_en()
 
     def _load_zh(self) -> None:
+        global _ZH_BIGRAM_CACHE
         chars_file: Path = WECHAT_MOSAIC_DIR / "scripts" / "data" / "chars.json"
         if not chars_file.is_file():
             return
@@ -59,6 +65,23 @@ class LanguageModel:
             p = max(1.0, float(f)) / total
             self._zh_unigram[ch] = math.log(p)
         self._zh_floor = min(self._zh_unigram.values()) - 3.0
+        if _ZH_BIGRAM_CACHE is None:
+            cache: dict[str, float] = {}
+            # green.bin.gz layout: 32 phases * 9 * (6016 + 11) bytes, then 49,000 <HHB (a, b, weight) bigram records.
+            extra = "+＋－／＝％·＆＃＄＊"
+            chars_all = chars + extra
+            n_all = len(chars_all)
+            stride = 9 * n_all
+            green_bin = WECHAT_MOSAIC_DIR / "scripts" / "data" / "green.bin.gz"
+            if green_bin.is_file():
+                raw = gzip.decompress(green_bin.read_bytes())
+                offset = 32 * stride
+                if len(raw) >= offset + 5:
+                    for a, b, w in struct.iter_unpack("<HHB", raw[offset : offset + 49000 * 5]):
+                        if a < n_all and b < n_all:
+                            cache[chars_all[a] + chars_all[b]] = w / 14.0
+            _ZH_BIGRAM_CACHE = cache
+        self._zh_bigrams = _ZH_BIGRAM_CACHE
 
     def _load_en(self) -> None:
         freq_file: Path = UNPIXEL_DIR / "internal" / "lang" / "freq_en.txt"
@@ -88,6 +111,9 @@ class LanguageModel:
     def bigram_logp(self, prev: str, curr: str) -> float:
         pair = prev + curr
         if ord(prev) > 127 or ord(curr) > 127:
+            val = self._zh_bigrams.get(pair)
+            if val is not None:
+                return val * 0.25
             return 2.0 if pair in _ZH_COMMON_BIGRAMS else 0.0
         return _EN_COMMON_BIGRAMS.get(pair.lower(), 0.0)
 

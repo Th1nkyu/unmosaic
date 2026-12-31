@@ -46,17 +46,28 @@ def _estimate_block_axis(profile: np.ndarray, min_b: int = 3, max_b: int = 40) -
 
 
 def _refine_float_period(profile: np.ndarray, approx_b: float, approx_off: float) -> tuple[float, float]:
-    """Refine integer block period and phase via linear regression on strong gradient peaks."""
+    """Refine integer block period and phase via linear regression on peak-run energy centroids."""
     if profile.size < 8 or approx_b < 3.0:
         return approx_b, approx_off
     thresh = float(profile.max()) * 0.12
     if thresh <= 1e-6:
         return approx_b, approx_off
-    peaks = [
-        i
-        for i in range(1, profile.size - 1)
-        if profile[i] > thresh and profile[i] >= profile[i - 1] and profile[i] >= profile[i + 1]
-    ]
+    above = np.where(profile > thresh)[0]
+    if above.size < 4:
+        return approx_b, approx_off
+    # Group contiguous edge pixels into runs so 1px bilinear seams collapse to subpixel centroids.
+    groups = np.split(above, np.where(np.diff(above) > 1)[0] + 1)
+    peaks: list[float] = []
+    for grp in groups:
+        if grp.size <= 3:
+            w = profile[grp]
+            peaks.append(float(np.sum(grp * w) / max(1e-6, float(np.sum(w)))))
+        else:
+            p_loc = int(grp[int(np.argmax(profile[grp]))])
+            lo, hi = max(int(grp[0]), p_loc - 1), min(int(grp[-1]) + 1, p_loc + 2)
+            sl = np.arange(lo, hi, dtype=np.int64)
+            w = profile[sl]
+            peaks.append(float(np.sum(sl * w) / max(1e-6, float(np.sum(w)))))
     if len(peaks) < 4:
         return approx_b, approx_off
     # Keep peaks close to the integer grid boundary (np.diff index i sits between i and i+1).
@@ -153,8 +164,23 @@ def probe_region_degradation(crop: np.ndarray) -> DegradationSpec:
     flat_strict, bg_std, block_means = _block_flatness(arr, bx, by, ox % bx, oy % by, tol=3.0)
     flat_relax, _, _ = _block_flatness(arr, bx, by, ox % bx, oy % by, tol=8.0)
 
-    # Try square grid at min(bx, by) only when axes genuinely disagree (one may be a harmonic)
-    if abs(bx - by) >= 0.5:
+    # Snap slightly mismatched axes to the sharper square block period; check min(bx, by) for harmonics.
+    axis_diff = abs(bx - by)
+    if 0.5 <= axis_diff <= 2.0:
+        sq = bx if sx_score >= sy_score else by
+        sq_i = max(3, int(round(sq)))
+        if sx_score >= sy_score:
+            sq_ox = ox % sq
+            sq_oy = _estimate_block_axis(py, min_b=sq_i, max_b=sq_i)[1] % sq
+        else:
+            sq_oy = oy % sq
+            sq_ox = _estimate_block_axis(px, min_b=sq_i, max_b=sq_i)[1] % sq
+        sq_flat, sq_bg, sq_means = _block_flatness(arr, sq, sq, sq_ox, sq_oy, tol=3.0)
+        sq_relax, _, _ = _block_flatness(arr, sq, sq, sq_ox, sq_oy, tol=8.0)
+        if sq_flat > flat_strict + 0.01 or (sq_relax >= flat_relax - 0.02 and sq_relax >= 0.88):
+            bx, by, ox, oy = sq, sq, sq_ox, sq_oy
+            flat_strict, bg_std, flat_relax, block_means = sq_flat, sq_bg, sq_relax, sq_means
+    elif axis_diff > 2.0:
         sq = min(bx, by)
         sq_ox, sq_oy = ox % sq, oy % sq
         sq_flat, sq_bg, sq_means = _block_flatness(arr, sq, sq, sq_ox, sq_oy, tol=3.0)
@@ -201,7 +227,20 @@ def probe_region_degradation(crop: np.ndarray) -> DegradationSpec:
         true_fg = 0.0 if dark_on_light else 255.0
         extreme_tol = 38.0
         extreme_ratio = float(np.mean(np.abs(inked - true_fg) <= extreme_tol)) if inked.size > 0 else 0.0
-        if inked.size >= 4 and abs(bg_luma - true_fg) >= 120.0 and extreme_ratio >= 0.35:
+        alpha_vs_true = np.abs(bg_luma - inked) / max(1.0, abs(bg_luma - true_fg)) if inked.size > 0 else np.zeros(0, dtype=np.float32)
+        is_point = (
+            inked.size >= 4
+            and abs(bg_luma - true_fg) >= 120.0
+            and (
+                extreme_ratio >= 0.35
+                or (
+                    min(bx, by) >= 8.0
+                    and float(np.max(alpha_vs_true)) >= 0.78
+                    and float(np.mean(alpha_vs_true >= 0.70)) >= 0.12
+                )
+            )
+        )
+        if is_point:
             kind = "stochastic_point" if bg_std > 2.5 else "point_sample"
         else:
             kind = "jittered_mean" if bg_std > 1.8 else "mean_srgb"
@@ -277,6 +316,53 @@ def find_bubble_interior(rgb: np.ndarray) -> RegionBox | None:
     if x1 - x0 < 32 or y1 - y0 < 24:
         return None
     return RegionBox(x=x0, y=y0, w=x1 - x0, h=y1 - y0)
+
+
+def find_bubble_interiors(rgb: np.ndarray) -> list[RegionBox]:
+    """Detect one or more colored chat bubbles embedded in a uniform outer border."""
+    single = find_bubble_interior(rgb)
+    if single is not None:
+        return [single]
+    if rgb.ndim != 3 or rgb.shape[2] < 3:
+        return []
+    h, w = rgb.shape[:2]
+    if h < 48 or w < 96:
+        return []
+    arr = rgb[..., :3].astype(np.float32)
+    top_strip = arr[:4, :, :].reshape(-1, 3)
+    left_strip = arr[:, :4, :].reshape(-1, 3)
+    border_rgb = np.median(np.concatenate([top_strip, left_strip], axis=0), axis=0)
+    chroma = arr.max(axis=2) - arr.min(axis=2)
+    diff_border = np.max(np.abs(arr - border_rgb[None, None, :]), axis=2)
+    tinted = (chroma >= 24.0) & (diff_border >= 28.0) & (arr.max(axis=2) >= 120.0)
+    if int(tinted.sum()) < 400:
+        return []
+    fill_rgb = np.median(arr[tinted], axis=0)
+    mask = np.max(np.abs(arr - fill_rgb[None, None, :]), axis=2) < 36.0
+    row_active = mask.sum(axis=1) >= 24
+    ys = np.where(row_active)[0]
+    if ys.size == 0:
+        return []
+    boxes: list[RegionBox] = []
+    for band in np.split(ys, np.where(np.diff(ys) > 4)[0] + 1):
+        if band.size < 24:
+            continue
+        ry0, ry1 = int(band[0]), int(band[-1]) + 1
+        col_thr = max(4, int(0.18 * (ry1 - ry0)))
+        col_active = np.where(mask[ry0:ry1, :].sum(axis=0) >= col_thr)[0]
+        if col_active.size == 0:
+            continue
+        # Merge horizontal gaps <= 18px so dark text blocks inside a bubble never split it.
+        for run in np.split(col_active, np.where(np.diff(col_active) > 18)[0] + 1):
+            rx0, rx1 = int(run[0]), int(run[-1]) + 1
+            if rx1 - rx0 < 36:
+                continue
+            x0, x1 = rx0 + 2, rx1 - 2
+            y0, y1 = ry0 + 2, ry1 - 2
+            if x1 - x0 >= 32 and y1 - y0 >= 24:
+                boxes.append(RegionBox(x=x0, y=y0, w=x1 - x0, h=y1 - y0))
+    boxes.sort(key=lambda b: (b.y, b.x))
+    return boxes
 
 
 def split_text_lines(
@@ -405,24 +491,26 @@ def detect_regions(
                 regions.append((RegionBox(x=x0, y=y0, w=cw, h=ch), spec, row))
 
     if not regions or scan_all:
-        bubble_box = find_bubble_interior(rgb)
-        if bubble_box is not None:
-            work_crop = img[bubble_box.y : bubble_box.y + bubble_box.h, bubble_box.x : bubble_box.x + bubble_box.w]
-            ox0, oy0 = bubble_box.x, bubble_box.y
+        bubbles = find_bubble_interiors(rgb)
+        if bubbles:
+            found_lines: list[tuple[RegionBox, DegradationSpec, dict[str, Any]]] = []
+            for bi, b in enumerate(bubbles):
+                work_crop = img[b.y : b.y + b.h, b.x : b.x + b.w]
+                spec = probe_region_degradation(work_crop)
+                if mode_override not in ("auto", "mosaic"):
+                    spec.kind = "gaussian_blur" if mode_override == "blur" else mode_override
+                for lbox, lspec in split_text_lines(work_crop, spec, origin_x=b.x, origin_y=b.y):
+                    found_lines.append((lbox, lspec, {"bubble_cropped": True, "bubble_id": bi}))
         else:
-            work_crop = img
-            ox0, oy0 = 0, 0
-        spec = probe_region_degradation(work_crop)
-        if mode_override not in ("auto", "mosaic"):
-            spec.kind = "gaussian_blur" if mode_override == "blur" else mode_override
-        lines = split_text_lines(work_crop, spec, origin_x=ox0, origin_y=oy0)
+            spec = probe_region_degradation(img)
+            if mode_override not in ("auto", "mosaic"):
+                spec.kind = "gaussian_blur" if mode_override == "blur" else mode_override
+            found_lines = [(lbox, lspec, {"bubble_cropped": False}) for lbox, lspec in split_text_lines(img, spec, origin_x=0, origin_y=0)]
         if not regions:
-            for lbox, lspec in lines:
-                regions.append((lbox, lspec, {"bubble_cropped": bubble_box is not None}))
+            regions.extend(found_lines)
         elif scan_all:
             max_area = max(r[0].w * r[0].h for r in regions)
             if max_area < 0.8 * (w * h):
-                for lbox, lspec in lines:
-                    regions.append((lbox, lspec, {"bubble_cropped": bubble_box is not None}))
+                regions.extend(found_lines)
 
     return regions

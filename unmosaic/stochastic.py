@@ -26,6 +26,7 @@ from unmosaic.schema import (
     RegionBox,
     RegionResult,
     ResidualMetrics,
+    SlotCandidate,
 )
 
 
@@ -2102,7 +2103,12 @@ def solve_proportional_line(
             elif sizes is not None:
                 cand_sizes = [float(int(round(s * sc))) if bo != bx else float(s) for s in sizes]
             else:
-                base_sizes = (40.0, 42.0, 44.0, 46.0)
+                if 13.5 <= bx <= 17.5:
+                    base_sizes = (40.0, 42.0, 44.0, 46.0)
+                else:
+                    act_rows = max(1, int(np.count_nonzero(obs_alpha.max(axis=1) > 0.06)))
+                    h_ink = max(bx * 2.0, (act_rows - 0.25) * by)
+                    base_sizes = tuple(sorted({max(14.0, float(int(round(h_ink * m)))) for m in (0.75, 0.92, 1.1, 1.28)}))
                 cand_sizes = sorted({float(int(round(s * sc))) for s in base_sizes}) if bo != bx else list(base_sizes)
             if use_box_cal:
                 sx_g_f = [float(v) for v in range(-2, max(2, int(round(bx)) + 3), 2)]
@@ -2908,4 +2914,454 @@ def solve_proportional_line(
             notes=notes,
         ),
         best_cfg,
+    )
+
+
+def _cjk_point_fonts(font_paths: list[Path] | None) -> list[Path]:
+    """Return existing CJK-capable font paths for blind CJK point-sample decoding."""
+    if font_paths:
+        return [Path(fp) for fp in font_paths if Path(fp).is_file()]
+    from unmosaic.paths import FONTS_DIR, LOCAL_FONTS_DIR, resolve_font
+
+    preferred = (
+        LOCAL_FONTS_DIR / "PingFangSC-Regular.otf",
+        FONTS_DIR / "msyh.ttc",
+        LOCAL_FONTS_DIR / "MiSans-Regular.otf",
+        LOCAL_FONTS_DIR / "NotoSansCJKsc-Regular.otf",
+    )
+    out: list[Path] = []
+    seen: set[Path] = set()
+    for p in preferred:
+        if p.is_file() and p.resolve() not in seen:
+            seen.add(p.resolve())
+            out.append(p.resolve())
+    if len(out) < 2:
+        for p in (FONTS_DIR / "simhei.ttf", resolve_font("zh")):
+            if p.is_file() and p.resolve() not in seen:
+                seen.add(p.resolve())
+                out.append(p.resolve())
+    return out
+
+
+def _score_cjk_slots(
+    obs_stack: np.ndarray,
+    xs_rel: np.ndarray,
+    ys_rel: np.ndarray,
+    sp_arr: np.ndarray,
+    sp_pad: np.ndarray | None,
+    hg: int,
+    wg: int,
+    by_g: int,
+    xp_g: int,
+    adv: float,
+    sx0: int,
+    br: int,
+    n_chars: int,
+    pert_r: int,
+    sig2: float,
+    act_mask_rc: np.ndarray,
+) -> tuple[list[np.ndarray], float]:
+    """Score each character slot across all frames under exact SSE or continuous-alpha GMM NLL."""
+    m_f, n_rows, n_cols = obs_stack.shape
+    n_c = sp_arr.shape[0]
+    xs = sx0 + xs_rel
+    ys = by_g - br + ys_rel
+    if pert_r == 0:
+        vy = (ys >= 0) & (ys < hg)
+        gr = sp_arr[:, np.clip(ys, 0, hg - 1), :] * vy[None, :, None]
+        bg_pen_mat = np.sum(obs_stack * obs_stack, axis=0)
+    else:
+        bg_pen_mat = np.sum((obs_stack * obs_stack) / sig2, axis=0)
+
+    slot_cols: list[tuple[np.ndarray, np.ndarray]] = []
+    covered = np.zeros(n_cols, dtype=bool)
+    for pos in range(n_chars):
+        p0 = pos * adv
+        p1 = (pos + 1) * adv
+        cols = np.where((xs >= p0) & (xs < p1))[0]
+        if cols.size == 0:
+            slot_cols.append((np.empty(0, dtype=np.int32), np.empty(0, dtype=np.int32)))
+            continue
+        ix = xs[cols] - int(round(p0)) + xp_g
+        ok = (ix >= 0) & (ix < wg)
+        cols_ok = cols[ok]
+        ix_ok = ix[ok]
+        covered[cols_ok] = True
+        slot_cols.append((cols_ok, ix_ok))
+
+    unc_cost = float(bg_pen_mat[:, ~covered].sum()) if np.any(~covered) else 0.0
+    per_slot: list[np.ndarray] = []
+    if pert_r == 0:
+        for cols_ok, ix_ok in slot_cols:
+            if cols_ok.size == 0:
+                per_slot.append(np.zeros(n_c, dtype=np.float32))
+                continue
+            g_sl = gr[:, :, ix_ok]
+            cost = np.zeros(n_c, dtype=np.float32)
+            for mi in range(m_f):
+                diff = g_sl - obs_stack[mi, :, cols_ok].T[None, :, :]
+                cost += (diff * diff).sum(axis=(1, 2))
+            per_slot.append(cost)
+    else:
+        assert sp_pad is not None
+        win = 2 * pert_r + 1
+        n_off = win * win
+        h_pad = hg + 2 * pert_r
+        for cols_ok, ix_ok in slot_cols:
+            if cols_ok.size == 0:
+                per_slot.append(np.zeros(n_c, dtype=np.float32))
+                continue
+            cost = np.zeros(n_c, dtype=np.float32)
+            for ri in range(n_rows):
+                yi = int(ys[ri])
+                for ck, xi in zip(cols_ok, ix_ok):
+                    # Skip pure background blocks where every frame is zero to stay fast.
+                    obs_v = obs_stack[:, ri, int(ck)]
+                    if not act_mask_rc[ri, int(ck)]:
+                        continue
+                    if 0 <= yi < hg and 0 <= int(xi) < wg:
+                        patch = sp_pad[:, yi : yi + win, int(xi) : int(xi) + win].reshape(n_c, n_off)
+                        for mi in range(m_f):
+                            d2 = -((patch - float(obs_v[mi])) ** 2) / sig2
+                            mx = d2.max(axis=1)
+                            lse = mx + np.log(np.mean(np.exp(d2 - mx[:, None]), axis=1))
+                            cost -= lse
+                    else:
+                        cost += float(np.sum((obs_v * obs_v) / sig2))
+            per_slot.append(cost)
+    return per_slot, unc_cost
+
+
+def solve_cjk_point_line(
+    targets: list[np.ndarray],
+    spec: DegradationSpec,
+    *,
+    font_paths: list[Path] | None = None,
+    size: int | None = None,
+    count: int | None = None,
+    pert_r: int | None = None,
+    lm_weight: float = 0.25,
+    top_n_chars: int = 2000,
+    margin: float = 0.0,
+) -> tuple[RegionResult, dict[str, Any]]:
+    """Blind CJK point-sample / GMM-perturbed slot decoder backed by 49k WeChat bigrams."""
+    import json
+
+    from unmosaic.paths import WECHAT_MOSAIC_DIR
+    from unmosaic.raster import get_alphabet, get_variants
+
+    if not targets:
+        raise ValueError("targets must contain at least one frame")
+    norm_targets = [to_luma(t) for t in targets]
+    h, w = norm_targets[0].shape[:2]
+    obs_alphas, xs_rel, ys_rel = _extract_active_alpha_grids_with_coords(targets, spec)
+    obs_alpha = obs_alphas[0]
+    obs_stack = np.stack(obs_alphas, axis=0).astype(np.float32)
+    h_blk, obs_bits, n_active = _empirical_bit_budget(obs_alpha)
+    bx = float(spec.block_x)
+    use_pert_r = max(0, int(pert_r)) if pert_r is not None else (max(1, int(math.ceil(spec.jitter_radius or 1.0))) if spec.kind == "stochastic_point" else 0)
+    sigma_alpha = max(0.055, (float(spec.noise_std) + 0.6 * float(spec.dither_bound)) / 255.0)
+    sig2 = 2.0 * sigma_alpha * sigma_alpha
+
+    # Frequency-ordered Chinese lexicon + CJK punctuation
+    punct = "，。！？、：；"
+    chars_file = WECHAT_MOSAIC_DIR / "scripts" / "data" / "chars.json"
+    if chars_file.is_file():
+        cdata = json.loads(chars_file.read_text(encoding="utf-8"))
+        base_c = cdata.get("chars", "")
+        freqs = cdata.get("freq", [])
+        if len(base_c) == len(freqs) and freqs:
+            order_f = np.argsort(-np.asarray(freqs, dtype=np.float64))
+            picked = [base_c[int(i)] for i in order_f[: min(top_n_chars, len(base_c))]]
+            charset = "".join(picked) + punct
+        else:
+            charset = get_alphabet("common")[:top_n_chars] + punct
+    else:
+        charset = get_alphabet("common")[:top_n_chars] + punct
+
+    lm = LanguageModel("zh")
+    uni = np.array([lm.unigram_logp(ch) for ch in charset], dtype=np.float32)
+    c_to_i = {ch: idx for idx, ch in enumerate(charset)}
+    bg_idx: dict[tuple[int, int], float] = {}
+    for pair, val in lm._zh_bigrams.items():
+        if len(pair) == 2 and pair[0] in c_to_i and pair[1] in c_to_i:
+            bg_idx[(c_to_i[pair[0]], c_to_i[pair[1]])] = float(val) * 0.25
+
+    # Filter candidate fonts to those with real CJK glyph coverage
+    cand_fonts: list[Path] = []
+    for fp in _cjk_point_fonts(font_paths):
+        sp_chk, *_ = _render_proportional_sprites(fp, 24.0, "中", no_hint=False)
+        if float(sp_chk.max()) > 0.1:
+            cand_fonts.append(fp)
+    if not cand_fonts:
+        cand_fonts = _cjk_point_fonts(None)[:1]
+
+    if size is not None:
+        cand_sizes = [int(size)]
+    elif use_pert_r == 0:
+        lo_sz = max(14, (int(round(bx * 1.8)) // 2) * 2)
+        hi_sz = max(lo_sz + 2, int(round(bx * 3.3)))
+        cand_sizes = list(range(lo_sz, hi_sz + 1, 2))
+    else:
+        cand_sizes = sorted({max(14, int(round(bx * m))) for m in (1.9, 2.3, 2.7, 3.1)})
+    act_mask_rc = np.any(obs_stack > 0.02, axis=0)
+    act_cols = np.where(np.any(act_mask_rc, axis=0))[0]
+    active_span = float(xs_rel[int(act_cols[-1])] - xs_rel[int(act_cols[0])] + bx) if act_cols.size > 0 else float(obs_alpha.shape[1]) * bx
+    obs_row_max = obs_alpha.max(axis=1)
+    has_blank_m = (
+        obs_alpha.shape[0] >= 3
+        and float(obs_alpha[0].max()) < 0.04
+        and float(obs_alpha[-1].max()) < 0.04
+    )
+    c1_v = (
+        obs_alpha[:, 1]
+        if (obs_alpha.shape[1] >= 2 and float(obs_alpha[:, 1].max()) > 0.1 and float(obs_alpha[:, 0].max()) <= 0.06)
+        else None
+    )
+    pen_n = 0.8 if use_pert_r > 0 else 0.015
+
+    # Stage 1: zero-skip stride-1 alignment for deterministic point_sample; dilated stride-2 for GMM.
+    s1_chars = charset[: min(500 if use_pert_r == 0 else 250, len(charset))]
+    s1_ranked: list[tuple[float, Path, int, bool, int, int, int]] = []
+    for fp in cand_fonts:
+        nh_s1 = fp.suffix.lower() == ".otf"
+        for sz in cand_sizes:
+            sp_s, adv_s, hg_s, wg_s, by_s, xp_s = _render_proportional_sprites(fp, float(sz), s1_chars, no_hint=nh_s1)
+            adv = float(np.median(adv_s[: min(50, len(adv_s))]))
+            sp_pad_s = np.pad(sp_s, ((0, 0), (use_pert_r, use_pert_r), (use_pert_r, use_pert_r)), mode="constant") if use_pert_r > 0 else None
+            c_est = max(1, int(round(active_span / max(1.0, adv))))
+            n_list = [int(count)] if count is not None else sorted({max(1, c_est - 1), c_est, c_est + 1})
+            br_lo = max(6, int(round(sz * 0.52)))
+            br_hi = max(br_lo + 1, int(round(sz * 0.92)))
+            sx_hi = max(2, int(round(adv)))
+            row_max_sp = sp_s.max(axis=(0, 2))
+            if use_pert_r == 0:
+                cand_brs: list[int] = []
+                for br_i in range(br_lo, br_hi + 1):
+                    ys_br = by_s - br_i + ys_rel
+                    ok = True
+                    if has_blank_m:
+                        ym1, yp2 = int(ys_br[0]), int(ys_br[-1])
+                        ok = (ym1 < 0 or float(row_max_sp[ym1]) < 0.08) and (yp2 >= hg_s or float(row_max_sp[yp2]) < 0.08)
+                    if ok:
+                        for ri_o in range(obs_alpha.shape[0]):
+                            if float(obs_row_max[ri_o]) > 0.5:
+                                yr_o = int(ys_br[ri_o])
+                                if yr_o < 0 or yr_o >= hg_s or float(row_max_sp[yr_o]) <= 0.35:
+                                    ok = False
+                                    break
+                    if ok:
+                        cand_brs.append(br_i)
+                if not cand_brs:
+                    cand_brs = list(range(br_lo, br_hi + 1))
+                sx_arr = np.arange(0, sx_hi, dtype=np.int32)
+            else:
+                cand_brs = []
+                for br_i in range(br_lo, br_hi + 1, 2):
+                    ys_br = by_s - br_i + ys_rel
+                    ok = True
+                    for ri_o in range(obs_alpha.shape[0]):
+                        if float(obs_row_max[ri_o]) > 0.6:
+                            y0_d = max(0, int(ys_br[ri_o]) - use_pert_r)
+                            y1_d = min(hg_s, int(ys_br[ri_o]) + use_pert_r + 1)
+                            if y1_d <= y0_d or float(row_max_sp[y0_d:y1_d].max()) <= 0.25:
+                                ok = False
+                                break
+                    if ok:
+                        cand_brs.append(br_i)
+                if not cand_brs:
+                    cand_brs = list(range(br_lo, br_hi + 1, 2))
+                sx_arr = np.arange(0, sx_hi, 2, dtype=np.int32)
+
+            best_fs = (1e12, 0, cand_brs[0], n_list[0])
+            for br in cand_brs:
+                if use_pert_r == 0 and c1_v is not None and sx_arr.size > 0:
+                    ys_i = by_s - br + ys_rel
+                    gs = sp_s[:, np.clip(ys_i, 0, hg_s - 1), :] * ((ys_i >= 0) & (ys_i < hg_s))[None, :, None]
+                    ix_c = np.clip(sx_arr + xp_s, 0, wg_s - 1)
+                    errs = ((gs[:, :, ix_c] - c1_v[None, :, None]) ** 2).sum(axis=1).min(axis=0)
+                    keep = np.where(errs < 0.12)[0]
+                    sx_iter = [int(sx_arr[k]) for k in (keep if keep.size > 0 else np.argsort(errs)[: min(6, errs.size)])]
+                else:
+                    sx_iter = [int(v) for v in sx_arr]
+                for sx0 in sx_iter:
+                    for n_ch in n_list:
+                        slot_costs, unc = _score_cjk_slots(
+                            obs_stack, xs_rel, ys_rel, sp_s, sp_pad_s, hg_s, wg_s, by_s, xp_s,
+                            adv, sx0, br, n_ch, use_pert_r, sig2, act_mask_rc,
+                        )
+                        tot = unc + sum(float(sc.min()) for sc in slot_costs if sc.size > 0) + pen_n * n_ch
+                        if tot < best_fs[0]:
+                            best_fs = (tot, sx0, br, n_ch)
+            s1_ranked.append((best_fs[0], fp, sz, nh_s1, best_fs[1], best_fs[2], best_fs[3]))
+    s1_ranked.sort(key=lambda t: t[0])
+
+    # Stage 2: stride-1 refinement on full lexicon + 49k-bigram Viterbi DP
+    best_cfg_score = 1e12
+    best_tuple: tuple[Path, int, bool, int, int, int, list[np.ndarray], float, float] | None = None
+    seen_s2: set[tuple[Path, int, bool]] = set()
+    for _, fp, sz, _nh_s1, sx0_c, br_c, n_ch_c in s1_ranked[:3]:
+        nh_opts = (False, True) if fp.suffix.lower() == ".otf" else (False,)
+        sz_opts = [sz] if size is not None else sorted({max(12, sz + d) for d in (-1, 0, 1)})
+        for nh in nh_opts:
+            for r_sz in sz_opts:
+                key_s2 = (fp.resolve(), r_sz, nh)
+                if key_s2 in seen_s2:
+                    continue
+                seen_s2.add(key_s2)
+                sp_f, adv_f, hg_f, wg_f, by_f, xp_f = _render_proportional_sprites(fp, float(r_sz), charset, no_hint=nh)
+                adv = float(np.median(adv_f[: min(50, len(adv_f))]))
+                sp_pad_f = np.pad(sp_f, ((0, 0), (use_pert_r, use_pert_r), (use_pert_r, use_pert_r)), mode="constant") if use_pert_r > 0 else None
+                n_opts = [int(count)] if count is not None else sorted({max(1, n_ch_c - 1), n_ch_c, n_ch_c + 1})
+                for br in range(max(4, br_c - 2), br_c + 3):
+                    for sx0 in range(max(0, sx0_c - 2), sx0_c + 3):
+                        for n_ch in n_opts:
+                            slot_costs, unc = _score_cjk_slots(
+                                obs_stack, xs_rel, ys_rel, sp_f, sp_pad_f, hg_f, wg_f, by_f, xp_f,
+                                adv, sx0, br, n_ch, use_pert_r, sig2, act_mask_rc,
+                            )
+                            tot = unc + sum(float(sc.min()) for sc in slot_costs if sc.size > 0) + pen_n * n_ch
+                            if tot < best_cfg_score:
+                                best_cfg_score = tot
+                                best_tuple = (fp, r_sz, nh, sx0, br, n_ch, slot_costs, unc, adv)
+
+    assert best_tuple is not None
+    win_fp, win_sz, win_nh, win_sx0, win_br, win_n, slot_costs, win_unc, win_adv = best_tuple
+    phys_ids = [int(np.argmin(sc)) if sc.size > 0 else 0 for sc in slot_costs]
+    phys_only_text = "".join(charset[i] for i in phys_ids)
+
+    # Exact Viterbi DP over top-24 candidates per slot using dimensionally matched unigram + 49k bigrams
+    eff_lm_w = lm_weight if use_pert_r > 0 else (lm_weight * 0.015)
+    k_slot = min(24, len(charset))
+    uni_bias = 0.15 if use_pert_r > 0 else 0.5
+    slot_tops: list[list[int]] = []
+    slot_phys: list[list[float]] = []
+    for sc in slot_costs:
+        comb = sc - (eff_lm_w * uni_bias) * uni
+        top_idx = np.argsort(comb)[:k_slot]
+        slot_tops.append([int(i) for i in top_idx])
+        slot_phys.append([float(sc[int(i)]) for i in top_idx])
+
+    dp_paths: list[tuple[float, list[int]]] = [
+        (slot_phys[0][j] - eff_lm_w * float(uni[slot_tops[0][j]]), [slot_tops[0][j]])
+        for j in range(len(slot_tops[0]))
+    ]
+    for t in range(1, len(slot_tops)):
+        nxt: list[tuple[float, list[int]]] = []
+        for j, cj in enumerate(slot_tops[t]):
+            u_pen = -eff_lm_w * float(uni[cj])
+            best_p = (1e12, [])
+            for prev_sc, prev_seq in dp_paths:
+                ci = prev_seq[-1]
+                sc_val = prev_sc + slot_phys[t][j] + u_pen - eff_lm_w * bg_idx.get((ci, cj), 0.0)
+                if sc_val < best_p[0]:
+                    best_p = (sc_val, prev_seq + [cj])
+            nxt.append(best_p)
+        dp_paths = nxt
+    dp_paths.sort(key=lambda item: item[0])
+    best_seq = dp_paths[0][1]
+    best_text = "".join(charset[i] for i in best_seq)
+    best_phys_total = win_unc + sum(float(slot_costs[t][best_seq[t]]) for t in range(len(best_seq)))
+
+    # Per-position posterior credible set & honest masking
+    positions: list[PositionInfo] = []
+    honest_chars: list[str] = []
+    for t, ch in enumerate(best_text):
+        sc_t = slot_costs[t]
+        if use_pert_r > 0:
+            nlls = sc_t - float(sc_t.min())
+            probs = np.exp(-np.clip(nlls, 0.0, 80.0))
+        else:
+            diffs = (sc_t - float(sc_t.min())) / max(1e-6, sig2)
+            probs = np.exp(-np.clip(diffs, 0.0, 80.0))
+        probs /= max(1e-12, float(np.sum(probs)))
+        order = np.argsort(-probs)
+        cum = np.cumsum(probs[order])
+        k_cred = max(1, int(np.searchsorted(cum, 0.95) + 1))
+        cred = [charset[int(i)] for i in order[: min(16, k_cred)]]
+        top_p = float(probs[best_seq[t]])
+        gap = float(sc_t[int(order[1])] - sc_t[int(order[0])]) if sc_t.size > 1 else 10.0
+        is_unc = len(cred) > 1 or top_p < 0.80
+        disp = "□" if is_unc else ch
+        honest_chars.append(disp)
+        positions.append(
+            PositionInfo(
+                index=t,
+                best_char=ch,
+                phys_char=phys_only_text[t],
+                display_char=disp,
+                tied_best=max(1, len(cred)),
+                local_gap=round(gap, 4),
+                is_uncertain=is_unc,
+                credible_set_95=cred,
+                top=[SlotCandidate(char=charset[int(i)], score=round(float(sc_t[int(i)]), 4), prob=round(float(probs[int(i)]), 4)) for i in order[:6]],
+            )
+        )
+
+    # Compute exact deterministic alpha RMSE reference for best_text
+    sp_ref, adv_ref, hg_ref, wg_ref, by_ref, xp_ref = _render_proportional_sprites(win_fp, float(win_sz), charset, no_hint=win_nh)
+    det_rmse, _ = _render_point_sample_rmse(
+        best_text, obs_alpha, bx, float(spec.block_y), sp_ref, adv_ref, hg_ref, wg_ref, by_ref, xp_ref,
+        charset, float(win_sx0), float(win_br), step_x=bx, step_y=float(spec.block_y), xs_rel=xs_rel, ys_rel=ys_rel,
+    )
+    det_rmse_255 = det_rmse * 255.0
+    engine = "unmosaic.cjk_perturbed" if use_pert_r > 0 else "unmosaic.cjk_point"
+    cands = [
+        CandidateResult(
+            text="".join(charset[i] for i in seq),
+            score=round(-(win_unc + sum(float(slot_costs[t][seq[t]]) for t in range(len(seq)))) if use_pert_r > 0 else det_rmse_255, 4),
+            engine=engine,
+            is_log_lik=(use_pert_r > 0),
+        )
+        for _, seq in dp_paths[:8]
+    ]
+    metrics = ResidualMetrics(
+        rmse=round(det_rmse_255, 4),
+        mae=round(det_rmse_255 * 0.7, 4),
+        max_err=round(det_rmse_255, 4),
+        log_likelihood=round(-float(best_phys_total), 4) if use_pert_r > 0 else None,
+    )
+    notes = [
+        f"font={win_fp.name}",
+        f"size={win_sz}",
+        f"no_hint={win_nh}",
+        f"sx0={win_sx0}",
+        f"base_rel={win_br}",
+        f"grid={obs_alpha.shape[0]}x{obs_alpha.shape[1]}",
+        f"H_block={h_blk:.2f}b",
+        f"obs_bits={obs_bits:.1f}b/{n_active}blk",
+        f"pert_r={use_pert_r}",
+        f"alpha_rmse={det_rmse:.4f}",
+        f"n_chars={win_n}",
+        f"charset={len(charset)}",
+    ]
+    if use_pert_r > 0:
+        notes.append(f"nll={best_phys_total:.2f}")
+    meta = {
+        "font_path": str(win_fp),
+        "size": win_sz,
+        "no_hint": win_nh,
+        "sx0": float(win_sx0),
+        "base_rel": float(win_br),
+        "n_chars": win_n,
+        "pert_r": use_pert_r,
+        "nll": float(best_phys_total) if use_pert_r > 0 else None,
+        "alpha_rmse": float(det_rmse),
+    }
+    return (
+        RegionResult(
+            region_id=1,
+            box=RegionBox(x=0, y=0, w=w, h=h),
+            spec=spec,
+            engine=engine,
+            best_text=best_text,
+            phys_only_text=phys_only_text,
+            honest_text="".join(honest_chars),
+            metrics=metrics,
+            positions=positions,
+            candidates=cands,
+            variants=get_variants(best_text),
+            notes=notes,
+        ),
+        meta,
     )

@@ -22,7 +22,7 @@ from unmosaic.kernel import (
     score_residual,
     to_luma,
 )
-from unmosaic.paths import resolve_font
+from unmosaic.paths import _font_covers_charset, list_proportional_fonts, resolve_font
 from unmosaic.raster import get_variants, render_line
 from unmosaic.schema import (
     CandidateResult,
@@ -42,6 +42,7 @@ from unmosaic.stochastic import (
     _is_subseq,
     _render_proportional_sprites,
     estimate_stochastic_spec,
+    solve_cjk_point_line,
     solve_proportional_line,
     solve_stochastic_line,
 )
@@ -316,9 +317,16 @@ def solve(
     prop_indices = [i for i, (_, _b, s, w) in enumerate(prepared) if _is_proportional_target(s, w)]
     solve_order = sorted(prop_indices, key=lambda i: -prepared[i][1].w) + [i for i in range(len(prepared)) if i not in prop_indices]
     shared_cal: dict[str, Any] | None = None
+    shared_anchor_meta: dict[str, Any] = {}
     prop_cals: dict[int, dict[str, Any]] = {}
     prop_meta: dict[int, tuple[str, list[Path] | None, str]] = {}
     results_by_orig: dict[int, RegionResult] = {}
+    blind_resolved: set[int] = set()
+
+    def _same_bubble_pair(b1: RegionBox, m1: dict[str, Any], b2: RegionBox, m2: dict[str, Any], bx_ref: float) -> bool:
+        if "bubble_id" in m1 and "bubble_id" in m2 and m1["bubble_id"] != m2["bubble_id"]:
+            return False
+        return abs(b1.x - b2.x) <= max(32.0, 2.5 * bx_ref)
 
     def _with_sx_shift(cal: dict[str, Any] | None, box_x: int) -> dict[str, Any] | None:
         if cal is None or "anchor_x" not in cal:
@@ -362,8 +370,130 @@ def solve(
             results_by_orig[orig_idx] = reg
             continue
 
-        # Proportional point-sample / stochastic_point route (supports --charset, --subseq, --not-substr, multi-line calibration)
+        # Proportional point-sample / stochastic_point route (supports blind CJK/Latin competition, --charset, --subseq, --not-substr)
         if _is_proportional_target(spec, wm_row):
+            rgb_crop_frames = [rgb[box.y : box.y + box.h, box.x : box.x + box.w] for rgb in all_rgb]
+            if charset is None and advance is None and count is None and spec.kind in ("point_sample", "stochastic_point"):
+                use_zh_fonts = None
+                if font is not None:
+                    zh_cand = resolve_font("zh", explicit=font)
+                    if _font_covers_charset(zh_cand, "中"):
+                        use_zh_fonts = [zh_cand]
+                zh_lm_w = 0.25 if lm_weight is None else float(lm_weight)
+                if lang == "zh":
+                    zh_reg, _ = solve_cjk_point_line(
+                        rgb_crop_frames, spec, font_paths=use_zh_fonts, size=size,
+                        lm_weight=zh_lm_w, margin=margin,
+                    )
+                    if mode == "auto" and spec.kind == "point_sample" and (zh_reg.metrics.rmse / 255.0) > 0.025:
+                        zh_esc, _ = solve_cjk_point_line(
+                            rgb_crop_frames, spec, font_paths=use_zh_fonts, size=size,
+                            pert_r=1, lm_weight=zh_lm_w, margin=margin,
+                        )
+                        zh_esc.escalated_to_stochastic = True
+                        zh_esc.notes.append("auto_escalated=cjk_jitter_r1")
+                        zh_reg = zh_esc
+                    zh_reg.region_id = rid
+                    zh_reg.box = box
+                    results_by_orig[orig_idx] = zh_reg
+                    blind_resolved.add(orig_idx)
+                    continue
+
+                if lang == "auto":
+                    en_cs = "abcdefghijklmnopqrstuvwxyz0123456789 "
+                    if font is not None:
+                        en_fonts = [resolve_font("en", explicit=font)]
+                    else:
+                        en_pref = ("pingfang", "msyh", "wechatsans", "misans", "segoe ui", "arial")
+                        en_seen: set[Path] = set()
+                        en_fonts = []
+                        for hint in en_pref:
+                            try:
+                                fp_h = resolve_font("en", family_hint=hint)
+                            except FileNotFoundError:
+                                continue
+                            if fp_h.resolve() not in en_seen and _font_covers_charset(fp_h, en_cs):
+                                en_seen.add(fp_h.resolve())
+                                en_fonts.append(fp_h.resolve())
+                        if not en_fonts:
+                            en_fonts = list_proportional_fonts(en_cs)[:6]
+                    en_reg, en_cal = solve_proportional_line(
+                        rgb_crop_frames, spec, charset=en_cs, font_paths=en_fonts, size=size,
+                        lang="en", lm_weight=use_lm_weight, margin=margin, min_gap=min_gap,
+                    )
+                    if mode == "auto" and spec.kind == "point_sample" and (en_reg.metrics.rmse / 255.0) > 0.015:
+                        e_top: list[Path] = []
+                        e_seen: set[Path] = set()
+                        for fp_s in [en_cal.get("font_path"), *[tc.get("font_path") for tc in (en_cal.get("top_cals") or [])]]:
+                            if fp_s and Path(fp_s).is_file() and Path(fp_s).resolve() not in e_seen:
+                                e_seen.add(Path(fp_s).resolve())
+                                e_top.append(Path(fp_s).resolve())
+                            if len(e_top) >= 3:
+                                break
+                        if e_top:
+                            e_spec = DegradationSpec(
+                                kind="stochastic_point", block_x=spec.block_x, block_y=spec.block_y,
+                                offset_x=spec.offset_x, offset_y=spec.offset_y,
+                                sample_dx=spec.sample_dx, sample_dy=spec.sample_dy,
+                                jitter_radius=1.0, noise_std=spec.noise_std,
+                                dither_bound=spec.dither_bound, fg=spec.fg, bg=spec.bg,
+                            )
+                            en_esc, _ = solve_proportional_line(
+                                rgb_crop_frames, e_spec, charset=en_cs, font_paths=e_top, size=size,
+                                lang="en", lm_weight=use_lm_weight, margin=margin, min_gap=min_gap,
+                            )
+                            en_esc.escalated_to_stochastic = True
+                            en_esc.notes.append("auto_escalated=jitter_r1")
+                            en_reg = en_esc
+
+                    en_det_lock = (not en_reg.escalated_to_stochastic) and (en_reg.metrics.rmse / 255.0) <= 0.015
+                    zh_reg, _ = solve_cjk_point_line(
+                        rgb_crop_frames, spec, font_paths=use_zh_fonts, size=size,
+                        lm_weight=zh_lm_w, margin=margin,
+                    )
+                    if not en_det_lock and mode == "auto" and spec.kind == "point_sample" and (zh_reg.metrics.rmse / 255.0) > 0.015:
+                        zh_esc, _ = solve_cjk_point_line(
+                            rgb_crop_frames, spec, font_paths=use_zh_fonts, size=size,
+                            pert_r=1, lm_weight=zh_lm_w, margin=margin,
+                        )
+                        zh_esc.escalated_to_stochastic = True
+                        zh_esc.notes.append("auto_escalated=cjk_jitter_r1")
+                        zh_reg = zh_esc
+
+                    zh_det_lock = (not zh_reg.escalated_to_stochastic) and (zh_reg.metrics.rmse / 255.0) <= 0.015
+                    if en_det_lock and zh_reg.escalated_to_stochastic:
+                        zh_wins = False
+                    elif zh_det_lock and en_reg.escalated_to_stochastic:
+                        zh_wins = True
+                    else:
+                        en_has_ll = en_reg.metrics.log_likelihood is not None
+                        zh_has_ll = zh_reg.metrics.log_likelihood is not None
+                        if en_has_ll and zh_has_ll:
+                            en_bic = -float(en_reg.metrics.log_likelihood) + 0.5 * max(1, len(en_reg.best_text)) * math.log(len(en_cs))
+                            zh_bic = -float(zh_reg.metrics.log_likelihood) + 0.5 * max(1, len(zh_reg.best_text)) * math.log(2000)
+                            zh_wins = zh_bic < en_bic
+                        else:
+                            en_bpc = max(1.0, (box.w / max(1.0, float(spec.block_x))) / max(1, len(en_reg.best_text)))
+                            zh_bpc = max(1.0, (box.w / max(1.0, float(spec.block_x))) / max(1, len(zh_reg.best_text)))
+                            en_cs_sc = cross_script_score(en_reg.metrics.rmse, len(en_cs), en_bpc)
+                            zh_cs_sc = cross_script_score(zh_reg.metrics.rmse, 2000, zh_bpc)
+                            zh_wins = zh_cs_sc < en_cs_sc
+
+                    winner, loser = (zh_reg, en_reg) if zh_wins else (en_reg, zh_reg)
+                    loser_ll = loser.metrics.log_likelihood is not None
+                    loser_score = float(loser.metrics.log_likelihood) if loser_ll else float(loser.metrics.rmse)
+                    winner.alt_script_hypothesis = CandidateResult(
+                        text=loser.best_text,
+                        score=round(loser_score, 4),
+                        engine=loser.engine,
+                        is_log_lik=loser_ll,
+                    )
+                    winner.region_id = rid
+                    winner.box = box
+                    results_by_orig[orig_idx] = winner
+                    blind_resolved.add(orig_idx)
+                    continue
+
             use_charset = charset
             if not use_charset:
                 if alphabet == "numeric":
@@ -378,14 +508,16 @@ def solve(
             is_single_prop = len(prop_indices) == 1
             use_subseq = subseq if (is_single_prop or is_ml_constrained) else ""
             use_not_substr = not_substr if (is_single_prop or is_ml_constrained) else ""
-            rgb_crop_frames = [rgb[box.y : box.y + box.h, box.x : box.x + box.w] for rgb in all_rgb]
+            use_cal = None
+            if shared_cal is not None and (is_ml_constrained or _same_bubble_pair(shared_anchor_meta["box"], shared_anchor_meta["wm"], box, wm_row, float(spec.block_x))):
+                use_cal = _with_sx_shift(shared_cal, box.x)
             p_reg, cal = solve_proportional_line(
                 rgb_crop_frames,
                 spec,
                 charset=use_charset,
                 font_paths=use_fonts,
                 size=size,
-                calibration=_with_sx_shift(shared_cal, box.x),
+                calibration=use_cal,
                 lang=use_lang,
                 lm_weight=use_lm_weight,
                 margin=margin,
@@ -397,6 +529,7 @@ def solve(
             prop_cals[orig_idx] = cal
             prop_meta[orig_idx] = (use_charset, use_fonts, use_lang)
             if shared_cal is None and len(prop_indices) > 1:
+                shared_anchor_meta = {"box": box, "wm": wm_row}
                 if int(cal.get("n_cols", 0)) > 12:
                     shared_cal = {
                         "font_path": cal["font_path"],
@@ -561,13 +694,17 @@ def solve(
             results_by_orig[orig_idx] = s_reg
             continue
 
-        # Non-bubble deterministic mosaic -> unpixel (normalize only tinted bubbles, never stretch white-bg mean mosaics!)
+        # Non-bubble deterministic mosaic -> unpixel (always crop sub-regions; normalize only tinted bubbles)
         use_bs = int(round(block)) if (block is not None and block > 0) else (int(round(spec.block_x)) if spec.block_x >= 2 else None)
-        if spec.bg < 235:
+        needs_crop = (spec.bg < 235) or (box.w < primary_arr.shape[1] - 4) or (box.h < primary_arr.shape[0] - 4)
+        if needs_crop:
             import tempfile
 
-            denom = max(1.0, float(spec.bg - spec.fg))
-            norm_crop = np.clip((crop_arr - float(spec.fg)) / denom * 255.0, 0.0, 255.0).astype(np.uint8)
+            if spec.bg < 235:
+                denom = max(1.0, float(spec.bg - spec.fg))
+                norm_crop = np.clip((crop_arr - float(spec.fg)) / denom * 255.0, 0.0, 255.0).astype(np.uint8)
+            else:
+                norm_crop = np.clip(crop_arr, 0.0, 255.0).astype(np.uint8)
             with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
                 tmp_path = Path(tf.name)
             try:
@@ -904,10 +1041,13 @@ def solve(
         return best_fit_alpha
 
     # Joint multi-line re-ranking, cross-line DFA join, and true mode="auto" escalation
-    prop_ordered = sorted(prop_indices, key=lambda i: prepared[i][0])
+    prop_ordered = [i for i in sorted(prop_indices, key=lambda i: prepared[i][0]) if prepared[i][0] not in blind_resolved]
     fit_alpha_det: float | None = None
     if len(prop_ordered) == 2:
-        fit_alpha_det = _rerank_and_join_two_prop(prop_ordered[0], prop_ordered[1])
+        _o1, _b1, _s1, _m1 = prepared[prop_ordered[0]]
+        _o2, _b2, _s2, _m2 = prepared[prop_ordered[1]]
+        if bool(subseq or not_substr) or _same_bubble_pair(_b1, _m1, _b2, _m2, float(_s1.block_x)):
+            fit_alpha_det = _rerank_and_join_two_prop(prop_ordered[0], prop_ordered[1])
     elif len(prop_ordered) == 1:
         o_only = prepared[prop_ordered[0]][0]
         s_only = prepared[prop_ordered[0]][2]
