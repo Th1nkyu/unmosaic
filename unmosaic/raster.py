@@ -157,10 +157,11 @@ def render_sprite_bank(
         return cached
 
     sz_ceil = int(math.ceil(sz_f))
-    h_g = max(48, sz_ceil + 32)
-    w_g = max(40, sz_ceil + 24)
+    bm_h, bm_w = (max(1, int(box_mean[0])), max(1, int(box_mean[1]))) if box_mean is not None else (0, 0)
+    x_pad = max(10, bm_w + 2)
+    h_g = max(48, sz_ceil + 2 * bm_h + 32)
+    w_g = max(40, sz_ceil + x_pad + bm_w + 14)
     base_y = int(round(h_g * 0.72))
-    x_pad = 10
     n = len(charset)
     sprites = np.zeros((n, h_g, w_g), dtype=np.float32)
     advances = np.zeros(n, dtype=np.float32)

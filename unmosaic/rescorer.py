@@ -85,7 +85,9 @@ class LocalNGramRescorer:
 
         if lang in ("en", "ascii", "mixed", "auto") and (lm._en_words or self._local_terms):
             for tok in re.findall(r"[A-Za-z0-9]+", text.lower()):
-                if len(tok) >= 2 and tok in lm._en_words:
+                if len(tok) >= 3 and tok in lm._en_words:
+                    score += 2.5
+                elif len(tok) == 2 and tok in lm._en_words:
                     score += 1.5
                 elif tok in self._local_terms:
                     score += 1.2
@@ -294,7 +296,9 @@ def rescore_with_physical_gate(
         best_metric = min(float(c["alpha_rmse"]) for c in enriched)
         gate_used = float(phys_gate) if phys_gate is not None else max(0.02, 0.08 * best_metric)
         gated = [c for c in enriched if float(c["alpha_rmse"]) <= best_metric + gate_used + 1e-9]
-        eff_lm_w = float(lm_weight) * 0.015
+        # Scale LM log-prob to Gaussian-equivalent RMSE^2 units so LM breaks ties without overriding physical mismatch.
+        sig_eq = max(0.005, best_metric)
+        eff_lm_w = float(lm_weight) * (2.0 * sig_eq * sig_eq) / float(n_act)
         temp = 0.0072
     else:
         best_metric = min(float(c["phys_cost"]) for c in enriched)

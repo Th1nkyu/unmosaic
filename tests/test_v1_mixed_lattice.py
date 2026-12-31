@@ -315,3 +315,84 @@ def test_unique_width_audit_and_overdispersion_tempering():
     )
     assert honest_clean == "甲" and not pos_clean[0].is_uncertain
     assert honest_mis == "□" and pos_mis[0].is_uncertain and pos_mis[0].tied_best > 1
+
+
+def test_mean_srgb_cross_block_superposition_end_to_end(tmp_path: Path):
+    import re
+    from unmosaic.grid import extract_active_alpha_grids
+
+    green = np.array([157.0, 242.0, 159.0], dtype=np.float32)
+    ink = np.array([22.0, 22.0, 22.0], dtype=np.float32)
+    en_f = resolve_font("en", explicit="arial")
+    zh_f = resolve_font("zh")
+
+    cases = [
+        ("EN-arial-28px-b8", "hello world", en_f, 28, 8, "en", "exact"),
+        ("EN-arial-18px-b8", "hello world", en_f, 18, 8, "en", "exact"),
+        ("EN-arial-14px-b9", "hello world", en_f, 14, 9, "en", "prefix9"),
+        ("CJK-msyh-28px-b8", "明天去公园", zh_f, 28, 8, "zh", "exact"),
+        ("CJK-msyh-16px-b9", "明天去公园", zh_f, 16, 9, "zh", "exact"),
+    ]
+    for label, truth, fp, sz, bx, lang, check in cases:
+        h, w = max(48, sz * 2 + 16), max(220, int(len(truth) * sz * 1.1) + 48)
+        clean = render_line(truth, fp, size=sz, width=w, height=h, x=18.0, baseline=float(int(h * 0.68)), fg=0, bg=255)
+        mos = apply_forward(clean, DegradationSpec(kind="mean_srgb", block_x=float(bx), block_y=float(bx)))
+        alpha = np.clip((255.0 - mos) / 255.0, 0.0, 1.0)
+        bub = np.clip((1.0 - alpha[..., None]) * green + alpha[..., None] * ink, 0, 255).astype(np.uint8)
+        canvas = np.full((h + 40, w + 40, 3), 248, dtype=np.uint8)
+        canvas[20 : 20 + h, 20 : 20 + w] = bub
+        p = tmp_path / f"{label}.png"
+        Image.fromarray(canvas).save(p)
+
+        rep = solve([p], lang=lang, mode="auto", font=fp)
+        assert len(rep.regions) == 1, f"{label}: got {len(rep.regions)} regions"
+        reg = rep.regions[0]
+        m_sz = next((int(round(float(n.split("=", 1)[1]))) for n in reg.notes if n.startswith("size=")), -1)
+        alpha_rmse = reg.metrics.rmse / 255.0
+        assert m_sz == sz, f"{label}: expected size={sz}, got {m_sz}, best={reg.best_text!r} notes={reg.notes}"
+        assert alpha_rmse < 0.005, f"{label}: alpha_rmse={alpha_rmse:.4f} best={reg.best_text!r} notes={reg.notes}"
+        if check == "exact":
+            assert reg.best_text.strip() == truth, f"{label}: got {reg.best_text!r} expected {truth!r}"
+        else:
+            bt = reg.best_text.strip()
+            matches = sum(1 for a, b in zip(bt, truth) if a == b)
+            assert matches >= 9, f"{label}: got {bt!r} expected {truth!r} ({matches}/{len(truth)})"
+
+        # Whole-line RMSE integrity check against real render_line + mean_srgb forward model
+        m_sx = next((float(n.split("=", 1)[1]) for n in reg.notes if n.startswith("sx0=")), 0.0)
+        m_br = next((float(n.split("=", 1)[1]) for n in reg.notes if n.startswith("base_rel=")), 0.0)
+        bx_s = re.search(r"(\d+)x(\d+)", next(n for n in reg.notes if n.startswith("box_mean=")))
+        assert bx_s is not None and int(bx_s.group(1)) == bx
+        sp_det = DegradationSpec(kind="mean_srgb", block_x=float(bx), block_y=float(bx))
+        obs_a, xs_rel, ys_rel, _, _ = extract_active_alpha_grids([bub], sp_det)
+        oa = obs_a[0]
+        pad = bx * 4
+        # Place reported text with first active grid center at pad + m_sx, baseline at pad + m_br
+        x_start = float(pad)
+        y_base = float(pad + m_br)
+        c_w = max(w + pad * 2, int(pad + len(reg.best_text) * m_sz * 1.3 + pad))
+        c_h = max(h + pad * 2, int(pad + m_sz * 2 + pad))
+        c_full = render_line(
+            reg.best_text, fp, size=m_sz, width=c_w, height=c_h,
+            x=x_start, baseline=y_base, fg=0, bg=255,
+        )
+        m_full = apply_forward(c_full, sp_det)
+        a_full = np.clip((255.0 - m_full) / 255.0, 0.0, 1.0)
+        ys_samp = np.clip(pad + int(round(m_sx * 0)) + ys_rel, 0, c_h - 1)
+        xs_samp = np.clip(pad + int(round(m_sx)) + xs_rel, 0, c_w - 1)
+        # Re-align block grid phase to exact (x_start, y_base) using floor block box
+        pred_real = np.zeros_like(oa)
+        hl, hr = bx // 2, bx - bx // 2
+        for ri, yr in enumerate(ys_rel):
+            yc = int(pad + yr)
+            for ki, xr in enumerate(xs_rel):
+                xc = int(pad + int(round(m_sx)) + xr)
+                y0, y1 = max(0, yc - hl), min(c_h, yc + hr)
+                x0, x1 = max(0, xc - hl), min(c_w, xc + hr)
+                if y1 > y0 and x1 > x0:
+                    pred_real[ri, ki] = float(np.mean(np.clip((255.0 - c_full[y0:y1, x0:x1]) / 255.0, 0.0, 1.0)))
+        real_alpha_rmse = float(np.sqrt(np.mean((pred_real - oa) ** 2)))
+        assert abs(real_alpha_rmse - alpha_rmse) < 0.005, (
+            f"{label}: real_alpha_rmse={real_alpha_rmse:.4f} != reported={alpha_rmse:.4f}"
+        )
+        _ = (a_full, ys_samp, xs_samp)

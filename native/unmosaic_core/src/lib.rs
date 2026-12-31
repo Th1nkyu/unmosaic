@@ -1120,3 +1120,1219 @@ pub extern "C" fn unmosaic_cjk_slot_batch(
     }));
     res.unwrap_or(-99)
 }
+
+
+fn find_sprite_x_bounds(sp: &SpriteView, bw: i32) -> (i32, i32) {
+    let mut min_x = sp.w_g as i32;
+    let mut max_x = -1i32;
+    for ci in 0..sp.n_c {
+        let base_c = ci * sp.h_g * sp.w_g;
+        for y in 0..sp.h_g {
+            let base_y = base_c + y * sp.w_g;
+            for x in 0..sp.w_g {
+                if sp.sprites[base_y + x] > 1e-6 {
+                    let xi = x as i32;
+                    if xi < min_x {
+                        min_x = xi;
+                    }
+                    if xi > max_x {
+                        max_x = xi;
+                    }
+                }
+            }
+        }
+    }
+    if max_x >= min_x {
+        (min_x - sp.x_pad, max_x - sp.x_pad)
+    } else {
+        (-(bw / 2), bw / 2)
+    }
+}
+
+#[inline]
+fn score_col_pred(
+    obs: &ObsView,
+    k: usize,
+    pred: &[f32],
+    g2_opt: Option<&[f32]>,
+    mp: ModelParams,
+) -> f32 {
+    let mut acc = 0.0f32;
+    match mp.model {
+        MODEL_EXACT => {
+            for r in 0..obs.n_rows {
+                let vc = pred[r].clamp(0.0, 1.0);
+                for m in 0..obs.m_frames {
+                    let d = vc - obs.get(m, r, k);
+                    acc += d * d;
+                }
+            }
+        }
+        MODEL_CONTINUOUS_PSF => {
+            let g2_s = g2_opt;
+            for r in 0..obs.n_rows {
+                let vc = pred[r].clamp(0.0, 1.0);
+                let g2 = g2_s.map_or(0.0, |g| g[r]);
+                let var = (mp.var0 + mp.sp2 * g2).max(1e-6);
+                let log_term = (mp.two_pi * var).ln();
+                for m in 0..obs.m_frames {
+                    let d = vc - obs.get(m, r, k);
+                    acc += 0.5 * ((d * d) / var + log_term);
+                }
+            }
+        }
+        _ => {
+            for r in 0..obs.n_rows {
+                let vc = pred[r].clamp(0.0, 1.0);
+                for m in 0..obs.m_frames {
+                    let d = vc - obs.get(m, r, k);
+                    acc += (d * d) / mp.sig2;
+                }
+            }
+        }
+    }
+    acc
+}
+
+#[inline]
+fn open_col_lb(
+    obs: &ObsView,
+    k: usize,
+    pred: &[f32],
+    mp: ModelParams,
+    w_rem_for_first: Option<(i32, i32)>,
+) -> f32 {
+    match mp.model {
+        MODEL_EXACT => {
+            let max_add = w_rem_for_first.map_or(0.0f32, |(wr, bw)| {
+                ((wr.max(0) as f32) + 1.0) / (bw.max(1) as f32)
+            });
+            let check_under = w_rem_for_first.is_some();
+            let mut acc = 0.0f32;
+            for r in 0..obs.n_rows {
+                let vc = pred[r].clamp(0.0, 1.0);
+                for m in 0..obs.m_frames {
+                    let o = obs.get(m, r, k);
+                    let over = (vc - o).max(0.0);
+                    acc += over * over;
+                    if check_under {
+                        let under = (o - vc - max_add).max(0.0);
+                        acc += under * under;
+                    }
+                }
+            }
+            acc
+        }
+        MODEL_CONTINUOUS_PSF => {
+            let denom = 2.0 * (mp.var0 + mp.sp2 * 0.25).max(1e-6);
+            let mut acc = 0.0f32;
+            for r in 0..obs.n_rows {
+                let vc = pred[r].clamp(0.0, 1.0);
+                for m in 0..obs.m_frames {
+                    let over = (vc - obs.get(m, r, k)).max(0.0);
+                    acc += (over * over) / denom;
+                }
+            }
+            acc
+        }
+        _ => 0.0,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BoxScoreEntry {
+    sort_key: f32,
+    closed_tot: f32,
+    closed_phys: f32,
+    pen: f64,
+    k_open: usize,
+    carry_off: usize,
+}
+
+#[inline]
+fn build_carry_and_lb(
+    obs: &ObsView,
+    sp: &SpriteView,
+    xs_int: &[i32],
+    ys_int: &[i32],
+    ci: usize,
+    p_int: i32,
+    np_int: i32,
+    old_ko: usize,
+    new_ko: usize,
+    old_carry: &[f32],
+    dst_carry: &mut [f32],
+    use_g2: bool,
+    mp: ModelParams,
+    half_r: i32,
+    bw: i32,
+    open_right: bool,
+) -> f32 {
+    let r_u = obs.n_rows;
+    let c_u = obs.n_cols;
+    let base_g = 3 * r_u;
+    let (all_a, all_g) = if use_g2 {
+        dst_carry.split_at_mut(base_g)
+    } else {
+        let empty: &mut [f32] = &mut [];
+        (dst_carry, empty)
+    };
+    let mut lb = 0.0f32;
+    for s in 0..3usize {
+        let kk = new_ko + s;
+        let dst_a = &mut all_a[s * r_u..(s + 1) * r_u];
+        if kk >= c_u {
+            dst_a.fill(0.0);
+            if use_g2 {
+                all_g[s * r_u..(s + 1) * r_u].fill(0.0);
+            }
+            continue;
+        }
+        let old_s = kk as isize - old_ko as isize;
+        if old_s >= 0 && (old_s as usize) < 3 {
+            let os = old_s as usize;
+            dst_a.copy_from_slice(&old_carry[os * r_u..(os + 1) * r_u]);
+            if use_g2 {
+                all_g[s * r_u..(s + 1) * r_u].copy_from_slice(&old_carry[base_g + os * r_u..base_g + (os + 1) * r_u]);
+            }
+        } else {
+            dst_a.fill(0.0);
+            if use_g2 {
+                all_g[s * r_u..(s + 1) * r_u].fill(0.0);
+            }
+        }
+        let xi = xs_int[kk] - p_int + sp.x_pad;
+        if xi >= 0 && (xi as usize) < sp.w_g {
+            for r in 0..r_u {
+                dst_a[r] += sp.alpha(ci, ys_int[r], xi);
+            }
+            if use_g2 {
+                let dst_g = &mut all_g[s * r_u..(s + 1) * r_u];
+                for r in 0..r_u {
+                    dst_g[r] += sp.g2(ci, ys_int[r], xi);
+                }
+            }
+        }
+        let w_rem = if !open_right && s == 0 {
+            Some((xs_int[kk] + half_r + 1 - np_int, bw))
+        } else {
+            None
+        };
+        lb += open_col_lb(obs, kk, dst_a, mp, w_rem);
+    }
+    lb
+}
+
+#[inline]
+fn flush_open_cols(
+    obs: &ObsView,
+    k_open: usize,
+    carry: &[f32],
+    cum_bg: &[f32],
+    use_g2: bool,
+    mp: ModelParams,
+    open_right: bool,
+) -> f32 {
+    let r_u = obs.n_rows;
+    let c_u = obs.n_cols;
+    if open_right {
+        if mp.model != MODEL_EXACT {
+            return 0.0;
+        }
+        let mut lb = 0.0f32;
+        for s in 0..3usize {
+            let kk = k_open + s;
+            if kk >= c_u {
+                break;
+            }
+            lb += open_col_lb(obs, kk, &carry[s * r_u..(s + 1) * r_u], mp, None);
+        }
+        return lb;
+    }
+    let mut acc = 0.0f32;
+    for s in 0..3usize {
+        let kk = k_open + s;
+        if kk >= c_u {
+            break;
+        }
+        let g2_sl = if use_g2 {
+            Some(&carry[3 * r_u + s * r_u..3 * r_u + (s + 1) * r_u])
+        } else {
+            None
+        };
+        acc += score_col_pred(obs, kk, &carry[s * r_u..(s + 1) * r_u], g2_sl, mp);
+    }
+    if k_open + 3 < c_u {
+        acc += cum_bg[c_u] - cum_bg[k_open + 3];
+    }
+    acc
+}
+
+fn solve_dp_box_mean_single_score(
+    obs: &ObsView,
+    sp: &SpriteView,
+    xs_rel: &[i32],
+    ys_rel: &[i32],
+    advances: &[f32],
+    sx0: i32,
+    br: i32,
+    mp: ModelParams,
+    q: i32,
+    open_right: bool,
+    char_unigram: Option<&[f32]>,
+    lm_weight: f32,
+    box_mean_w: i32,
+    beam_k: i32,
+    g_min_l: i32,
+) -> f32 {
+    let r_u = obs.n_rows;
+    let c_u = obs.n_cols;
+    let n_c = sp.n_c;
+    if c_u == 0 || r_u == 0 || advances.is_empty() {
+        return INF_COST;
+    }
+    let bw = box_mean_w.max(1);
+    let half_l = bw / 2;
+    let half_r = bw - 1 - half_l;
+    let xs_int: Vec<i32> = xs_rel.iter().map(|&v| sx0 + v).collect();
+    let ys_int: Vec<i32> = ys_rel.iter().map(|&v| sp.base_y - br + v).collect();
+    let mut cum_bg = Vec::with_capacity(c_u + 1);
+    cum_bg.push(0.0f32);
+    let mut run = 0.0f32;
+    for k in 0..c_u {
+        run += mp.bg_col_cost(obs, k);
+        cum_bg.push(run);
+    }
+    let k0_init = searchsorted_i32(&xs_int, g_min_l);
+    let init_cost = cum_bg[k0_init];
+    let mut max_adv_f = 1.0f64;
+    for &a in advances {
+        max_adv_f = max_adv_f.max((a as f64).max(1.0));
+    }
+    let last_x = *xs_int.last().unwrap_or(&0);
+    let max_x = if open_right { (last_x + 1).max(1) } else { (last_x + half_l + 1).max(1) };
+    let min_end = if open_right {
+        (last_x as f64) + 0.5
+    } else if c_u >= 2 {
+        1.0f64.max((xs_int[c_u - 2] - half_l - 1) as f64)
+    } else {
+        1.0
+    };
+    let q = q.max(1);
+    let beam_ku = beam_k.max(4) as usize;
+    let use_g2 = mp.model == MODEL_CONTINUOUS_PSF;
+    let c_stride = if use_g2 { 6 * r_u } else { 3 * r_u };
+    let max_b = ((max_x as f64) * (q as f64)).ceil() as usize + ((max_adv_f * (q as f64)).ceil() as usize).max(12) + 8;
+
+    let mut carry_pool: Vec<f32> = vec![0.0f32; c_stride];
+    let mut buckets: Vec<Vec<BoxScoreEntry>> = (0..=max_b).map(|_| Vec::new()).collect();
+    buckets[0].push(BoxScoreEntry {
+        sort_key: init_cost,
+        closed_tot: init_cost,
+        closed_phys: init_cost,
+        pen: 0.0,
+        k_open: k0_init,
+        carry_off: 0,
+    });
+    let mut best_term = INF_COST;
+    let mut tmp_pred = vec![0.0f32; r_u];
+    let mut tmp_g2 = if use_g2 { vec![0.0f32; r_u] } else { Vec::new() };
+    let mut tmp_carry = vec![0.0f32; c_stride];
+    let mut cur_carry = vec![0.0f32; c_stride];
+    let can_prune = mp.model == MODEL_EXACT;
+
+    for b in 0..max_b {
+        let mut ents = std::mem::take(&mut buckets[b]);
+        if ents.is_empty() {
+            continue;
+        }
+        ents.sort_by(|a, b| a.sort_key.partial_cmp(&b.sort_key).unwrap_or(std::cmp::Ordering::Equal));
+        if ents.len() > beam_ku {
+            ents.truncate(beam_ku);
+        }
+        for ent in ents {
+            if can_prune && ent.sort_key >= best_term + 0.05 {
+                continue;
+            }
+            let p_int = round_even_i32(ent.pen);
+            cur_carry.copy_from_slice(&carry_pool[ent.carry_off..ent.carry_off + c_stride]);
+            let old_carry = &cur_carry[..];
+            if ent.pen >= min_end {
+                let tail = flush_open_cols(obs, ent.k_open, old_carry, &cum_bg, use_g2, mp, open_right);
+                let cand = ent.closed_tot + tail;
+                if cand < best_term {
+                    best_term = cand;
+                }
+            }
+            if p_int >= max_x {
+                continue;
+            }
+            for ci in 0..n_c {
+                let np_x = ent.pen + (advances[ci] as f64).max(1.0);
+                let nb = round_even_i32(np_x * (q as f64));
+                if nb < 0 || (nb as usize) > max_b {
+                    continue;
+                }
+                let np_int = round_even_i32(np_x);
+                let mut new_ko = ent.k_open;
+                while new_ko < c_u && xs_int[new_ko] < np_int + g_min_l {
+                    new_ko += 1;
+                }
+                let mut close_cost = 0.0f32;
+                for kk in ent.k_open..new_ko {
+                    let s = kk - ent.k_open;
+                    if s < 3 {
+                        tmp_pred.copy_from_slice(&old_carry[s * r_u..(s + 1) * r_u]);
+                        if use_g2 {
+                            tmp_g2.copy_from_slice(&old_carry[3 * r_u + s * r_u..3 * r_u + (s + 1) * r_u]);
+                        }
+                    } else {
+                        tmp_pred.fill(0.0);
+                        if use_g2 {
+                            tmp_g2.fill(0.0);
+                        }
+                    }
+                    let xi = xs_int[kk] - p_int + sp.x_pad;
+                    if xi >= 0 && (xi as usize) < sp.w_g {
+                        for r in 0..r_u {
+                            tmp_pred[r] += sp.alpha(ci, ys_int[r], xi);
+                        }
+                        if use_g2 {
+                            for r in 0..r_u {
+                                tmp_g2[r] += sp.g2(ci, ys_int[r], xi);
+                            }
+                        }
+                    }
+                    let g2_opt = if use_g2 { Some(tmp_g2.as_slice()) } else { None };
+                    close_cost += score_col_pred(obs, kk, &tmp_pred, g2_opt, mp);
+                }
+                let u_bonus = match char_unigram {
+                    Some(u) if lm_weight != 0.0 => -lm_weight * u[ci],
+                    _ => 0.0,
+                };
+                let n_phys = ent.closed_phys + close_cost;
+                let n_tot = ent.closed_tot + close_cost + u_bonus;
+                let lb = build_carry_and_lb(
+                    obs, sp, &xs_int, &ys_int, ci, p_int, np_int, ent.k_open, new_ko,
+                    old_carry, &mut tmp_carry, use_g2, mp, half_r, bw, open_right,
+                );
+                let skey = n_tot + lb;
+                if can_prune && skey >= best_term + 0.05 {
+                    continue;
+                }
+                let c_off = carry_pool.len();
+                carry_pool.extend_from_slice(&tmp_carry);
+                buckets[nb as usize].push(BoxScoreEntry {
+                    sort_key: skey,
+                    closed_tot: n_tot,
+                    closed_phys: n_phys,
+                    pen: np_x,
+                    k_open: new_ko,
+                    carry_off: c_off,
+                });
+            }
+        }
+    }
+    best_term
+}
+
+#[no_mangle]
+pub extern "C" fn unmosaic_dp_box_mean_batch_score(
+    obs_stack: *const f32,
+    m_frames: i32,
+    n_rows: i32,
+    n_cols: i32,
+    xs_rel: *const i32,
+    ys_rel: *const i32,
+    sprites: *const f32,
+    grad2: *const f32,
+    advances: *const f32,
+    n_c: i32,
+    h_g: i32,
+    w_g: i32,
+    base_y: i32,
+    x_pad: i32,
+    sx0_arr: *const i32,
+    br_arr: *const i32,
+    n_jobs: i32,
+    model: i32,
+    pert_r: i32,
+    sigma_obs: f32,
+    sigma_pos: f32,
+    q: i32,
+    open_right: i32,
+    char_unigram: *const f32,
+    lm_weight: f32,
+    box_mean_w: i32,
+    beam_k: i32,
+    max_threads: i32,
+    out_scores: *mut f32,
+) -> i32 {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if n_jobs <= 0 {
+            return 0;
+        }
+        if obs_stack.is_null()
+            || xs_rel.is_null()
+            || ys_rel.is_null()
+            || sprites.is_null()
+            || advances.is_null()
+            || sx0_arr.is_null()
+            || br_arr.is_null()
+            || out_scores.is_null()
+        {
+            return -1;
+        }
+        if m_frames <= 0 || n_rows <= 0 || n_cols <= 0 || n_c <= 0 || h_g <= 0 || w_g <= 0 {
+            let out_s = unsafe { slice::from_raw_parts_mut(out_scores, n_jobs as usize) };
+            out_s.fill(INF_COST);
+            return 0;
+        }
+        if model == MODEL_CONTINUOUS_PSF && grad2.is_null() {
+            return -2;
+        }
+        let m_u = m_frames as usize;
+        let r_u = n_rows as usize;
+        let c_u = n_cols as usize;
+        let nc_u = n_c as usize;
+        let hg_u = h_g as usize;
+        let wg_u = w_g as usize;
+        let nj = n_jobs as usize;
+
+        let obs_s = unsafe { slice::from_raw_parts(obs_stack, m_u * r_u * c_u) };
+        let xr = unsafe { slice::from_raw_parts(xs_rel, c_u) };
+        let yr = unsafe { slice::from_raw_parts(ys_rel, r_u) };
+        let sp_s = unsafe { slice::from_raw_parts(sprites, nc_u * hg_u * wg_u) };
+        let g2_s = if grad2.is_null() {
+            None
+        } else {
+            Some(unsafe { slice::from_raw_parts(grad2, nc_u * hg_u * wg_u) })
+        };
+        let adv_s = unsafe { slice::from_raw_parts(advances, nc_u) };
+        let sx_s = unsafe { slice::from_raw_parts(sx0_arr, nj) };
+        let br_s = unsafe { slice::from_raw_parts(br_arr, nj) };
+        let uni_s = if char_unigram.is_null() {
+            None
+        } else {
+            Some(unsafe { slice::from_raw_parts(char_unigram, nc_u) })
+        };
+        let out_s = unsafe { slice::from_raw_parts_mut(out_scores, nj) };
+
+        let obs_view = ObsView { data: obs_s, m_frames: m_u, n_rows: r_u, n_cols: c_u };
+        let sp_view = SpriteView { sprites: sp_s, grad2: g2_s, n_c: nc_u, h_g: hg_u, w_g: wg_u, base_y, x_pad };
+        let mp = ModelParams::new(model, pert_r, sigma_obs, sigma_pos);
+        let (g_min_l, _) = find_sprite_x_bounds(&sp_view, box_mean_w.max(1));
+        let threads = (max_threads.clamp(1, 12) as usize).min(nj);
+        let chunk = (nj + threads - 1) / threads;
+
+        thread::scope(|s| {
+            for (ti, out_chunk) in out_s.chunks_mut(chunk).enumerate() {
+                let start = ti * chunk;
+                let obs_ref = &obs_view;
+                let sp_ref = &sp_view;
+                s.spawn(move || {
+                    for (local_i, dst) in out_chunk.iter_mut().enumerate() {
+                        let ji = start + local_i;
+                        *dst = solve_dp_box_mean_single_score(
+                            obs_ref, sp_ref, xr, yr, adv_s, sx_s[ji], br_s[ji],
+                            mp, q, open_right != 0, uni_s, lm_weight, box_mean_w, beam_k, g_min_l,
+                        );
+                    }
+                });
+            }
+        });
+        0
+    }));
+    res.unwrap_or(-99)
+}
+
+#[derive(Clone, Copy)]
+struct BoxDpEntry {
+    sort_key: f32,
+    closed_tot: f32,
+    closed_phys: f32,
+    pen: f64,
+    k_open: usize,
+    carry_off: usize,
+    node: i32,
+}
+
+#[no_mangle]
+pub extern "C" fn unmosaic_dp_box_mean_variable_width(
+    obs_stack: *const f32,
+    m_frames: i32,
+    n_rows: i32,
+    n_cols: i32,
+    xs_rel: *const i32,
+    ys_rel: *const i32,
+    sprites: *const f32,
+    grad2: *const f32,
+    advances: *const f32,
+    n_c: i32,
+    h_g: i32,
+    w_g: i32,
+    base_y: i32,
+    x_pad: i32,
+    sx0: i32,
+    br: i32,
+    model: i32,
+    pert_r: i32,
+    sigma_obs: f32,
+    sigma_pos: f32,
+    q: i32,
+    open_right: i32,
+    k_keep: i32,
+    subseq_ids: *const i32,
+    n_sub: i32,
+    kmp_table: *const i32,
+    n_forb: i32,
+    prefix_ids: *const i32,
+    n_prefix: i32,
+    suffix_ids: *const i32,
+    n_suffix: i32,
+    accept_any_subseq: i32,
+    col_cand_ids: *const i32,
+    m_cand: i32,
+    char_unigram: *const f32,
+    lm_weight: f32,
+    box_mean_w: i32,
+    beam_k: i32,
+    top_k: i32,
+    max_len: i32,
+    out_seqs: *mut i32,
+    out_lens: *mut i32,
+    out_phys_costs: *mut f32,
+    out_tot_costs: *mut f32,
+    out_subseq_states: *mut i32,
+    out_count: *mut i32,
+) -> i32 {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if out_count.is_null() {
+            return -1;
+        }
+        unsafe { *out_count = 0 };
+        if top_k <= 0 || max_len <= 0 {
+            return 0;
+        }
+        if obs_stack.is_null()
+            || xs_rel.is_null()
+            || ys_rel.is_null()
+            || sprites.is_null()
+            || advances.is_null()
+            || out_seqs.is_null()
+            || out_lens.is_null()
+            || out_phys_costs.is_null()
+            || out_tot_costs.is_null()
+            || out_subseq_states.is_null()
+        {
+            return -1;
+        }
+        if m_frames <= 0 || n_rows <= 0 || n_cols <= 0 || n_c <= 0 || h_g <= 0 || w_g <= 0 {
+            return 0;
+        }
+        if model == MODEL_CONTINUOUS_PSF && grad2.is_null() {
+            return -2;
+        }
+        if n_sub > 0 && subseq_ids.is_null() {
+            return -3;
+        }
+        if n_forb > 0 && kmp_table.is_null() {
+            return -4;
+        }
+        if n_prefix > 0 && prefix_ids.is_null() {
+            return -5;
+        }
+        if n_suffix > 0 && suffix_ids.is_null() {
+            return -6;
+        }
+
+        let m_u = m_frames as usize;
+        let r_u = n_rows as usize;
+        let c_u = n_cols as usize;
+        let nc_u = n_c as usize;
+        let hg_u = h_g as usize;
+        let wg_u = w_g as usize;
+        let top_ku = top_k as usize;
+        let max_lu = max_len as usize;
+
+        let obs_s = unsafe { slice::from_raw_parts(obs_stack, m_u * r_u * c_u) };
+        let xr = unsafe { slice::from_raw_parts(xs_rel, c_u) };
+        let yr = unsafe { slice::from_raw_parts(ys_rel, r_u) };
+        let sp_s = unsafe { slice::from_raw_parts(sprites, nc_u * hg_u * wg_u) };
+        let g2_s = if grad2.is_null() {
+            None
+        } else {
+            Some(unsafe { slice::from_raw_parts(grad2, nc_u * hg_u * wg_u) })
+        };
+        let adv_s = unsafe { slice::from_raw_parts(advances, nc_u) };
+        let sub_s = if n_sub > 0 { unsafe { slice::from_raw_parts(subseq_ids, n_sub as usize) } } else { &[] };
+        let kmp_s = if n_forb > 0 { unsafe { slice::from_raw_parts(kmp_table, (n_forb as usize) * nc_u) } } else { &[] };
+        let pref_s = if n_prefix > 0 { unsafe { slice::from_raw_parts(prefix_ids, n_prefix as usize) } } else { &[] };
+        let suff_s = if n_suffix > 0 { unsafe { slice::from_raw_parts(suffix_ids, n_suffix as usize) } } else { &[] };
+        let cand_raw = if !col_cand_ids.is_null() && m_cand > 0 {
+            Some(unsafe { slice::from_raw_parts(col_cand_ids, c_u * (m_cand as usize)) })
+        } else {
+            None
+        };
+        let uni_s = if char_unigram.is_null() { None } else { Some(unsafe { slice::from_raw_parts(char_unigram, nc_u) }) };
+
+        let obs_view = ObsView { data: obs_s, m_frames: m_u, n_rows: r_u, n_cols: c_u };
+        let sp_view = SpriteView { sprites: sp_s, grad2: g2_s, n_c: nc_u, h_g: hg_u, w_g: wg_u, base_y, x_pad };
+        let mp = ModelParams::new(model, pert_r, sigma_obs, sigma_pos);
+        let bw = box_mean_w.max(1);
+        let half_l = bw / 2;
+        let half_r = bw - 1 - half_l;
+        let (g_min_l, _) = find_sprite_x_bounds(&sp_view, bw);
+        let col_masks = build_allowed_masks(cand_raw, m_cand.max(0) as usize, c_u, nc_u);
+
+        let xs_int: Vec<i32> = xr.iter().map(|&v| sx0 + v).collect();
+        let ys_int: Vec<i32> = yr.iter().map(|&v| base_y - br + v).collect();
+        let mut cum_bg = Vec::with_capacity(c_u + 1);
+        cum_bg.push(0.0f32);
+        let mut run = 0.0f32;
+        for k in 0..c_u {
+            run += mp.bg_col_cost(&obs_view, k);
+            cum_bg.push(run);
+        }
+        let k0_init = searchsorted_i32(&xs_int, g_min_l);
+        let init_cost = cum_bg[k0_init];
+        let mut max_adv_f = 1.0f64;
+        for &a in adv_s {
+            max_adv_f = max_adv_f.max((a as f64).max(1.0));
+        }
+        let last_x = *xs_int.last().unwrap_or(&0);
+        let open_r = open_right != 0;
+        let max_x = if open_r { (last_x + 1).max(1) } else { (last_x + half_l + 1).max(1) };
+        let min_end = if open_r {
+            (last_x as f64) + 0.5
+        } else if c_u >= 2 {
+            1.0f64.max((xs_int[c_u - 2] - half_l - 1) as f64)
+        } else {
+            1.0
+        };
+        let q = q.max(1);
+        let n_sub_u = sub_s.len();
+        let n_forb_u = if n_forb > 0 { n_forb as usize } else { 0 };
+        let nf = n_forb_u.max(1);
+        let per_state_cap = (beam_k.max(k_keep)).max(4) as usize;
+        let use_g2 = mp.model == MODEL_CONTINUOUS_PSF;
+        let c_stride = if use_g2 { 6 * r_u } else { 3 * r_u };
+        let max_b = ((max_x as f64) * (q as f64)).ceil() as usize + ((max_adv_f * (q as f64)).ceil() as usize).max(12) + 8;
+
+        let mut arena: Vec<ArenaNode> = Vec::with_capacity(8192);
+        let mut carry_pool: Vec<f32> = vec![0.0f32; c_stride];
+        let mut buckets: Vec<HashMap<usize, Vec<BoxDpEntry>>> = (0..=max_b).map(|_| HashMap::new()).collect();
+        buckets[0].insert(0, vec![BoxDpEntry {
+            sort_key: init_cost,
+            closed_tot: init_cost,
+            closed_phys: init_cost,
+            pen: 0.0,
+            k_open: k0_init,
+            carry_off: 0,
+            node: -1,
+        }]);
+        let mut term: Vec<(f32, f32, usize, i32)> = Vec::new();
+        let mut best_term = INF_COST;
+        let can_prune = mp.model == MODEL_EXACT && n_sub_u == 0 && n_forb_u == 0 && suff_s.is_empty();
+        let prune_margin = 0.5f32;
+        let mut tmp_pred = vec![0.0f32; r_u];
+        let mut tmp_g2 = if use_g2 { vec![0.0f32; r_u] } else { Vec::new() };
+        let mut tmp_carry = vec![0.0f32; c_stride];
+        let mut cur_carry = vec![0.0f32; c_stride];
+
+        for b in 0..max_b {
+            let st_map = std::mem::take(&mut buckets[b]);
+            if st_map.is_empty() {
+                continue;
+            }
+            for (st, mut entries) in st_map {
+                let ss = st / nf;
+                let ks = st % nf;
+                entries.sort_by(|a, b| a.sort_key.partial_cmp(&b.sort_key).unwrap_or(std::cmp::Ordering::Equal));
+                if entries.len() > per_state_cap {
+                    entries.truncate(per_state_cap);
+                }
+                for ent in entries {
+                    if can_prune && ent.sort_key >= best_term + prune_margin {
+                        continue;
+                    }
+                    let p_int = round_even_i32(ent.pen);
+                    let cur_depth = if ent.node >= 0 { arena[ent.node as usize].depth } else { 0 };
+                    cur_carry.copy_from_slice(&carry_pool[ent.carry_off..ent.carry_off + c_stride]);
+                    let old_carry = &cur_carry[..];
+                    if ent.pen >= min_end
+                        && (cur_depth as usize) >= pref_s.len()
+                        && matches_suffix(&arena, ent.node, suff_s)
+                    {
+                        let tail = flush_open_cols(&obs_view, ent.k_open, old_carry, &cum_bg, use_g2, mp, open_r);
+                        let t_tot = ent.closed_tot + tail;
+                        let t_phys = ent.closed_phys + tail;
+                        if t_tot < best_term {
+                            best_term = t_tot;
+                        }
+                        term.push((t_tot, t_phys, ss, ent.node));
+                    }
+                    if p_int >= max_x || (cur_depth as usize) >= max_lu {
+                        continue;
+                    }
+                    let ke = searchsorted_i32(&xs_int, p_int);
+                    let mask_opt = col_masks.as_ref().and_then(|ms| if ke < ms.len() { Some(&ms[ke]) } else { None });
+                    for ci in 0..nc_u {
+                        if let Some(mask) = mask_opt {
+                            if !mask[ci] {
+                                continue;
+                            }
+                        }
+                        if (cur_depth as usize) < pref_s.len() && (ci as i32) != pref_s[cur_depth as usize] {
+                            continue;
+                        }
+                        let nks = if n_forb_u > 0 {
+                            let nxt = kmp_s[ks * nc_u + ci];
+                            if nxt == n_forb || nxt < 0 {
+                                continue;
+                            }
+                            nxt as usize
+                        } else {
+                            0
+                        };
+                        let np_x = ent.pen + (adv_s[ci] as f64).max(1.0);
+                        let nb = round_even_i32(np_x * (q as f64));
+                        if nb < 0 || (nb as usize) > max_b {
+                            continue;
+                        }
+                        let np_int = round_even_i32(np_x);
+                        let mut new_ko = ent.k_open;
+                        while new_ko < c_u && xs_int[new_ko] < np_int + g_min_l {
+                            new_ko += 1;
+                        }
+                        let mut close_cost = 0.0f32;
+                        for kk in ent.k_open..new_ko {
+                            let s = kk - ent.k_open;
+                            if s < 3 {
+                                tmp_pred.copy_from_slice(&old_carry[s * r_u..(s + 1) * r_u]);
+                                if use_g2 {
+                                    tmp_g2.copy_from_slice(&old_carry[3 * r_u + s * r_u..3 * r_u + (s + 1) * r_u]);
+                                }
+                            } else {
+                                tmp_pred.fill(0.0);
+                                if use_g2 {
+                                    tmp_g2.fill(0.0);
+                                }
+                            }
+                            let xi = xs_int[kk] - p_int + x_pad;
+                            if xi >= 0 && (xi as usize) < wg_u {
+                                for r in 0..r_u {
+                                    tmp_pred[r] += sp_view.alpha(ci, ys_int[r], xi);
+                                }
+                                if use_g2 {
+                                    for r in 0..r_u {
+                                        tmp_g2[r] += sp_view.g2(ci, ys_int[r], xi);
+                                    }
+                                }
+                            }
+                            let g2_opt = if use_g2 { Some(tmp_g2.as_slice()) } else { None };
+                            close_cost += score_col_pred(&obs_view, kk, &tmp_pred, g2_opt, mp);
+                        }
+                        let u_bonus = match uni_s {
+                            Some(u) if lm_weight != 0.0 => -lm_weight * u[ci],
+                            _ => 0.0,
+                        };
+                        let n_phys = ent.closed_phys + close_cost;
+                        let n_tot = ent.closed_tot + close_cost + u_bonus;
+                        let lb = build_carry_and_lb(
+                            &obs_view, &sp_view, &xs_int, &ys_int, ci, p_int, np_int, ent.k_open, new_ko,
+                            old_carry, &mut tmp_carry, use_g2, mp, half_r, bw, open_r,
+                        );
+                        let skey = n_tot + lb;
+                        if can_prune && skey >= best_term + prune_margin {
+                            continue;
+                        }
+                        let nss = if n_sub_u > 0 && ss < n_sub_u && (ci as i32) == sub_s[ss] { ss + 1 } else { ss };
+                        let nst = nss * nf + nks;
+                        let c_off = carry_pool.len();
+                        carry_pool.extend_from_slice(&tmp_carry);
+                        let new_node = arena.len() as i32;
+                        arena.push(ArenaNode { parent: ent.node, ch: ci as i32, depth: cur_depth + 1 });
+                        buckets[nb as usize].entry(nst).or_default().push(BoxDpEntry {
+                            sort_key: skey,
+                            closed_tot: n_tot,
+                            closed_phys: n_phys,
+                            pen: np_x,
+                            k_open: new_ko,
+                            carry_off: c_off,
+                            node: new_node,
+                        });
+                    }
+                }
+            }
+        }
+
+        let mut filtered: Vec<(f32, f32, usize, i32)> = if accept_any_subseq != 0 || n_sub_u == 0 {
+            term
+        } else {
+            term.into_iter().filter(|t| t.2 == n_sub_u).collect()
+        };
+        filtered.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+
+        let out_seqs_s = unsafe { slice::from_raw_parts_mut(out_seqs, top_ku * max_lu) };
+        out_seqs_s.fill(-1);
+        let out_lens_s = unsafe { slice::from_raw_parts_mut(out_lens, top_ku) };
+        let out_phys_s = unsafe { slice::from_raw_parts_mut(out_phys_costs, top_ku) };
+        let out_tot_s = unsafe { slice::from_raw_parts_mut(out_tot_costs, top_ku) };
+        let out_ss_s = unsafe { slice::from_raw_parts_mut(out_subseq_states, top_ku) };
+
+        let mut seen: HashMap<Vec<i32>, ()> = HashMap::new();
+        let mut written = 0usize;
+        for (tot, phys, ss, node) in filtered {
+            if written >= top_ku {
+                break;
+            }
+            let seq = reconstruct_seq(&arena, node);
+            if seq.is_empty() || seq.len() > max_lu || seen.contains_key(&seq) {
+                continue;
+            }
+            seen.insert(seq.clone(), ());
+            let base = written * max_lu;
+            for (i, &cid) in seq.iter().enumerate() {
+                out_seqs_s[base + i] = cid;
+            }
+            out_lens_s[written] = seq.len() as i32;
+            out_phys_s[written] = phys;
+            out_tot_s[written] = tot;
+            out_ss_s[written] = ss as i32;
+            written += 1;
+        }
+        unsafe { *out_count = written as i32 };
+        0
+    }));
+    res.unwrap_or(-99)
+}
+
+fn score_cjk_box_mean_job(
+    obs: &ObsView,
+    sp: &SpriteView,
+    xs_rel: &[i32],
+    ys_rel: &[i32],
+    adv: f32,
+    sx0: i32,
+    br: i32,
+    n_chars: usize,
+    mp: ModelParams,
+    pen_n: f32,
+    k_slot: usize,
+    g_min_l: i32,
+    g_max_r: i32,
+) -> (f32, f32) {
+    if n_chars == 0 {
+        let mut unc = 0.0f32;
+        for k in 0..obs.n_cols {
+            unc += mp.bg_col_cost(obs, k);
+        }
+        return (unc, unc);
+    }
+    let nc = sp.n_c;
+    let r_u = obs.n_rows;
+    let adv_f = (adv as f64).max(1.0);
+    let ys_int: Vec<i32> = ys_rel.iter().map(|&v| sp.base_y - br + v).collect();
+    let p_slots: Vec<i32> = (0..n_chars).map(|t| round_even_i32((t as f64) * adv_f)).collect();
+
+    let mut unary_cols: Vec<Vec<(usize, i32)>> = vec![Vec::new(); n_chars];
+    let mut pair_cols: Vec<Vec<(usize, i32, i32)>> = vec![Vec::new(); n_chars.saturating_sub(1)];
+    let mut unc = 0.0f32;
+
+    for (k, &xr) in xs_rel.iter().enumerate() {
+        let xk = sx0 + xr;
+        let mut touch: Vec<(usize, i32)> = Vec::new();
+        for t in 0..n_chars {
+            let dx = xk - p_slots[t];
+            if dx >= g_min_l && dx <= g_max_r {
+                let xi = dx + sp.x_pad;
+                if xi >= 0 && (xi as usize) < sp.w_g {
+                    touch.push((t, xi));
+                }
+            }
+        }
+        if touch.is_empty() {
+            unc += mp.bg_col_cost(obs, k);
+        } else if touch.len() == 1 {
+            unary_cols[touch[0].0].push((k, touch[0].1));
+        } else {
+            // Pair adjacent touching slots (if >=3 overlap due to adv < bw, pick closest pair)
+            let mut best_i = 0usize;
+            if touch.len() > 2 {
+                let mut best_dist = i32::MAX;
+                for i in 0..(touch.len() - 1) {
+                    if touch[i + 1].0 == touch[i].0 + 1 {
+                        let d = (xk - p_slots[touch[i].0]).abs() + (xk - p_slots[touch[i + 1].0]).abs();
+                        if d < best_dist {
+                            best_dist = d;
+                            best_i = i;
+                        }
+                    }
+                }
+            }
+            let (t_l, xi_l) = touch[best_i];
+            let (_, xi_r) = touch[best_i + 1];
+            if t_l < pair_cols.len() {
+                pair_cols[t_l].push((k, xi_l, xi_r));
+            } else {
+                unary_cols[t_l].push((k, xi_l));
+            }
+        }
+    }
+
+    // Precompute column-wise sprite max for admissible boundary undershoot LB (MODEL_EXACT)
+    let use_g2 = mp.model == MODEL_CONTINUOUS_PSF;
+    let col_max = if mp.model == MODEL_EXACT {
+        let mut cm = vec![0.0f32; sp.w_g * r_u];
+        for ci in 0..nc {
+            for xi in 0..sp.w_g {
+                let dst = &mut cm[xi * r_u..(xi + 1) * r_u];
+                for r in 0..r_u {
+                    let v = sp.alpha(ci, ys_int[r], xi as i32);
+                    if v > dst[r] {
+                        dst[r] = v;
+                    }
+                }
+            }
+        }
+        cm
+    } else {
+        Vec::new()
+    };
+
+    let k_eff = k_slot.clamp(1, nc);
+    let mut unary_all: Vec<Vec<f32>> = vec![vec![0.0f32; nc]; n_chars];
+    let mut tops: Vec<Vec<usize>> = Vec::with_capacity(n_chars);
+    let mut lb_buf = vec![0.0f32; nc];
+    let mut idx_buf: Vec<usize> = (0..nc).collect();
+    let mut pred_buf = vec![0.0f32; r_u];
+    let mut g2_buf = if use_g2 { vec![0.0f32; r_u] } else { Vec::new() };
+
+    for t in 0..n_chars {
+        lb_buf.fill(0.0);
+        if !unary_cols[t].is_empty() {
+            for ci in 0..nc {
+                let mut acc = 0.0f32;
+                for &(k, xi) in &unary_cols[t] {
+                    for r in 0..r_u {
+                        pred_buf[r] = sp.alpha(ci, ys_int[r], xi);
+                    }
+                    let g2_opt = if use_g2 {
+                        for r in 0..r_u {
+                            g2_buf[r] = sp.g2(ci, ys_int[r], xi);
+                        }
+                        Some(g2_buf.as_slice())
+                    } else {
+                        None
+                    };
+                    acc += score_col_pred(obs, k, &pred_buf, g2_opt, mp);
+                }
+                unary_all[t][ci] = acc;
+                lb_buf[ci] = acc;
+            }
+        }
+        if mp.model == MODEL_EXACT {
+            if t > 0 {
+                for &(k, xi_l, xi_r) in &pair_cols[t - 1] {
+                    let max_other = &col_max[(xi_l as usize) * r_u..((xi_l as usize) + 1) * r_u];
+                    for ci in 0..nc {
+                        let mut acc = 0.0f32;
+                        for r in 0..r_u {
+                            let v = sp.alpha(ci, ys_int[r], xi_r);
+                            let mo = max_other[r];
+                            for m in 0..obs.m_frames {
+                                let o = obs.get(m, r, k);
+                                let over = (v - o).max(0.0);
+                                let under = (o - v - mo).max(0.0);
+                                acc += over * over + under * under;
+                            }
+                        }
+                        lb_buf[ci] += acc;
+                    }
+                }
+            }
+            if t + 1 < n_chars {
+                for &(k, xi_l, xi_r) in &pair_cols[t] {
+                    let max_other = &col_max[(xi_r as usize) * r_u..((xi_r as usize) + 1) * r_u];
+                    for ci in 0..nc {
+                        let mut acc = 0.0f32;
+                        for r in 0..r_u {
+                            let v = sp.alpha(ci, ys_int[r], xi_l);
+                            let mo = max_other[r];
+                            for m in 0..obs.m_frames {
+                                let o = obs.get(m, r, k);
+                                let over = (v - o).max(0.0);
+                                let under = (o - v - mo).max(0.0);
+                                acc += over * over + under * under;
+                            }
+                        }
+                        lb_buf[ci] += acc;
+                    }
+                }
+            }
+        }
+        idx_buf.clear();
+        idx_buf.extend(0..nc);
+        idx_buf.sort_by(|&a, &b| lb_buf[a].partial_cmp(&lb_buf[b]).unwrap_or(std::cmp::Ordering::Equal));
+        tops.push(idx_buf[..k_eff].to_vec());
+    }
+
+    let mut dp: Vec<f32> = tops[0].iter().map(|&ci| unary_all[0][ci]).collect();
+    for t in 0..(n_chars - 1) {
+        let mut nxt = vec![INF_COST; k_eff];
+        let pcols = &pair_cols[t];
+        for (jr, &cr) in tops[t + 1].iter().enumerate() {
+            let ur = unary_all[t + 1][cr];
+            let mut best = INF_COST;
+            for (jl, &cl) in tops[t].iter().enumerate() {
+                let mut pw = 0.0f32;
+                for &(k, xi_l, xi_r) in pcols {
+                    for r in 0..r_u {
+                        pred_buf[r] = sp.alpha(cl, ys_int[r], xi_l) + sp.alpha(cr, ys_int[r], xi_r);
+                    }
+                    let g2_opt = if use_g2 {
+                        for r in 0..r_u {
+                            g2_buf[r] = sp.g2(cl, ys_int[r], xi_l) + sp.g2(cr, ys_int[r], xi_r);
+                        }
+                        Some(g2_buf.as_slice())
+                    } else {
+                        None
+                    };
+                    pw += score_col_pred(obs, k, &pred_buf, g2_opt, mp);
+                }
+                let val = dp[jl] + pw + ur;
+                if val < best {
+                    best = val;
+                }
+            }
+            nxt[jr] = best;
+        }
+        dp = nxt;
+    }
+    let mut best_v = INF_COST;
+    for &v in &dp {
+        if v < best_v {
+            best_v = v;
+        }
+    }
+    (unc + best_v + pen_n * (n_chars as f32), unc)
+}
+
+#[no_mangle]
+pub extern "C" fn unmosaic_cjk_box_mean_batch(
+    obs_stack: *const f32,
+    m_frames: i32,
+    n_rows: i32,
+    n_cols: i32,
+    xs_rel: *const i32,
+    ys_rel: *const i32,
+    sprites: *const f32,
+    grad2: *const f32,
+    n_c: i32,
+    h_g: i32,
+    w_g: i32,
+    base_y: i32,
+    x_pad: i32,
+    adv: f32,
+    sx0_arr: *const i32,
+    br_arr: *const i32,
+    n_chars_arr: *const i32,
+    n_jobs: i32,
+    model: i32,
+    pert_r: i32,
+    sigma_obs: f32,
+    sigma_pos: f32,
+    pen_n: f32,
+    box_mean_w: i32,
+    k_slot: i32,
+    max_threads: i32,
+    out_totals: *mut f32,
+    out_unc: *mut f32,
+) -> i32 {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if n_jobs <= 0 {
+            return 0;
+        }
+        if obs_stack.is_null()
+            || xs_rel.is_null()
+            || ys_rel.is_null()
+            || sprites.is_null()
+            || sx0_arr.is_null()
+            || br_arr.is_null()
+            || n_chars_arr.is_null()
+            || out_totals.is_null()
+        {
+            return -1;
+        }
+        if m_frames <= 0 || n_rows <= 0 || n_cols <= 0 || n_c <= 0 || h_g <= 0 || w_g <= 0 {
+            let out_t = unsafe { slice::from_raw_parts_mut(out_totals, n_jobs as usize) };
+            out_t.fill(INF_COST);
+            return 0;
+        }
+        if model == MODEL_CONTINUOUS_PSF && grad2.is_null() {
+            return -2;
+        }
+        let m_u = m_frames as usize;
+        let r_u = n_rows as usize;
+        let c_u = n_cols as usize;
+        let nc_u = n_c as usize;
+        let hg_u = h_g as usize;
+        let wg_u = w_g as usize;
+        let nj = n_jobs as usize;
+
+        let obs_s = unsafe { slice::from_raw_parts(obs_stack, m_u * r_u * c_u) };
+        let xr = unsafe { slice::from_raw_parts(xs_rel, c_u) };
+        let yr = unsafe { slice::from_raw_parts(ys_rel, r_u) };
+        let sp_s = unsafe { slice::from_raw_parts(sprites, nc_u * hg_u * wg_u) };
+        let g2_s = if grad2.is_null() {
+            None
+        } else {
+            Some(unsafe { slice::from_raw_parts(grad2, nc_u * hg_u * wg_u) })
+        };
+        let sx_s = unsafe { slice::from_raw_parts(sx0_arr, nj) };
+        let br_s = unsafe { slice::from_raw_parts(br_arr, nj) };
+        let nc_jobs = unsafe { slice::from_raw_parts(n_chars_arr, nj) };
+        let out_t = unsafe { slice::from_raw_parts_mut(out_totals, nj) };
+
+        let obs_view = ObsView { data: obs_s, m_frames: m_u, n_rows: r_u, n_cols: c_u };
+        let sp_view = SpriteView { sprites: sp_s, grad2: g2_s, n_c: nc_u, h_g: hg_u, w_g: wg_u, base_y, x_pad };
+        let mp = ModelParams::new(model, pert_r, sigma_obs, sigma_pos);
+        let (g_min_l, g_max_r) = find_sprite_x_bounds(&sp_view, box_mean_w.max(1));
+        let k_s = k_slot.max(1) as usize;
+
+        if nj == 1 {
+            let (tot, unc) = score_cjk_box_mean_job(
+                &obs_view, &sp_view, xr, yr, adv, sx_s[0], br_s[0],
+                nc_jobs[0].max(0) as usize, mp, pen_n, k_s, g_min_l, g_max_r,
+            );
+            out_t[0] = tot;
+            if !out_unc.is_null() {
+                unsafe { *out_unc = unc };
+            }
+            return 0;
+        }
+
+        let threads = (max_threads.clamp(1, 12) as usize).min(nj);
+        let chunk = (nj + threads - 1) / threads;
+        thread::scope(|s| {
+            for (ti, out_chunk) in out_t.chunks_mut(chunk).enumerate() {
+                let start = ti * chunk;
+                let obs_ref = &obs_view;
+                let sp_ref = &sp_view;
+                s.spawn(move || {
+                    for (local_i, dst) in out_chunk.iter_mut().enumerate() {
+                        let ji = start + local_i;
+                        let (tot, _) = score_cjk_box_mean_job(
+                            obs_ref, sp_ref, xr, yr, adv, sx_s[ji], br_s[ji],
+                            nc_jobs[ji].max(0) as usize, mp, pen_n, k_s, g_min_l, g_max_r,
+                        );
+                        *dst = tot;
+                    }
+                });
+            }
+        });
+        0
+    }));
+    res.unwrap_or(-99)
+}

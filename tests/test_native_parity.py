@@ -166,3 +166,59 @@ def test_rust_core_speedup_over_numpy():
     speedup = dt_py / max(1e-6, dt_rust)
     print(f"\n[SPEEDUP] 24x GMM_EXACT: rust={dt_rust*1000:.2f}ms vs numpy={dt_py*1000:.2f}ms ({speedup:.1f}x)")
     assert speedup >= 5.0, f"expected >=5x speedup, got {speedup:.1f}x (rust={dt_rust:.4f}s, py={dt_py:.4f}s)"
+
+
+def test_box_mean_superposition_kernels_parity_rust_vs_numpy():
+    obs, xr, yr, sp, g2, adv, by, xp, uni = _synth_problem(seed=53, n_c=8, n_rows=3, n_cols=7, m_frames=2)
+    xr = np.arange(-9, -9 + 7 * 9, 9, dtype=np.int32)
+    yr = np.arange(-9, -9 + 3 * 9, 9, dtype=np.int32)
+    sx_arr = np.array([-3, 0, 3, 6], dtype=np.int32)
+    br_arr = np.array([10, 12, 10, 12], dtype=np.int32)
+    nc_arr = np.array([3, 3, 4, 4], dtype=np.int32)
+    subseq = [1, 3]
+    kmp = _kmp_int([2, 4], 8)
+
+    for model in (MODEL_EXACT, MODEL_CONTINUOUS_PSF):
+        for open_r in (False, True):
+            r_rust = dp_batch_score(
+                obs, xr, yr, sp, adv, by, xp, sx_arr, br_arr,
+                grad2=g2, model=model, sigma_obs=0.06, sigma_pos=0.45,
+                q=2, open_right=open_r, char_unigram=uni, lm_weight=0.2,
+                box_mean_w=9, beam_k=12,
+            )
+            r_py = dp_batch_score(
+                obs, xr, yr, sp, adv, by, xp, sx_arr, br_arr,
+                grad2=g2, model=model, sigma_obs=0.06, sigma_pos=0.45,
+                q=2, open_right=open_r, char_unigram=uni, lm_weight=0.2,
+                box_mean_w=9, beam_k=12, force_python=True,
+            )
+            assert np.allclose(r_rust, r_py, rtol=1e-4, atol=1e-4), (
+                f"dp_batch_score bm model={model} open_r={open_r} max_diff={float(np.max(np.abs(r_rust - r_py)))}"
+            )
+
+        kw = dict(
+            grad2=g2, model=model, sigma_obs=0.06, sigma_pos=0.45,
+            q=2, k_keep=4, subseq_ids=subseq, kmp_table=kmp,
+            char_unigram=uni, lm_weight=0.15,
+            box_mean_w=9, beam_k=12, top_k=8, max_len=12,
+        )
+        vw_r = dp_variable_width(obs, xr, yr, sp, adv, by, xp, 2, 12, **kw)
+        vw_p = dp_variable_width(obs, xr, yr, sp, adv, by, xp, 2, 12, force_python=True, **kw)
+        assert len(vw_r) == len(vw_p) and len(vw_r) > 0
+        for (rt, rp, rs, rss), (pt, pp, ps, pss) in zip(vw_r, vw_p):
+            assert rs == ps and rss == pss
+            assert abs(rt - pt) <= 1e-4 and abs(rp - pp) <= 1e-4
+
+        t_r, _, _ = cjk_slot_batch(
+            obs, xr, yr, sp, by, xp, 16.0, sx_arr, br_arr, nc_arr,
+            grad2=g2, model=model, sigma_obs=0.06, sigma_pos=0.45, pen_n=0.15,
+            box_mean_w=9, k_slot=6,
+        )
+        t_p, _, _ = cjk_slot_batch(
+            obs, xr, yr, sp, by, xp, 16.0, sx_arr, br_arr, nc_arr,
+            grad2=g2, model=model, sigma_obs=0.06, sigma_pos=0.45, pen_n=0.15,
+            box_mean_w=9, k_slot=6, force_python=True,
+        )
+        assert float(np.max(np.abs(t_r - t_p))) <= 1e-4, (
+            f"cjk_box_mean model={model} max_diff={float(np.max(np.abs(t_r - t_p)))}"
+        )

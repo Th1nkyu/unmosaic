@@ -278,8 +278,11 @@ def extract_active_alpha_grids(
     ys_crop = ys_c[r0:r1]
     c_ref = min(1, xs_crop.size - 1)
     r_ref = min(1, ys_crop.size - 1)
-    xs_rel = np.round(xs_crop).astype(np.int32) - int(round(xs_crop[c_ref]))
-    ys_rel = np.round(ys_crop).astype(np.int32) - int(round(ys_crop[r_ref]))
+    is_mean_grid = spec.kind in ("mean_srgb", "mean_linear", "jittered_mean")
+    xs_i = (np.floor(xs_crop + 1e-6) if is_mean_grid else np.round(xs_crop)).astype(np.int32)
+    ys_i = (np.floor(ys_crop + 1e-6) if is_mean_grid else np.round(ys_crop)).astype(np.int32)
+    xs_rel = xs_i - int(xs_i[c_ref])
+    ys_rel = ys_i - int(ys_i[r_ref])
     return alphas, xs_rel, ys_rel, xs_crop, ys_crop
 
 
@@ -317,7 +320,7 @@ def _fit_linear_edges(edges: np.ndarray, u: np.ndarray) -> tuple[float, float, f
     return float(s), float(c), resid
 
 
-def _build_native_axis(length: int, s: float, c: float, b_lo: int, b_hi: int, phase: int) -> tuple[np.ndarray, np.ndarray]:
+def _build_native_axis(length: int, s: float, c: float, b_lo: int, b_hi: int, phase: int, *, use_floor: bool = False) -> tuple[np.ndarray, np.ndarray]:
     """Return observed block centers (obs_c) and pre-resize integer native pixel centers (nat_c)."""
     obs_c: list[float] = []
     nat_c: list[int] = []
@@ -332,7 +335,8 @@ def _build_native_axis(length: int, s: float, c: float, b_lo: int, b_hi: int, ph
             break
         if ec >= 1 and e1 > 0:
             obs_c.append(ec)
-            nat_c.append(int(round(0.5 * (u0 + u1))))
+            mid_u = 0.5 * (u0 + u1)
+            nat_c.append(int(math.floor(mid_u + 1e-6) if use_floor else round(mid_u)))
         k += 1
     return np.asarray(obs_c, dtype=np.float64), np.asarray(nat_c, dtype=np.int32)
 
@@ -340,10 +344,10 @@ def _build_native_axis(length: int, s: float, c: float, b_lo: int, b_hi: int, ph
 def _axis_profile(targets: list[np.ndarray], axis: int) -> np.ndarray:
     a0 = np.asarray(targets[0], dtype=np.float32)
     if a0.ndim == 3 and a0.shape[2] >= 3:
-        best_ch = max(
-            range(3),
-            key=lambda ci: float(np.percentile(a0[:, :, ci], 90) - np.percentile(a0[:, :, ci], 5)),
-        )
+        spans = [float(np.percentile(a0[:, :, ci], 99) - np.percentile(a0[:, :, ci], 1)) for ci in range(3)]
+        if max(spans) < 12.0:
+            spans = [float(a0[:, :, ci].max() - a0[:, :, ci].min()) for ci in range(3)]
+        best_ch = int(np.argmax(spans))
         gray = a0[:, :, best_ch]
     else:
         gray = a0
@@ -398,8 +402,9 @@ def fit_native_grid(targets: list[np.ndarray], spec: DegradationSpec, *, max_can
     bx, by = float(spec.block_x), float(spec.block_y)
     ox, oy = float(spec.offset_x) % bx, float(spec.offset_y) % by
 
-    base_xs_nat = np.round(xs_crop).astype(np.int32)
-    base_ys_nat = np.round(ys_crop).astype(np.int32)
+    is_mean_grid = spec.kind in ("mean_srgb", "mean_linear", "jittered_mean")
+    base_xs_nat = (np.floor(xs_crop + 1e-6) if is_mean_grid else np.round(xs_crop)).astype(np.int32)
+    base_ys_nat = (np.floor(ys_crop + 1e-6) if is_mean_grid else np.round(ys_crop)).astype(np.int32)
     bx_round = max(1, int(round(bx)))
     baseline = NativeGrid(
         obs_alphas=alphas,
@@ -482,8 +487,8 @@ def fit_native_grid(targets: list[np.ndarray], spec: DegradationSpec, *, max_can
         # Sort alternating hits by max edge residual, then prefer native block sizes closer to typical 16/18 before 8/9
         alt_hits.sort(key=lambda t: (round(t[0], 3), -t[1]))
         for resid, b_lo, b_hi, ph_x, sx, cx, sy, cy, ph_y in alt_hits:
-            xs_c, xs_nat = _build_native_axis(w, sx, cx, b_lo, b_hi, ph_x)
-            ys_c, ys_nat = _build_native_axis(h, sy, cy, b_lo, b_hi, ph_y)
+            xs_c, xs_nat = _build_native_axis(w, sx, cx, b_lo, b_hi, ph_x, use_floor=is_mean_grid)
+            ys_c, ys_nat = _build_native_axis(h, sy, cy, b_lo, b_hi, ph_y, use_floor=is_mean_grid)
             if xs_c.size == 0 or ys_c.size == 0:
                 continue
             label = f"alt({b_lo}/{b_hi}@{sx:.4f}x,p{ph_x})"
@@ -517,8 +522,8 @@ def fit_native_grid(targets: list[np.ndarray], spec: DegradationSpec, *, max_can
             u_hits.append((resid, b_nat, sx, cx, sy, cy))
         u_hits.sort(key=lambda t: (round(t[0], 3), abs(t[1] - bx)))
         for resid, b_nat, sx, cx, sy, cy in u_hits:
-            xs_c, xs_nat = _build_native_axis(w, sx, cx, b_nat, b_nat, 0)
-            ys_c, ys_nat = _build_native_axis(h, sy, cy, b_nat, b_nat, 0)
+            xs_c, xs_nat = _build_native_axis(w, sx, cx, b_nat, b_nat, 0, use_floor=is_mean_grid)
+            ys_c, ys_nat = _build_native_axis(h, sy, cy, b_nat, b_nat, 0, use_floor=is_mean_grid)
             if xs_c.size == 0 or ys_c.size == 0:
                 continue
             label = f"uni({b_nat}@{sx:.4f}x)"
