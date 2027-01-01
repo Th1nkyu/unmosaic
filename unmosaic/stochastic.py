@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -10,51 +11,22 @@ import numpy as np
 
 from unmosaic.grid import extract_active_alpha_grids
 from unmosaic.kernel import (
-    apply_forward,
-    block_boxes,
-    build_block_distributions,
-    calibrate_ties,
-    extract_block_values,
-    score_marginal_log_likelihood,
-    score_residual,
-    to_luma,
+    apply_forward, block_boxes, build_block_distributions, calibrate_ties,
+    extract_block_values, score_marginal_log_likelihood, score_residual, to_luma,
 )
-from unmosaic.lattice import (
-    _is_subseq,
-    solve_cjk_or_mixed_lattice,
-    solve_proportional_lattice,
-)
+from unmosaic.lattice import _is_subseq, solve_cjk_or_mixed_lattice, solve_proportional_lattice
 from unmosaic.lm import LanguageModel
-from unmosaic.raster import (
-    build_glyph_bank,
-    get_alphabet,
-    get_variants,
-    render_line,
-)
-from unmosaic.schema import (
-    CandidateResult,
-    DegradationSpec,
-    PositionInfo,
-    RegionBox,
-    RegionResult,
-    ResidualMetrics,
-)
+from unmosaic.raster import build_glyph_bank, get_alphabet, get_variants, render_line
+from unmosaic.schema import CandidateResult, DegradationSpec, PositionInfo, RegionBox, RegionResult
 
 __all__ = [
-    "estimate_stochastic_spec",
-    "solve_stochastic_line",
-    "solve_proportional_line",
-    "solve_proportional_box_hist",
-    "solve_cjk_point_line",
-    "_extract_active_alpha_grids_with_coords",
-    "_is_subseq",
+    "estimate_stochastic_spec", "solve_stochastic_line", "solve_proportional_line",
+    "solve_proportional_box_hist", "solve_cjk_point_line",
+    "_extract_active_alpha_grids_with_coords", "_is_subseq",
 ]
 
 
-def _extract_active_alpha_grids_with_coords(
-    arrs: list[np.ndarray],
-    spec: DegradationSpec,
-) -> tuple[list[np.ndarray], np.ndarray, np.ndarray]:
+def _extract_active_alpha_grids_with_coords(arrs: list[np.ndarray], spec: DegradationSpec) -> tuple[list[np.ndarray], np.ndarray, np.ndarray]:
     alphas, xs_rel, ys_rel, _, _ = extract_active_alpha_grids(arrs, spec)
     return alphas, xs_rel, ys_rel
 
@@ -63,97 +35,38 @@ def estimate_stochastic_spec(target: np.ndarray, base_spec: DegradationSpec) -> 
     """Estimate background noise floor and fill reasonable stochastic defaults when unset."""
     arr = to_luma(target)
     boxes = block_boxes(arr.shape[0], arr.shape[1], base_spec)
-    stds, means = [], []
-    for y0, y1, x0, x1 in boxes:
-        patch = arr[y0:y1, x0:x1]
-        means.append(float(patch.mean()))
-        stds.append(float(patch.std()))
+    stds, means = [float(arr[y0:y1, x0:x1].std()) for y0, y1, x0, x1 in boxes], [float(arr[y0:y1, x0:x1].mean()) for y0, y1, x0, x1 in boxes]
     noise_est = base_spec.noise_std
     if noise_est <= 0.0 and stds:
         order = np.argsort(means)[::-1]
-        bg_stds = [stds[i] for i in order[: max(1, len(order) // 4)]]
-        noise_est = max(0.0, float(np.median(bg_stds)))
+        noise_est = max(0.0, float(np.median([stds[i] for i in order[: max(1, len(order) // 4)]])))
     kind = base_spec.kind if base_spec.is_stochastic else "stochastic_point"
-    return DegradationSpec(
-        kind=kind,
-        block_x=base_spec.block_x,
-        block_y=base_spec.block_y,
-        offset_x=base_spec.offset_x,
-        offset_y=base_spec.offset_y,
-        sample_dx=base_spec.sample_dx,
-        sample_dy=base_spec.sample_dy,
-        sigma_x=base_spec.sigma_x,
-        sigma_y=base_spec.sigma_y,
+    return replace(
+        base_spec, kind=kind, noise_std=noise_est,
         jitter_radius=base_spec.jitter_radius if base_spec.jitter_radius > 0 else (2.0 if kind == "jittered_mean" else 0.0),
         scatter_radius=base_spec.scatter_radius if base_spec.scatter_radius > 0 else (3 if kind == "pixel_scatter" else 0),
-        noise_std=noise_est,
-        dither_bound=base_spec.dither_bound,
-        scale_x=base_spec.scale_x,
-        scale_y=base_spec.scale_y,
-        colorspace=base_spec.colorspace,
-        fg=base_spec.fg,
-        bg=base_spec.bg,
     )
 
 
 def _resolve_chars(alphabet_name: str, extra_chars: str) -> str:
-    if alphabet_name == "custom":
-        return "".join(dict.fromkeys(extra_chars))
-    return get_alphabet(alphabet_name, extra=extra_chars)
+    return "".join(dict.fromkeys(extra_chars)) if alphabet_name == "custom" else get_alphabet(alphabet_name, extra=extra_chars)
 
 
 def _local_slot_spec(spec: DegradationSpec, slot_x0_int: int) -> DegradationSpec:
-    bx = float(spec.block_x)
-    return DegradationSpec(
-        kind=spec.kind,
-        block_x=spec.block_x,
-        block_y=spec.block_y,
-        offset_x=(float(spec.offset_x) - float(slot_x0_int)) % bx,
-        offset_y=spec.offset_y,
-        sample_dx=spec.sample_dx,
-        sample_dy=spec.sample_dy,
-        sigma_x=spec.sigma_x,
-        sigma_y=spec.sigma_y,
-        jitter_radius=spec.jitter_radius,
-        scatter_radius=spec.scatter_radius,
-        noise_std=spec.noise_std,
-        dither_bound=spec.dither_bound,
-        scale_x=1.0,
-        scale_y=1.0,
-        colorspace=spec.colorspace,
-        fg=spec.fg,
-        bg=spec.bg,
-    )
+    return replace(spec, offset_x=(float(spec.offset_x) - float(slot_x0_int)) % float(spec.block_x), scale_x=1.0, scale_y=1.0)
 
 
 def _score_full_lines_batch(
-    lines: list[str],
-    obs_vecs: list[np.ndarray],
-    spec: DegradationSpec,
-    font_path: Path,
-    size: int,
-    x: float,
-    baseline: float,
-    advance: float,
-    width: int,
-    height: int,
-    backend: str,
-    prefix: str,
-    suffix: str,
-    obs_sigma: float,
-    n_bins: int = 16,
+    lines: list[str], obs_vecs: list[np.ndarray], spec: DegradationSpec, font_path: Path,
+    size: int, x: float, baseline: float, advance: float, width: int, height: int,
+    backend: str, prefix: str, suffix: str, obs_sigma: float, n_bins: int = 16,
 ) -> np.ndarray:
     px = x - len(prefix) * advance
-    imgs = np.stack(
-        [
-            render_line(
-                prefix + s + suffix, font_path, size=size, width=width, height=height,
-                x=px, baseline=baseline, advance=advance, fg=spec.fg, bg=spec.bg, backend=backend,
-            )
-            for s in lines
-        ],
-        axis=0,
-    )
+    imgs = np.stack([
+        render_line(prefix + s + suffix, font_path, size=size, width=width, height=height,
+                    x=px, baseline=baseline, advance=advance, fg=spec.fg, bg=spec.bg, backend=backend)
+        for s in lines
+    ], axis=0)
     hists, mins, maxs = build_block_distributions(imgs, spec, n_bins=n_bins)
     total = np.zeros(len(lines), dtype=np.float32)
     for ov in obs_vecs:
@@ -161,42 +74,47 @@ def _score_full_lines_batch(
     return total
 
 
+def _score_slot_window(
+    bg_img: np.ndarray, norm_targets: list[np.ndarray], bank: np.ndarray, eval_spec: DegradationSpec,
+    snap0: int, snap1: int, sx_f: float, cell_w: int, h: int, obs_sigma: float, n_bins: int,
+) -> np.ndarray:
+    cw = max(1, snap1 - snap0)
+    local_spec = _local_slot_spec(eval_spec, snap0)
+    local_obs = [extract_block_values(t[:, snap0:snap1], local_spec) for t in norm_targets]
+    bg_crop = bg_img[:, snap0:snap1]
+    insert_x = int(round(sx_f - snap0))
+    src_x0, dst_x0 = max(0, -insert_x), max(0, insert_x)
+    copy_w = min(cell_w - src_x0, cw - dst_x0)
+    n_chars = bank.shape[0]
+    scores = np.empty(n_chars, dtype=np.float32)
+    for start in range(0, n_chars, 2048):
+        end = min(n_chars, start + 2048)
+        canvas = np.broadcast_to(bg_crop[None, :, :], (end - start, h, cw)).copy()
+        if copy_w > 0:
+            gs = bank[start:end, :, src_x0 : src_x0 + copy_w]
+            dst = canvas[:, :, dst_x0 : dst_x0 + copy_w]
+            canvas[:, :, dst_x0 : dst_x0 + copy_w] = np.minimum(dst, gs) if eval_spec.fg < eval_spec.bg else np.maximum(dst, gs)
+        hists, mins, maxs = build_block_distributions(canvas, local_spec, n_bins=n_bins)
+        ll = np.zeros(end - start, dtype=np.float32)
+        for ov in local_obs:
+            ll += score_marginal_log_likelihood(ov, hists, mins, maxs, obs_sigma=obs_sigma, dither_bound=eval_spec.dither_bound)
+        scores[start:end] = ll
+    return scores
+
+
 def solve_stochastic_line(
-    targets: list[np.ndarray],
-    spec: DegradationSpec,
-    *,
-    font_path: Path,
-    size: int,
-    x: float,
-    baseline: float,
-    advance: float,
-    count: int,
-    alphabet_name: str = "common",
-    extra_chars: str = "",
-    lang: str = "zh",
-    lm_weight: float = 0.25,
-    beam_width: int = 16,
-    top_k: int = 32,
-    backend: str = "freetype",
-    prefix: str = "",
-    suffix: str = "",
-    margin: float = 0.0,
-    min_gap: float = 0.5,
-    n_bins: int = 16,
+    targets: list[np.ndarray], spec: DegradationSpec, *, font_path: Path, size: int,
+    x: float, baseline: float, advance: float, count: int, alphabet_name: str = "common",
+    extra_chars: str = "", lang: str = "zh", lm_weight: float = 0.25, beam_width: int = 16,
+    top_k: int = 32, backend: str = "freetype", prefix: str = "", suffix: str = "",
+    margin: float = 0.0, min_gap: float = 0.5, n_bins: int = 16,
 ) -> RegionResult:
     """Two-pass marginalized likelihood decoder + fixed-context full-alphabet tie audit (monospace)."""
     if not targets:
         raise ValueError("targets must contain at least one image frame")
     norm_targets = [to_luma(t) for t in targets]
     h, w = norm_targets[0].shape
-    eval_spec = DegradationSpec(
-        kind=spec.kind if spec.is_stochastic else "stochastic_point",
-        block_x=spec.block_x, block_y=spec.block_y, offset_x=spec.offset_x, offset_y=spec.offset_y,
-        sample_dx=spec.sample_dx, sample_dy=spec.sample_dy, sigma_x=spec.sigma_x, sigma_y=spec.sigma_y,
-        jitter_radius=spec.jitter_radius, scatter_radius=spec.scatter_radius,
-        noise_std=spec.noise_std, dither_bound=spec.dither_bound,
-        scale_x=1.0, scale_y=1.0, colorspace=spec.colorspace, fg=spec.fg, bg=spec.bg,
-    )
+    eval_spec = replace(spec, kind=spec.kind if spec.is_stochastic else "stochastic_point", scale_x=1.0, scale_y=1.0)
     obs_sigma = max(10.0, float(eval_spec.noise_std) * 1.5 + 4.0)
     obs_vecs = [extract_block_values(t, eval_spec) for t in norm_targets]
     chars = _resolve_chars(alphabet_name, extra_chars)
@@ -210,17 +128,14 @@ def solve_stochastic_line(
     n_chars = len(kept)
     if n_chars == 0:
         raise ValueError("No renderable characters in alphabet")
-
+    px = x - len(prefix) * advance
     base_line = render_line(
         prefix + (" " * count) + suffix, font_path, size=size, width=w, height=h,
-        x=x - len(prefix) * advance, baseline=baseline, advance=advance, fg=eval_spec.fg, bg=eval_spec.bg, backend=backend,
+        x=px, baseline=baseline, advance=advance, fg=eval_spec.fg, bg=eval_spec.bg, backend=backend,
     )
-
+    bx, ox = float(eval_spec.block_x), float(eval_spec.offset_x) % float(eval_spec.block_x)
     phys_chars: list[str] = []
     slot_topk: list[list[tuple[str, float]]] = []
-    chunk_size = 2048
-    bx, ox = float(eval_spec.block_x), float(eval_spec.offset_x) % float(eval_spec.block_x)
-
     for i in range(count):
         sx_f = x + i * advance
         in0 = int(math.ceil((sx_f - ox) / bx) * bx + ox)
@@ -228,61 +143,36 @@ def solve_stochastic_line(
         if in1 - in0 < bx:
             in0 = int(math.floor((sx_f - ox) / bx) * bx + ox)
             in1 = int(math.ceil((sx_f + advance - ox) / bx) * bx + ox)
-        snap0, snap1 = max(0, in0), min(w, max(max(0, in0) + 1, in1))
-        cw = snap1 - snap0
-        local_spec = _local_slot_spec(eval_spec, snap0)
-        local_obs = [extract_block_values(t[:, snap0:snap1], local_spec) for t in norm_targets]
-        scores = np.empty(n_chars, dtype=np.float32)
-        bg_crop = base_line[:, snap0:snap1]
-        insert_x = int(round(sx_f - snap0))
-        src_x0, dst_x0 = max(0, -insert_x), max(0, insert_x)
-        copy_w = min(cell_w - src_x0, cw - dst_x0)
-        for start in range(0, n_chars, chunk_size):
-            end = min(n_chars, start + chunk_size)
-            canvas = np.broadcast_to(bg_crop[None, :, :], (end - start, h, cw)).copy()
-            if copy_w > 0:
-                gs = bank[start:end, :, src_x0 : src_x0 + copy_w]
-                if eval_spec.fg < eval_spec.bg:
-                    canvas[:, :, dst_x0 : dst_x0 + copy_w] = np.minimum(canvas[:, :, dst_x0 : dst_x0 + copy_w], gs)
-                else:
-                    canvas[:, :, dst_x0 : dst_x0 + copy_w] = np.maximum(canvas[:, :, dst_x0 : dst_x0 + copy_w], gs)
-            hists, mins, maxs = build_block_distributions(canvas, local_spec, n_bins=n_bins)
-            ll = np.zeros(end - start, dtype=np.float32)
-            for ov in local_obs:
-                ll += score_marginal_log_likelihood(ov, hists, mins, maxs, obs_sigma=obs_sigma, dither_bound=eval_spec.dither_bound)
-            scores[start:end] = ll
+        snap0 = max(0, in0)
+        snap1 = min(w, max(snap0 + 1, in1))
+        scores = _score_slot_window(base_line, norm_targets, bank, eval_spec, snap0, snap1, sx_f, cell_w, h, obs_sigma, n_bins)
         order = np.argsort(-scores)
         phys_chars.append(kept[int(order[0])])
         slot_topk.append([(kept[int(idx)], float(scores[idx])) for idx in order[: min(top_k, n_chars)]])
 
     phys_only_text = "".join(phys_chars)
+    slot_maps = [dict(st) for st in slot_topk]
     beams: list[tuple[float, str]] = [(0.0, "")]
     for i in range(count):
-        expanded: list[tuple[float, str]] = []
         cands_i = slot_topk[i][: min(top_k, max(8, beam_width))]
-        for _sc, pref in beams:
-            for ch, _ch_ll in cands_i:
-                seq = pref + ch
-                lm_s = lm_weight * lm.score_sequence(seq) if lm_weight > 0.0 else 0.0
-                base_phys = sum(dict(slot_topk[j]).get(seq[j], -50.0) for j in range(len(seq)))
-                expanded.append((base_phys + lm_s, seq))
+        expanded = [
+            (sum(slot_maps[j].get(seq[j], -50.0) for j in range(len(seq))) + (lm_weight * lm.score_sequence(seq) if lm_weight > 0.0 else 0.0), seq)
+            for _sc, pref in beams for ch, _ in cands_i for seq in (pref + ch,)
+        ]
         expanded.sort(key=lambda item: item[0], reverse=True)
         beams = expanded[:beam_width]
 
     beam_texts = [seq for _, seq in beams]
     if phys_only_text not in beam_texts:
         beam_texts.append(phys_only_text)
-    full_lls = _score_full_lines_batch(
-        beam_texts, obs_vecs, eval_spec, font_path, size, x, baseline, advance, w, h, backend, prefix, suffix, obs_sigma, n_bins=n_bins
-    )
+    full_lls = _score_full_lines_batch(beam_texts, obs_vecs, eval_spec, font_path, size, x, baseline, advance, w, h, backend, prefix, suffix, obs_sigma, n_bins=n_bins)
     joint_scores = [float(full_lls[k]) + (lm_weight * lm.score_sequence(beam_texts[k]) if lm_weight > 0.0 else 0.0) for k in range(len(beam_texts))]
     best_idx = int(np.argmax(joint_scores))
-    best_text = beam_texts[best_idx]
+    best_chars = list(beam_texts[best_idx])
     best_ll = float(full_lls[best_idx])
 
     positions: list[PositionInfo] = []
     honest_chars: list[str] = []
-    best_chars = list(best_text)
     for _round in range(2):
         improved = False
         round_pos: list[PositionInfo] = []
@@ -290,47 +180,23 @@ def solve_stochastic_line(
         for i in range(count):
             ctx_str = list(prefix + "".join(best_chars) + suffix)
             ctx_str[len(prefix) + i] = " "
-            ctx_img = render_line(
-                "".join(ctx_str), font_path, size=size, width=w, height=h,
-                x=x - len(prefix) * advance, baseline=baseline, advance=advance, fg=eval_spec.fg, bg=eval_spec.bg, backend=backend,
-            )
+            ctx_img = render_line("".join(ctx_str), font_path, size=size, width=w, height=h, x=px, baseline=baseline, advance=advance, fg=eval_spec.fg, bg=eval_spec.bg, backend=backend)
             sx_f = x + i * advance
             snap0 = max(0, int(math.floor((max(0, int(math.floor(sx_f - pad))) - ox) / bx) * bx + ox))
             snap1 = min(w, int(math.ceil((min(w, int(math.ceil(sx_f + advance + pad))) - ox) / bx) * bx + ox))
-            cw = max(1, snap1 - snap0)
-            local_spec = _local_slot_spec(eval_spec, snap0)
-            local_obs = [extract_block_values(t[:, snap0:snap1], local_spec) for t in norm_targets]
-            bg_crop = ctx_img[:, snap0:snap1]
-            insert_x = int(round(sx_f - snap0))
-            src_x0, dst_x0 = max(0, -insert_x), max(0, insert_x)
-            copy_w = min(cell_w - src_x0, cw - dst_x0)
-            scores = np.empty(n_chars, dtype=np.float32)
-            for start in range(0, n_chars, chunk_size):
-                end = min(n_chars, start + chunk_size)
-                canvas = np.broadcast_to(bg_crop[None, :, :], (end - start, h, cw)).copy()
-                if copy_w > 0:
-                    gs = bank[start:end, :, src_x0 : src_x0 + copy_w]
-                    if eval_spec.fg < eval_spec.bg:
-                        canvas[:, :, dst_x0 : dst_x0 + copy_w] = np.minimum(canvas[:, :, dst_x0 : dst_x0 + copy_w], gs)
-                    else:
-                        canvas[:, :, dst_x0 : dst_x0 + copy_w] = np.maximum(canvas[:, :, dst_x0 : dst_x0 + copy_w], gs)
-                hists, mins, maxs = build_block_distributions(canvas, local_spec, n_bins=n_bins)
-                ll = np.zeros(end - start, dtype=np.float32)
-                for ov in local_obs:
-                    ll += score_marginal_log_likelihood(ov, hists, mins, maxs, obs_sigma=obs_sigma, dither_bound=eval_spec.dither_bound)
-                scores[start:end] = ll
+            scores = _score_slot_window(ctx_img, norm_targets, bank, eval_spec, snap0, snap1, sx_f, cell_w, h, obs_sigma, n_bins)
             joint = scores.copy()
             if lm_weight > 0.0:
                 for idx_c, ch_c in enumerate(kept):
-                    joint[idx_c] += lm_weight * lm.unigram_logp(ch_c)
-                    if i > 0:
-                        joint[idx_c] += lm_weight * lm.bigram_logp(best_chars[i - 1], ch_c)
-                    if i + 1 < count:
-                        joint[idx_c] += lm_weight * lm.bigram_logp(ch_c, best_chars[i + 1])
-            joint_best_ch = kept[int(np.argmax(joint))]
+                    joint[idx_c] += lm_weight * (
+                        lm.unigram_logp(ch_c)
+                        + (lm.bigram_logp(best_chars[i - 1], ch_c) if i > 0 else 0.0)
+                        + (lm.bigram_logp(ch_c, best_chars[i + 1]) if i + 1 < count else 0.0)
+                    )
+            jb = kept[int(np.argmax(joint))]
             cur_idx = kept.index(best_chars[i]) if best_chars[i] in kept else -1
-            if _round == 0 and joint_best_ch != best_chars[i] and (cur_idx < 0 or float(joint.max()) > float(joint[cur_idx]) + 0.5):
-                best_chars[i] = joint_best_ch
+            if _round == 0 and jb != best_chars[i] and (cur_idx < 0 or float(joint.max()) > float(joint[cur_idx]) + 0.5):
+                best_chars[i] = jb
                 improved = True
             top_ch, tied_best, local_gap, is_unc, cred95, top_list = calibrate_ties(scores, kept, margin=margin, min_gap=min_gap, is_log_lik=True)
             disp = "□" if is_unc else best_chars[i]
@@ -346,30 +212,17 @@ def solve_stochastic_line(
     best_text = "".join(best_chars)
     if best_text not in beam_texts:
         beam_texts.append(best_text)
-        extra_ll = _score_full_lines_batch(
-            [best_text], obs_vecs, eval_spec, font_path, size, x, baseline, advance, w, h, backend, prefix, suffix, obs_sigma, n_bins=n_bins
-        )
+        extra_ll = _score_full_lines_batch([best_text], obs_vecs, eval_spec, font_path, size, x, baseline, advance, w, h, backend, prefix, suffix, obs_sigma, n_bins=n_bins)
         full_lls = np.concatenate([full_lls, extra_ll])
         joint_scores.append(float(extra_ll[0]) + (lm_weight * lm.score_sequence(best_text) if lm_weight > 0.0 else 0.0))
         best_ll = float(extra_ll[0])
-
-    best_clean = render_line(
-        prefix + best_text + suffix, font_path, size=size, width=w, height=h,
-        x=x - len(prefix) * advance, baseline=baseline, advance=advance, fg=eval_spec.fg, bg=eval_spec.bg, backend=backend,
-    )
-    det_ref = apply_forward(
-        best_clean,
-        DegradationSpec(kind="mean_srgb", block_x=eval_spec.block_x, block_y=eval_spec.block_y, offset_x=eval_spec.offset_x, offset_y=eval_spec.offset_y, fg=eval_spec.fg, bg=eval_spec.bg),
-    )
+    best_clean = render_line(prefix + best_text + suffix, font_path, size=size, width=w, height=h, x=px, baseline=baseline, advance=advance, fg=eval_spec.fg, bg=eval_spec.bg, backend=backend)
+    det_ref = apply_forward(best_clean, DegradationSpec(kind="mean_srgb", block_x=eval_spec.block_x, block_y=eval_spec.block_y, offset_x=eval_spec.offset_x, offset_y=eval_spec.offset_y, fg=eval_spec.fg, bg=eval_spec.bg))
     metrics = score_residual(det_ref, norm_targets[0], spec=eval_spec)
     metrics.log_likelihood = round(best_ll, 4)
     ranked = sorted(
-        [
-            CandidateResult(text=beam_texts[k], score=round(joint_scores[k], 4), engine="unmosaic.stochastic", is_log_lik=True, note=f"ll={float(full_lls[k]):.2f}")
-            for k in range(len(beam_texts))
-        ],
-        key=lambda c: c.score,
-        reverse=True,
+        [CandidateResult(text=beam_texts[k], score=round(joint_scores[k], 4), engine="unmosaic.stochastic", is_log_lik=True, note=f"ll={float(full_lls[k]):.2f}") for k in range(len(beam_texts))],
+        key=lambda c: c.score, reverse=True,
     )
     return RegionResult(
         region_id=1, box=RegionBox(x=0, y=0, w=w, h=h), spec=eval_spec, engine="unmosaic.stochastic",
@@ -381,15 +234,12 @@ def solve_stochastic_line(
 
 
 def solve_proportional_box_hist(*args: Any, **kwargs: Any) -> tuple[RegionResult, dict[str, Any]]:
-    """Backward-compatible wrapper delegating to unmosaic.lattice.solve_proportional_lattice (Rust MODEL_GMM_EXACT)."""
     return solve_proportional_lattice(*args, **kwargs)
 
 
 def solve_proportional_line(*args: Any, **kwargs: Any) -> tuple[RegionResult, dict[str, Any]]:
-    """Backward-compatible entry point delegating to unmosaic.lattice.solve_proportional_lattice."""
     return solve_proportional_lattice(*args, **kwargs)
 
 
 def solve_cjk_point_line(*args: Any, **kwargs: Any) -> tuple[RegionResult, dict[str, Any]]:
-    """Backward-compatible entry point delegating to unmosaic.lattice.solve_cjk_or_mixed_lattice."""
     return solve_cjk_or_mixed_lattice(*args, **kwargs)

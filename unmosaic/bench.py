@@ -90,9 +90,8 @@ def run_benchmark(quick: bool = False, out_path: Path | None = None) -> dict[str
         q2_img = UNPIXEL_DIR / "testdata" / "blur" / "blur_go_s2.png"
         q2_truth = "go"
         q2_up = _safe_unpixel_acc(q2_img, q2_truth, redaction="blur", charset="go abcde")
-        # Route through unpixel adapter via unmosaic (verified blur path)
-        q2_um_res = run_unpixel(q2_img, redaction="blur", charset="go abcde", timeout=25.0)
-        q2_um = _char_acc(str(q2_um_res.get("best_guess", "")), q2_truth)
+        q2_um_res = solve([q2_img], lang="en", mode="blur", charset="go abcde")
+        q2_um = _char_acc(q2_um_res.regions[0].best_text if q2_um_res.regions else "", q2_truth)
         quadrants["Q2_en_blur"] = {
             "unpixel": {"supported": True, "exact_char_acc": round(q2_up, 4)},
             "mosaic-lens": {"supported": False, "exact_char_acc": 0.0},

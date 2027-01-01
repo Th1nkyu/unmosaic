@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from functools import lru_cache
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -178,6 +179,7 @@ _FONT_HINTS: dict[str, tuple[str, ...]] = {
     "courier": ("cour.ttf",),
     "lucida console": ("lucon.ttf",),
     "arial": ("arial.ttf",),
+    "liberation": ("LiberationSans-Regular.ttf",),
     "segoe ui variable": ("SegUIVar.ttf",),
     "segoe ui": ("segoeui.ttf",),
     "sf pro": ("SFNS.ttf",),
@@ -204,23 +206,30 @@ def _font_search_dirs() -> tuple[Path, ...]:
     return tuple(d for d in dirs if d and d.is_dir())
 
 
+@lru_cache(maxsize=512)
+def _resolve_path(raw: str) -> Path:
+    return Path(raw).resolve()
+
+
 def _find_by_hint(hint: str) -> Path | None:
     key = hint.strip().lower()
     if not key:
         return None
-    dirs = _font_search_dirs()
+    dirs = _font_search_dirs() + (UNPIXEL_DIR / "fonts" / "embed",)
     for hint_key, filenames in _FONT_HINTS.items():
         if hint_key in key:
             for fn in filenames:
                 for d in dirs:
                     cand = d / fn
                     if cand.is_file():
-                        return cand.resolve()
+                        return _resolve_path(str(cand))
     for d in dirs:
+        if not d.is_dir():
+            continue
         for cand in sorted(d.iterdir()):
             if cand.is_file() and cand.suffix.lower() in (".ttf", ".otf", ".ttc"):
                 if key in cand.stem.lower():
-                    return cand.resolve()
+                    return _resolve_path(str(cand))
     return None
 
 
@@ -228,7 +237,7 @@ def _font_covers_charset(fp: Path, charset: str) -> bool:
     chars = "".join(dict.fromkeys(ch for ch in charset if not ch.isspace()))
     if not chars:
         return True
-    rp = fp.resolve()
+    rp = _resolve_path(str(fp))
     key = (rp, chars)
     cached = _FONT_COVER_CACHE.get(key)
     if cached is not None:
@@ -252,7 +261,7 @@ def list_proportional_fonts(charset: str = "") -> list[Path]:
     def _add(p: Path) -> None:
         if not p.is_file() or p.suffix.lower() not in (".ttf", ".otf", ".ttc"):
             return
-        rp = p.resolve()
+        rp = _resolve_path(str(p))
         if rp in seen:
             return
         if charset and not _font_covers_charset(rp, charset):
@@ -260,6 +269,7 @@ def list_proportional_fonts(charset: str = "") -> list[Path]:
         seen.add(rp)
         cands.append(rp)
 
+    _add(UNPIXEL_DIR / "fonts" / "embed" / "LiberationSans-Regular.ttf")
     if LOCAL_FONTS_DIR.is_dir():
         for fp in sorted(LOCAL_FONTS_DIR.iterdir()):
             _add(fp)

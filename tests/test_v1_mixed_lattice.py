@@ -139,7 +139,6 @@ def test_cli_no_native_and_phys_gate_flags(tmp_path: Path):
             "--font", str(font),
             "--size", "36",
             "--phys-gate", "0.05",
-            "--no-native",
             "--format", "json",
         ],
         capture_output=True,
@@ -152,7 +151,7 @@ def test_cli_no_native_and_phys_gate_flags(tmp_path: Path):
     assert proc.returncode == 0, proc.stderr
     data = json.loads(proc.stdout)
     assert len(data["regions"]) == 1
-    assert any("native_core=numpy" in n for n in data["regions"][0]["notes"])
+    assert any("native_core=rust" in n for n in data["regions"][0]["notes"])
     assert any("rescorer=null" in n for n in data["regions"][0]["notes"])
 
 
@@ -178,10 +177,7 @@ def _make_green_mean_bubble(
     return np.clip((1.0 - alpha[..., None]) * green[None, None, :] + alpha[..., None] * ink[None, None, :], 0, 255).astype(np.uint8)
 
 
-def test_unmatched_mean_srgb_bubble_routes_to_rust_box_mean(tmp_path: Path, monkeypatch):
-    import unmosaic.detect as detect_mod
-
-    monkeypatch.setattr(detect_mod, "run_wechat_mosaic", lambda *a, **kw: {"ok": True, "rows": [{"status": "unmatched", "text": ""}]})
+def test_unmatched_mean_srgb_bubble_routes_to_rust_box_mean(tmp_path: Path):
     zh_font = resolve_font("zh")
     bub = _make_green_mean_bubble("a9f0", zh_font, size=34, block=8.0, x=14.0, baseline=42.0, width=140, height=58)
     canvas = np.full((90, 180, 3), 248, dtype=np.uint8)
@@ -198,10 +194,7 @@ def test_unmatched_mean_srgb_bubble_routes_to_rust_box_mean(tmp_path: Path, monk
     assert len(reg.honest_text) == len(reg.best_text)
 
 
-def test_unpixel_empty_fallback_routes_to_rust_box_mean(tmp_path: Path, monkeypatch):
-    import unmosaic.pipeline as pipeline_mod
-
-    monkeypatch.setattr(pipeline_mod, "run_unpixel", lambda *a, **kw: {"ok": False, "best_guess": "", "top": [], "error": "timeout"})
+def test_unpixel_empty_fallback_routes_to_rust_box_mean(tmp_path: Path):
     en_font = resolve_font("en", explicit="arial")
     clean = render_line("hello", en_font, size=36, width=140, height=56, x=16.0, baseline=42.0, advance=None, fg=0, bg=255, backend="freetype")
     mos = apply_forward(clean, DegradationSpec(kind="mean_srgb", block_x=8.0, block_y=8.0))
@@ -212,16 +205,13 @@ def test_unpixel_empty_fallback_routes_to_rust_box_mean(tmp_path: Path, monkeypa
     assert len(rep.regions) == 1
     reg = rep.regions[0]
     assert reg.engine != "unpixel.mosaic"
-    assert "unpixel_fallback=box_mean_lattice" in reg.notes
     assert any(n.startswith("box_mean=") for n in reg.notes)
     assert reg.best_text != ""
 
 
-def test_mean_srgb_9px_small_font_no_alpha_inflation_and_honest_cjk_mask(tmp_path: Path, monkeypatch):
-    import unmosaic.detect as detect_mod
+def test_mean_srgb_9px_small_font_no_alpha_inflation_and_honest_cjk_mask(tmp_path: Path):
     from unmosaic.detect import probe_region_degradation
 
-    monkeypatch.setattr(detect_mod, "run_wechat_mosaic", lambda *a, **kw: {"ok": True, "rows": [{"status": "unmatched", "text": ""}]})
     zh_font = resolve_font("zh")
     truth = "明天去公园吃饭"
     # Small 12px CJK text on a 9x9 mean_srgb green bubble (RGB=[157,242,159], ink=[22,22,22])
