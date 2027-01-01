@@ -51,6 +51,8 @@ class LocalNGramRescorer:
         if not text:
             return 0.0
         lm, use_en = self._lm, lang in ("en", "ascii", "mixed", "auto") and bool(self._lm._en_word_rank)
+        if lang == "zh" and all(ord(ch) > 127 for ch in text):
+            return lm.zh_context_score(text)
         score, prev_cjk, prev_en = 0.0, "", ""
         tokens = list(_TOKEN_RUN_RE.finditer(text))
         for ti, m in enumerate(tokens):

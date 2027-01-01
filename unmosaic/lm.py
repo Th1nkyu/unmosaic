@@ -178,6 +178,20 @@ class LanguageModel:
             return val * 0.25 if val is not None else (2.0 if pair in _ZH_COMMON_BIGRAMS else 0.0)
         return self._en_bigrams.get(pair.lower(), -0.8)
 
+    def zh_association(self, pair: str) -> float:
+        """Prefer specific collocations over pairs explained by common characters alone."""
+        weight = self._zh_bigrams.get(pair)
+        if weight is None:
+            return 2.0 if pair in _ZH_COMMON_BIGRAMS else 0.0
+        # The table stores quantized log frequencies, not conditional probabilities.
+        # Discount the two log marginals, with a cap for rare or unseen glyphs.
+        marginal = sum(max(-10.0, self.unigram_logp(ch)) for ch in pair)
+        return min(5.0, max(0.15, 0.72 * weight - 0.82 * (marginal + 16.0) - 1.6))
+
+    def zh_context_score(self, text: str) -> float:
+        return (0.45 * sum(self.unigram_logp(ch) for ch in text)
+                + sum(self.zh_association(text[i - 1:i + 1]) for i in range(1, len(text))))
+
     def trigram_logp(self, p2: str, p1: str, curr: str) -> float:
         return 0.0 if (ord(p2) > 127 or ord(p1) > 127 or ord(curr) > 127) else self._en_trigrams.get((p2 + p1 + curr).lower(), 0.0)
 

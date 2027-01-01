@@ -41,7 +41,7 @@ English and CJK lines share [MeanSearch](../unmosaic/mean_fit.py). Its duplicate
 
 ### Local refinement and sparse point sampling
 
-English rechecks both horizontal neighbors of a promising word path once, using the fitted gain and translation. Repeated screenings at different phases may reuse the same local seed window. Prefix and suffix constraints still apply to each proposed spelling.
+English rechecks both horizontal neighbors of a promising word path using the fitted gain and translation. If the winner changes above the noise floor it receives one final check. Repeated screenings at different phases may reuse the same local seed window. Prefix and suffix constraints still apply to each proposed spelling.
 
 When a CJK advance changes by delta, the mean displacement of the glyph origins is delta times (count − 1) / 2. The second search includes this translated window and the original one. The solver retains up to four font and size configurations and two additional origins on the same observation grid. Two close font candidates can each repeat the fit on the original glyph bank. A stalled fit may try one half-pixel translation on each axis. Acceptance uses the full observation error throughout.
 
@@ -50,6 +50,20 @@ For sparse lines, one more coarse hypothesis can compete if it uses fewer charac
 For FreeType box means with both pitches at most 12 pixels, the raw prefix cache stores unsigned bytes on a shared canvas. Each request restores its own origin, crop and scale before averaging. Evaluating just the sampled rows uses the same interpolation order and boundary conditions as a full sprite transform.
 
 For exact Chinese point samples with at most 3.5 grid steps per advance, the solver can test nearby integer tracking adjustments of up to three pixels. It keeps a new geometry only when its squared error drops by more than 25%. The grouped Rust search retains origins equal to the running best so input order resolves ties across threads. The final matrix evaluates every character. Multiple characters can yield identical samples even at zero residual. See [calibration regressions](../tests/test_calibration_refinement.py).
+
+### Continuous blur, batched scoring and credible sets
+
+The expected ink kernel for a uniform displacement with radius r is a normalized square of width 2r+1. Each axis adds variance r(r+1)/3. Each sliding mean adds the same variance again. The decoder uses the convolved one-dimensional weights, including any additional smoothing applied to jittered observations. The explicit forward model replicates image edges for the sliding mean. Glyph banks use zero ink outside their canvas. Their linear superposition is most accurate away from clipped borders. The fixed-advance decoder verifies complete candidates against the original frames and reports their mean squared residual on that scale.
+
+A spectral zero identifies a possible box width. When the variance disagrees with two passes, the detector checks the log-power shape against the squared frequency response of the box. A pronounced side lobe alone cannot establish the number of passes. With no convincing match the reported Gaussian width is an approximation. For glass verification, the per-pixel likelihood is averaged over all uniformly displaced source coordinates with clamped edges. A noise floor of one intensity unit allows for 8-bit rounding.
+
+The final text determines the neighboring glyphs in every CJK slot audit. Reuse the projected sprites after contrast fitting and sequence reranking. For jointly aligned glass frames, use the number of original frames in the sentence evidence and reduce the slot noise by the square root of the number averaged. This assumes independent offsets. Duplicate copies of one frame add no information.
+
+Rust mode 0 accumulates glyphs in float32, clips combined ink once, and sums the squared residuals of every frame in float64. Mode 1 accumulates nine shifted predictions in float64. A weighted fit updates a single gain and displacement for the whole sentence. The rank criterion compares eigenvalues of the normal matrix at 1e-10, corresponding to a singular value threshold of 1e-5. The optional ABI v1 extensions keep the NumPy reference available for older DLLs. Shared-column scores can be reused exactly for any histories ending in the same glyph.
+
+The sparse Chinese point decoder uses forward and backward minimum costs for shortlisting. Each transition bonus enters the final Viterbi objective once. The frequency prior still seeds geometry fitting. Candidate comparisons retain the original physical residual. Returned default credible sets include ties at the probability boundary, regardless of the shorter display preview. The confidence mask is a model diagnostic. A large set can have high coverage while conveying little information.
+
+See [operator regressions](../tests/test_blur_and_line_batch.py) for numerical parity, independent sliding windows, two-pass detection, both scripts and explicit blur parameters.
 
 ## Details (Proof Sketches & Counterexamples)
 

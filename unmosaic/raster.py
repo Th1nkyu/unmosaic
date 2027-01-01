@@ -92,14 +92,16 @@ def _sprite_canvas(size: float, bh: int, bw: int, blur_pad: int) -> tuple[int, i
     return height, width, round(height * 0.72), pad
 
 
-def render_sprite_bank(font_path: Path | str, size: float, charset: str, *, no_hint: bool = False, backend: str = "freetype", params: RenderParams | None = None, box_mean: tuple[int, int] | None = None, blur_sigma: float = 0.0, compute_grad2: bool = False) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, int, int, int, int]:
+def render_sprite_bank(font_path: Path | str, size: float, charset: str, *, no_hint: bool = False, backend: str = "freetype", params: RenderParams | None = None, box_mean: tuple[int, int] | None = None, blur_sigma: float = 0.0, blur_kernel: np.ndarray | None = None, compute_grad2: bool = False) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, int, int, int, int]:
     fp = Path(font_path); rp_str = str(_resolve_path(str(fp)))
     p, sz_f, blur_s = params or RenderParams(), float(size), max(0.0, float(blur_sigma))
-    key = (rp_str, round(sz_f, 3), hashlib.blake2b(charset.encode("utf-8"), digest_size=12).digest(), bool(no_hint), backend, p, box_mean, round(blur_s, 3), bool(compute_grad2))
+    key = (rp_str, round(sz_f, 3), hashlib.blake2b(charset.encode("utf-8"), digest_size=12).digest(), bool(no_hint), backend, p, box_mean, round(blur_s, 3), None if blur_kernel is None else blur_kernel.tobytes(), bool(compute_grad2))
     if key in _SPRITE_BANK_CACHE:
         _SPRITE_BANK_CACHE.move_to_end(key); return _SPRITE_BANK_CACHE[key]
     bm_h, bm_w = (max(1, int(box_mean[0])), max(1, int(box_mean[1]))) if box_mean is not None else (0, 0)
     bpad = max(4, math.ceil(3.0 * blur_s) + 2) if blur_s > 1e-4 else 0
+    if blur_kernel is not None:
+        bpad = max(bpad, len(blur_kernel) // 2 + 2)
     crop_shape = _sprite_canvas(sz_f, bm_h, bm_w, bpad)
     n = len(charset)
     # FreeType pixels depend on the glyph origin, not on the averaging grid.
@@ -169,7 +171,7 @@ def render_sprite_bank(font_path: Path | str, size: float, charset: str, *, no_h
                     _blit(sprites[idx], buf if share_raw else _U8_F32[buf], int(round(x_pad + g.bitmap_left)), int(round(base_y - g.bitmap_top)))
         else:
             raise ValueError(f"Unknown raster backend: {backend!r}")
-        if n > 0 and (cached_raw is None or len(charset) > len(cached_raw[0])):
+        if n > 0 and not (bpad and n > 128) and (cached_raw is None or len(charset) > len(cached_raw[0])):
             _RAW_PREFIX_CACHE[raw_key] = (charset, sprites if share_raw else sprites.copy(), advances.copy())
             _RAW_PREFIX_CACHE.move_to_end(raw_key)
             while len(_RAW_PREFIX_CACHE) > 128:
@@ -181,9 +183,10 @@ def render_sprite_bank(font_path: Path | str, size: float, charset: str, *, no_h
     if abs(float(p.gamma) - 1.0) > 1e-6:
         sprites = np.power(np.clip(sprites, 0.0, 1.0), max(0.1, float(p.gamma))).astype(np.float32)
     grad2: np.ndarray | None = None
-    if blur_s > 1e-4:
-        from unmosaic.kernel import separable_gaussian_blur
-        sprites = separable_gaussian_blur(sprites, blur_s, blur_s, bg=0.0).astype(np.float32)
+    if (blur_s > 1e-4 or blur_kernel is not None) and n > 0:
+        from unmosaic.kernel import gaussian_kernel_1d
+        from unmosaic.native import blur_bank
+        sprites = blur_bank(sprites, gaussian_kernel_1d(blur_s) if blur_kernel is None else blur_kernel)
         if compute_grad2 and n > 0:
             from unmosaic.native import prep_sprites
             sprites, grad2 = prep_sprites(sprites, 1, 1, compute_grad2=True)
@@ -193,6 +196,10 @@ def render_sprite_bank(font_path: Path | str, size: float, charset: str, *, no_h
     elif compute_grad2:
         grad2 = np.zeros_like(sprites, dtype=np.float32)
     res = (sprites, advances, grad2, h_g, w_g, base_y, x_pad)
+    # A full CJK blur bank can exceed 100 MB, and continuous sigma estimates
+    # rarely repeat. Retain the small calibration banks only.
+    if bpad and n > 128:
+        return res
     _SPRITE_BANK_CACHE[key] = res
     while len(_SPRITE_BANK_CACHE) > 160:
         _SPRITE_BANK_CACHE.popitem(last=False)

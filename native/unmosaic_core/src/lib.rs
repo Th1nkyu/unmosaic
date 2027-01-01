@@ -1,4 +1,6 @@
 //! Zero-dependency Rust native acceleration core for unmosaic (ABI v1).
+mod blur;
+mod line;
 use std::collections::HashMap;
 use std::f32::consts::PI;
 use std::panic::{catch_unwind, AssertUnwindSafe};

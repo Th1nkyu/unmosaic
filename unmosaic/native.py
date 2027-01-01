@@ -29,6 +29,16 @@ def _bind(lib: ctypes.CDLL) -> None:
         "unmosaic_dp_trie_batch_score": [_FP, _I, _I, _I, _IP, _IP, _FP, _FP, _FP, _I, _I, _I, _I, _I, _IP, _IP, _I, _I, _I, _F, _F, _I, _I, _IP, _IP, _IP, _FP, _FP, _I, _I, _I, _F, _I, _I, _I, _FP],
         "unmosaic_dp_trie_variable_width": [_FP, _I, _I, _I, _IP, _IP, _FP, _FP, _FP, _I, _I, _I, _I, _I, _I, _I, _I, _I, _F, _F, _I, _I, _IP, _I, _IP, _I, _IP, _IP, _IP, _FP, _FP, _I, _I, _I, _F, _I, _I, _I, _I, _IP, _IP, _FP, _FP, _IP],
     }
+    # Additive ABI v1 feature. Old builds retain the NumPy reference path.
+    if hasattr(lib, "unmosaic_line_batch"):
+        specs["unmosaic_line_batch"] = [
+            _FP, _I, _I, _I, _IP, _IP, _FP, _I, _I, _I, _FP, _IP, _I, _IP, _I, _I,
+            ctypes.POINTER(ctypes.c_double),
+        ]
+    if hasattr(lib, "unmosaic_overlap_scores"):
+        specs["unmosaic_overlap_scores"] = [_FP, _FP, _FP, _I, _I, _I, _I, _I, _FP]
+    if hasattr(lib, "unmosaic_blur_bank"):
+        specs["unmosaic_blur_bank"] = [_FP, _I, _I, _I, _FP, _I, _FP]
     for name, args in specs.items():
         fn = getattr(lib, name)
         fn.argtypes, fn.restype = args, _I
@@ -79,6 +89,63 @@ def _f32(a: np.ndarray | None) -> np.ndarray | None: return None if a is None el
 def _i32(a: Any) -> np.ndarray | None: return None if a is None else np.ascontiguousarray(a, dtype=np.int32)
 def _pf(a: np.ndarray | None) -> Any: return None if (a is None or a.size == 0) else a.ctypes.data_as(_FP)
 def _pi(a: np.ndarray | None) -> Any: return None if (a is None or a.size == 0) else a.ctypes.data_as(_IP)
+
+
+def line_batch(obs: np.ndarray, sequences: list[list[int]], sprites: np.ndarray, advances: np.ndarray,
+               xs: np.ndarray, ys: np.ndarray, *, fit: bool) -> np.ndarray | None:
+    """Return gain, dx, dy, SSE and robust loss per path. None for pre-extension DLLs."""
+    fn = getattr(_require_lib(), "unmosaic_line_batch", None)
+    if fn is None:
+        return None
+    a, sp, adv, xr, yr = _f32(obs), _f32(sprites), _f32(advances), _i32(xs), _i32(ys)
+    if (a.ndim != 3 or sp.ndim != 3 or not a.size or not sp.size or adv.shape != (len(sp),)
+            or xr.shape != (a.shape[2],) or yr.shape != (a.shape[1],)):
+        raise ValueError("Invalid line batch dimensions")
+    lengths = [len(ids) for ids in sequences]
+    offsets = np.cumsum([0, *lengths], dtype=np.int32)
+    packed = np.asarray([i for seq in sequences for i in seq], dtype=np.int32)
+    if packed.ndim != 1 or packed.size != int(offsets[-1]) or np.any((packed < 0) | (packed >= len(sp))):
+        raise ValueError("Invalid glyph IDs")
+    out = np.empty((len(sequences), 5), dtype=np.float64)
+    if not packed.size:
+        return None
+    rc = fn(_pf(a), *a.shape, _pi(xr), _pi(yr), _pf(sp), *sp.shape, _pf(adv), _pi(packed),
+            packed.size, _pi(offsets), len(sequences), int(fit), out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)))
+    if rc:
+        raise RuntimeError(f"unmosaic_line_batch failed with rc={rc}")
+    return out
+
+
+def overlap_scores(left: np.ndarray, right: np.ndarray, target: np.ndarray) -> np.ndarray:
+    """Score the Cartesian product of two glyph lists on shared sample columns."""
+    a, b, obs = _f32(left), _f32(right), _f32(target)
+    if (a.ndim != 3 or b.ndim != 3 or obs.ndim != 3 or not a.size or not b.size or not obs.size
+            or a.shape[1:] != b.shape[1:] or a.shape[1:] != obs.shape[1:]):
+        raise ValueError("Expected (glyphs or frames, columns, rows) with matching spatial dimensions")
+    out = np.zeros((len(a), len(b)), dtype=np.float32)
+    fn = getattr(_require_lib(), "unmosaic_overlap_scores", None)
+    if fn is None:
+        for k in range(obs.shape[1]):
+            pred = np.clip(a[:, None, k] + b[None, :, k], 0., 1.)
+            out += np.sum((pred[:, :, None] - obs[:, k]) ** 2, axis=(2, 3))
+    elif fn(_pf(a), _pf(b), _pf(obs), len(a), len(b), *obs.shape, _pf(out)):
+        raise RuntimeError("unmosaic_overlap_scores failed")
+    return out
+
+
+def blur_bank(sprites: np.ndarray, kernel: np.ndarray) -> np.ndarray:
+    """Filter independent glyph alpha planes with zero ink beyond their edges."""
+    sp, weights = _f32(sprites), _f32(kernel)
+    if sp.ndim != 3 or not sp.size or weights.ndim != 1 or weights.size % 2 != 1:
+        raise ValueError("Expected a glyph bank and an odd-length kernel")
+    fn = getattr(_require_lib(), "unmosaic_blur_bank", None)
+    if fn is None:
+        from unmosaic.kernel import separable_filter
+        return separable_filter(sp, weights, weights, bg=0.0)
+    out = np.empty_like(sp)
+    if fn(_pf(sp), *sp.shape, _pf(weights), weights.size, _pf(out)):
+        raise RuntimeError("unmosaic_blur_bank failed")
+    return out
 
 
 def prep_sprites(sprites: np.ndarray, bh: int = 1, bw: int = 1, *, compute_grad2: bool = False) -> tuple[np.ndarray, np.ndarray | None]:

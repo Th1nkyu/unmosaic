@@ -1,18 +1,23 @@
-"""Nyquist-subsampled pairwise-Markov CJK Gaussian blur decoder via Rust core."""
+"""Calibrate and decode continuous blur with overlapping fixed-advance glyphs."""
 
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
 
-from unmosaic.kernel import calibrate_ties, score_residual, separable_gaussian_blur, to_luma
-from unmosaic.lattice import _decode_cjk_box_mean_final
-from unmosaic.lm import LanguageModel
+from unmosaic.kernel import blur_expectation, prepare_blur, score_residual, to_luma
+from unmosaic.lattice import (
+    _cjk_point_fonts, _cjk_priors, _decode_cjk_box_mean_final, _load_top_cjk_chars,
+    _merge_cjk_slot_and_seq_positions,
+)
+from unmosaic.mean_fit import MeanFit
+from unmosaic.rescorer import SentenceRescorer, build_rescorer, rescore_with_physical_gate
 from unmosaic.native import MODEL_EXACT, cjk_slot_batch
 from unmosaic.raster import get_alphabet, get_variants, render_line, render_sprite_bank
-from unmosaic.schema import CandidateResult, DegradationSpec, PositionInfo, RegionBox, RegionResult
+from unmosaic.schema import CandidateResult, DegradationSpec, RegionBox, RegionResult
 
 
 def estimate_blur_params(
@@ -44,6 +49,67 @@ def estimate_blur_params(
     return est_size, est_sigma, est_count, max(0.0, float(x0) + est_sigma), float(y0 + (y1 - y0) * 0.78), est_adv, fg, bg
 
 
+def _layout_scores(obs, xs, ys, bank, adv, positions, count, support):
+    sp, _, _, _, _, by, xp = bank
+    x, base = np.asarray(positions, dtype=np.int32).T
+    costs, _, _ = cjk_slot_batch(
+        obs, xs, ys, sp, by, xp, adv, -x, base, np.full(len(x), count, dtype=np.int32),
+        model=MODEL_EXACT, box_mean_w=support, k_slot=24)
+    i = int(np.argmin(costs))
+    return float(costs[i]), *positions[i]
+
+
+def _find_layout(arr, obs, xs, ys, fonts, kernel, sigma, chars, size, count, x, baseline, advance, backend, bg):
+    """Search a reduced alphabet before allocating a full bank for the best layout."""
+    ink = np.abs(arr - bg)
+    yy, xx = np.where(ink > max(8., 0.22 * float(np.percentile(ink, 99.5))))
+    if not len(xx):
+        raise ValueError("No visible ink for CJK blur calibration")
+    width, height = int(np.ptp(xx)) + 1, int(np.ptp(yy)) + 1
+    est = max(10, round((height - 1.6 * sigma) / 0.93))
+    sizes = [size] if size is not None else range(max(9, est - 4), min(96, est + 4) + 1)
+    common = set(chars)
+    sample = "".join(ch for ch in _load_top_cjk_chars(1500) if ch in common)[:320]
+    if len(sample) < 32:
+        sample = chars[:320]
+    layouts = []
+    for fp in fonts:
+        for sz in sizes:
+            adv = float(advance or sz)
+            n = int(count or max(1, round((width - 1.5 * sigma) / adv)))
+            # Anchor at the middle of the visible ink so errors in the
+            # estimated advance do not accumulate toward the right edge.
+            x0 = round((int(xx.min()) + int(xx.max()) + 1 - (n - 1) * adv - sz) * 0.5)
+            y0 = round((int(yy.min()) + int(yy.max()) + 1) * 0.5 + 0.37 * sz)
+            offsets = [round(x)] if x is not None else range(x0 - 4, x0 + 5, 2)
+            bases = [round(baseline)] if baseline is not None else range(y0 - 4, y0 + 5, 2)
+            positions = [(a, b) for a in offsets for b in bases]
+            if len(positions) == len(fonts) == len(sizes) == 1:
+                return fp, sz, n, adv, *positions[0]
+            bank = render_sprite_bank(fp, sz, sample, backend=backend, blur_kernel=kernel)
+            cost, a, b = _layout_scores(obs, xs, ys, bank, adv, positions, n, len(kernel))
+            layouts.append((cost, fp, sz, n, adv, a, b))
+    if not layouts:
+        raise ValueError("No CJK blur layout fits the image")
+    layouts.sort(key=lambda t: t[0])
+    if len(layouts) == 1:
+        return layouts[0][1:]
+    # The small alphabet may not contain the actual characters. Recheck
+    # close layouts with more glyphs and one-pixel offsets before committing.
+    shortlist = "".join(ch for ch in _load_top_cjk_chars(1500) if ch in common) or chars[:1500]
+    best = layouts[0]
+    for i, (cost, fp, sz, n, adv, a, b) in enumerate(layouts[:3]):
+        if cost > 1.5 * layouts[0][0] + 0.001:
+            break
+        bank = render_sprite_bank(fp, sz, shortlist, backend=backend, blur_kernel=kernel)
+        positions = [(a + dx, b + dy) for dx in ((-1, 0, 1) if x is None else (0,))
+                     for dy in ((-1, 0, 1) if baseline is None else (0,))]
+        score, px, py = _layout_scores(obs, xs, ys, bank, adv, positions, n, len(kernel))
+        if not i or score < best[0]:
+            best = score, fp, sz, n, adv, px, py
+    return best[1:]
+
+
 def solve_cjk_blur_line(
     target: np.ndarray, *, font_path: Path, size: int | None = None, sigma: float | None = None,
     count: int | None = None, x: float | None = None, baseline: float | None = None,
@@ -51,78 +117,104 @@ def solve_cjk_blur_line(
     alphabet_name: str = "common", extra_chars: str = "", lm_weight: float = 0.15,
     prefix: str = "", suffix: str = "", beam_width: int = 16, top_k: int = 32,
     margin: float = 0.0, min_gap: float = 0.5, backend: str = "freetype",
+    spec: DegradationSpec | None = None, frames: list[np.ndarray] | None = None,
+    search_fonts: bool = False, font_paths: list[Path] | None = None,
+    phys_gate: float | None = None, rescorer: SentenceRescorer | None = None,
 ) -> RegionResult:
-    """Decode a single-line CJK Gaussian-blurred image with Nyquist-subsampled pairwise-Markov DP."""
-    arr = to_luma(target)
-    h, w = arr.shape
-    p_size, p_sigma, p_count, p_x, p_base, p_adv, p_fg, p_bg = estimate_blur_params(arr, font_path=font_path, size=size, sigma=sigma, count=count)
-    use_size = int(size) if size is not None else p_size
-    use_sigma = float(sigma) if sigma is not None else p_sigma
-    use_count = int(count) if count is not None else p_count
-    use_x = float(x) if x is not None else p_x
-    use_base = float(baseline) if baseline is not None else p_base
-    use_adv = float(advance) if advance is not None else p_adv
-    use_fg = int(fg) if fg is not None else p_fg
-    use_bg = int(bg) if bg is not None else p_bg
-    spec = DegradationSpec(kind="gaussian_blur", sigma_x=use_sigma, sigma_y=use_sigma, fg=use_fg, bg=use_bg)
+    """Jointly decode overlapping glyphs and verify candidates on the original pixels."""
+    raw = [to_luma(frame) for frame in frames] if frames else [to_luma(target)]
+    h, w = raw[0].shape
+    if spec is None:
+        from unmosaic.detect import probe_region_degradation
+        detected = probe_region_degradation(raw[0])
+        est_sigma = sigma if sigma is not None else detected.sigma_x or 2.5
+        spec = DegradationSpec(kind="gaussian_blur", sigma_x=est_sigma, sigma_y=est_sigma,
+                               fg=detected.fg if fg is None else fg, bg=detected.bg if bg is None else bg)
+    filtered, kernel, effective = prepare_blur(raw, spec)
     chars = "".join(dict.fromkeys(extra_chars)) if alphabet_name == "custom" else get_alphabet(alphabet_name, extra=extra_chars)
     if not chars:
         raise ValueError("No renderable characters in alphabet")
-    lm = LanguageModel(lang="zh")
-    uni = np.array([lm.unigram_logp(ch) for ch in chars], dtype=np.float32)
-    c_to_i = {ch: idx for idx, ch in enumerate(chars)}
-    bg_idx = {(c_to_i[p[0]], c_to_i[p[1]]): float(v) * 0.25 for p, v in lm._zh_bigrams.items() if len(p) == 2 and p[0] in c_to_i and p[1] in c_to_i}
-
-    step = max(2, min(4, int(round(use_sigma * 1.4))))
-    contrast = max(1.0, abs(float(use_bg - use_fg)))
-    alpha_full = (float(use_bg) - arr) / contrast if use_fg < use_bg else (arr - float(use_bg)) / contrast
-    xs_rel, ys_rel = np.arange(0, w, step, dtype=np.int32), np.arange(0, h, step, dtype=np.int32)
-    obs_sub = np.clip(alpha_full, 0.0, 1.0)[np.ix_(ys_rel, xs_rel)].astype(np.float32)[None]
-    n_sub = max(1, int(obs_sub[0].size))
-    sp, _adv_a, g2, _hg, _wg, by_g, xp_g = render_sprite_bank(font_path, float(use_size), chars, no_hint=False, backend=backend, blur_sigma=use_sigma)
-    bm_w = max(4, int(round(use_sigma * 3.0)))
-    sx0, br = -int(round(use_x)), int(round(use_base))
+    step = max(2, min(4, round(effective)))
+    xs, ys = np.arange(0, w, step, dtype=np.int32), np.arange(0, h, step, dtype=np.int32)
+    contrast = float(spec.bg - spec.fg) or 1.
+    obs = np.clip((spec.bg - np.stack(filtered)[:, ::step, ::step]) / contrast, 0, 1)
+    fonts = font_paths or (list(dict.fromkeys([font_path, *_cjk_point_fonts(None)])) if search_fonts else [font_path])
+    fp, sz, n, adv, x0, br = _find_layout(
+        np.mean(filtered, axis=0), obs, xs, ys, fonts, kernel, effective, chars, size, count,
+        x, baseline, advance, backend, spec.bg)
+    bank = render_sprite_bank(fp, sz, chars, backend=backend, blur_kernel=kernel)
+    sp, _, _, _, _, by, xp = bank
     if x is None or baseline is None:
-        ds_l = (-4, -2, 0, 2, 4) if x is None else (0,)
-        db_l = (-4, -2, 0, 2, 4) if baseline is None else (0,)
-        j_sx = [sx0 + ds for ds in ds_l for _ in db_l]
-        j_br = [br + db for _ in ds_l for db in db_l]
-        tots, _, _ = cjk_slot_batch(
-            obs_sub, xs_rel, ys_rel, sp, by_g, xp_g, use_adv,
-            np.array(j_sx, dtype=np.int32), np.array(j_br, dtype=np.int32), np.full(len(j_sx), use_count, dtype=np.int32),
-            grad2=g2, model=MODEL_EXACT, pert_r=0, sigma_obs=0.04, sigma_pos=0.0, pen_n=0.0, box_mean_w=bm_w, k_slot=32,
-        )
-        bi = int(np.argmin(tots))
-        sx0, br = j_sx[bi], j_br[bi]
-        use_x, use_base = float(-sx0), float(br)
+        positions = [(x0 + dx, br + dy) for dx in (range(-2, 3) if x is None else (0,))
+                     for dy in (range(-2, 3) if baseline is None else (0,))]
+        _, x0, br = _layout_scores(obs, xs, ys, bank, adv, positions, n, len(kernel))
+    _, uni, pairs = _cjk_priors(chars)
+    language = "en" if chars.isascii() else "zh"
 
-    v_cands, phys_only_text, _unc, slot_costs = _decode_cjk_box_mean_final(
-        obs_sub, xs_rel, ys_rel, sp, g2, by_g, xp_g, use_adv, sx0, br, use_count, chars, uni, bg_idx,
-        model=MODEL_EXACT, sigma_obs=0.04, sigma_pos=0.0, eff_lm_w=float(lm_weight) * 2.0 * (0.005 ** 2),
-        uni_bias=0.5, box_mean_w=bm_w, k_slot=80, top_k=max(8, int(top_k), int(beam_width)),
-    )
-    beam_texts = [s for _, s in v_cands]
-    if phys_only_text and phys_only_text not in beam_texts:
-        beam_texts.append(phys_only_text)
-    px = use_x - len(prefix) * use_adv
-    clean_batch = np.stack([render_line(prefix + s + suffix, font_path, size=use_size, width=w, height=h, x=px, baseline=use_base, advance=use_adv, fg=use_fg, bg=use_bg, backend=backend) for s in beam_texts], axis=0)
-    blur_batch = separable_gaussian_blur(clean_batch, use_sigma, use_sigma, bg=float(use_bg))
-    rmses = np.sqrt(np.mean((blur_batch - arr[None, :, :]) ** 2, axis=(1, 2)))
-    joint_objs = [float(rmses[k]) - (lm_weight * lm.score_sequence(beam_texts[k]) / max(1, use_count) if lm_weight > 0.0 else 0.0) for k in range(len(beam_texts))]
-    best_idx = int(np.argmin(joint_objs))
-    best_text, best_pred = beam_texts[best_idx], blur_batch[best_idx]
-    positions: list[PositionInfo] = []
-    honest_chars: list[str] = []
-    for i in range(use_count):
-        sc_rmse = np.sqrt(np.maximum(0.0, slot_costs[i]) / n_sub) * contrast
-        phys_ch, tied_best, local_gap, is_unc, cred95, top_list = calibrate_ties(sc_rmse, chars, margin=margin, min_gap=min_gap, is_log_lik=False)
-        disp = "□" if is_unc else best_text[i]
-        honest_chars.append(disp)
-        positions.append(PositionInfo(index=i, best_char=best_text[i], phys_char=phys_ch, display_char=disp, tied_best=tied_best, local_gap=round(local_gap, 4), is_uncertain=is_unc, credible_set_95=cred95, top=top_list))
-    ranked = sorted([CandidateResult(text=beam_texts[k], score=round(float(rmses[k]), 4), engine="unmosaic.cjk_blur", note=f"obj={joint_objs[k]:.4f}") for k in range(len(beam_texts))], key=lambda c: c.score)
+    def decode(gain):
+        paths, physical, _, audit_slots = _decode_cjk_box_mean_final(
+            obs, xs, ys, sp, None, by, xp, adv, -x0, br, n, chars, uni, pairs,
+            model=MODEL_EXACT, sigma_obs=0.04, sigma_pos=0.0, eff_lm_w=lm_weight * 2 * 0.005 ** 2,
+            uni_bias=0.5, box_mean_w=len(kernel), k_slot=80, top_k=max(8, top_k, beam_width),
+            fit=MeanFit(gain) if gain != 1 else None)
+        return list(dict.fromkeys([s for _, s in paths] + [physical])), audit_slots
+
+    def render(text):
+        return render_line(prefix + text + suffix, fp, size=sz, width=w, height=h,
+                           x=x0 - len(prefix) * adv, baseline=br, advance=adv,
+                           fg=spec.fg, bg=spec.bg, backend=backend)
+
+    texts, audit_slots = decode(1.)
+    # An ink estimate from the darkest blurred pixel is biased by stroke
+    # width. Regress one contrast across the entire provisional sentence.
+    target_ink = spec.bg - np.mean(raw, axis=0)
+    initial = spec.bg - blur_expectation(render(texts[0]), spec)
+    gain = float(np.clip(np.sum(target_ink * initial) / max(1., float(np.sum(initial ** 2))), 0.75, 1.0))
+    if gain < 0.97 and fg is None:
+        alternatives, audit_slots = decode(gain)
+        texts = list(dict.fromkeys(texts + alternatives))
+        spec = replace(spec, fg=int(round(spec.bg - contrast * gain)))
+        contrast = float(spec.bg - spec.fg)
+    predictions = blur_expectation(np.stack([render(s) for s in texts]), spec)
+    # Average per-frame SSE. Never compare a candidate against one random draw.
+    losses = sum(np.mean((predictions - frame) ** 2, axis=(1, 2), dtype=np.float64) for frame in raw) / len(raw)
+    physical = texts[int(losses.argmin())]
+    sigma_obs = max(0.008, math.sqrt(float(losses.min())) / abs(contrast))
+    # The gate compares mean squared errors. Count independent samples at
+    # the search resolution, including the frames averaged for glass.
+    n_effective = len(raw) * len(xs) * len(ys)
+    inputs = [dict(text=s, phys_cost=float(losses[i]) * n_effective / contrast ** 2,
+                   alpha_rmse=math.sqrt(float(losses[i])) / abs(contrast)) for i, s in enumerate(texts)]
+    notes = [f"font={fp.name}", f"size={sz}", f"x={x0}", f"baseline={br}", f"effective_sigma={effective:.3f}",
+             f"sub={step}", f"alphabet={len(chars)}", f"frames={len(raw)}"]
+    ranked, _, _ = rescore_with_physical_gate(
+        inputs, model=MODEL_EXACT, n_active_blocks=n_effective, lm_weight=lm_weight,
+        rescorer=rescorer or build_rescorer(lm_weight=lm_weight), lang=language, notes=notes,
+        phys_gate=0.005 if phys_gate is None else phys_gate, posterior_sigma=sigma_obs)
+    best = ranked[0]["text"]
+    pred = predictions[texts.index(best)]
+    slots = audit_slots(best)
+    # Filtered glass uses one mean frame. Scale its noise accordingly.
+    slot_sigma = sigma_obs * math.sqrt(len(filtered) / len(raw))
+    positions, honest = _merge_cjk_slot_and_seq_positions(
+        best, physical, ranked, slots, chars, MODEL_EXACT, sigma_obs, posterior_sigma=slot_sigma)
+    if margin > 0 or min_gap > 0:
+        for pos, costs in zip(positions, slots):
+            first, second = np.sort(costs)[:2] if len(costs) > 1 else (0., math.inf)
+            gap = (math.sqrt(second) - math.sqrt(first)) * abs(contrast) / math.sqrt(obs.size)
+            if gap <= max(margin, min_gap):
+                pos.is_uncertain, pos.display_char = True, "□"
+        honest = "".join(p.display_char for p in positions)
+    engine = "unmosaic.fixed_blur" if language == "en" else "unmosaic.cjk_blur"
+    candidates = [CandidateResult(text=c["text"], score=round(c["alpha_rmse"] * abs(contrast), 4),
+                                  engine=engine) for c in ranked[:8]]
+    metrics = score_residual(np.broadcast_to(pred, (len(raw), h, w)), np.stack(raw))
+    fit_pred = prepare_blur([pred], spec)[0][0] if spec.kind == "frosted_glass" else pred
+    search_rmse = float(np.sqrt(np.mean((np.mean(filtered, axis=0) - fit_pred) ** 2)))
     return RegionResult(
-        region_id=1, box=RegionBox(x=0, y=0, w=w, h=h), spec=spec, engine="unmosaic.cjk_blur",
-        best_text=best_text, phys_only_text=phys_only_text, honest_text="".join(honest_chars),
-        metrics=score_residual(best_pred, arr), positions=positions, candidates=ranked[:8],
-        variants=get_variants(best_text), notes=[f"size={use_size}", f"sigma={use_sigma:.2f}", f"sub={step}", f"alphabet={len(chars)}"],
+        region_id=1, box=RegionBox(x=0, y=0, w=w, h=h), spec=spec, engine=engine, best_text=best,
+        phys_only_text=physical, honest_text=honest, metrics=metrics, positions=positions,
+        candidates=candidates, variants=get_variants(best), notes=notes,
+        raw_engine_meta={"search_rmse": search_rmse, "font_path": str(fp), "size": sz, "x": x0, "baseline": br,
+                         "advance": adv, "n_chars": n},
     )

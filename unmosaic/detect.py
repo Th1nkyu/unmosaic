@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -80,6 +81,104 @@ def _block_flatness(arr: np.ndarray, bx: float, by: float, ox: float, oy: float,
     return float(flat) / max(1, total), bg_std, m_arr
 
 
+def _double_box_radius(power: np.ndarray, width: int, floor: float, sigma: float) -> int:
+    """Look for a sliding mean's first spectral zero followed by a side lobe.
+
+    Two passes leave a measurable secondary lobe. After many passes the
+    lobe is usually lost in noise, so keep the effective Gaussian estimate.
+    """
+    fx = np.fft.rfftfreq(width)
+    fy = np.abs(np.fft.fftfreq(len(power)))
+    for radius in range(1, 7):
+        pitch = 2 * radius + 1
+        # A spectral zero locates the window. Estimate the pass count
+        # independently from its variance and the roll-off around the zero.
+        passes = sigma ** 2 / (radius * (radius + 1) / 3)
+        if width < 10 * pitch or not 0.70 < math.sqrt(passes / 2) < 1.35:
+            continue
+        profile = power[fy * pitch < 0.54].mean(axis=0)
+        def band(lo, hi):
+            values = profile[(fx * pitch >= lo) & (fx * pitch < hi)]
+            return float(values.mean()) if values.size else 0.0
+        low, valley, side = band(0.66, 0.80), band(0.94, 1.06), band(1.28, 1.58)
+        if (low > max(25., 20 * floor) and valley < max(1., 3 * floor)
+                and side > max(2.5, 6 * floor, 5 * valley)):
+            if 1.5 <= passes <= 2.5:
+                return radius
+            # Glyphs bias the variance estimate. Regress log power against
+            # the box response, allowing a power-law envelope for the ink.
+            # Omit the noise floor and the singularity at the first zero.
+            f = fx * pitch
+            valid = ((f > 0.35) & (f < 1.65) & (np.abs(f - 1) > 0.035)
+                     & (profile > max(1., 3 * floor)))
+            x = f[valid]
+            if np.count_nonzero(x < 1) < 3 or np.count_nonzero(x > 1) < 2:
+                continue
+            response = np.log((np.sinc(x) / np.sinc(x / pitch)) ** 2)
+            design = np.column_stack((np.ones_like(x), np.log(x), response))
+            order = np.linalg.lstsq(design, np.log(profile[valid] - floor), rcond=None)[0][-1]
+            if 1.5 <= order <= 2.5:
+                return radius
+    return 0
+
+
+def _blur_profile(arr: np.ndarray, fallback: float) -> tuple[float, int, int]:
+    """Estimate the effective Gaussian width from radial power after removing white noise."""
+    h, w = arr.shape
+    if min(h, w) < 12 or max(h, w) < 32:
+        return fallback, 0, 0
+    # Limit FFT memory on full-screen probes. Use the patch with the most ink.
+    if h > 512 or w > 1024:
+        y, x = np.unravel_index(np.argmax(np.abs(arr - np.median(arr))), arr.shape)
+        y, x = max(0, min(h - 512, y - 256)), max(0, min(w - 1024, x - 512))
+        arr = arr[y:y + 512, x:x + 1024]
+        h, w = arr.shape
+    power = np.abs(np.fft.rfft2(arr - np.median(arr))) ** 2 / arr.size
+    q = (np.fft.rfftfreq(w) ** 2 + np.fft.fftfreq(h)[:, None] ** 2) * (2 * np.pi) ** 2
+    floor = float(np.median(power[q > 8])) / math.log(2)
+    # In frequency space, log power falls as -sigma^2 * angular_frequency^2.
+    step = 0.1 if fallback >= 2.0 else 0.2
+    bands = np.minimum((q / step).astype(np.int32), 12).ravel()
+    energy = np.bincount(bands, weights=power.ravel(), minlength=13) / np.maximum(1, np.bincount(bands, minlength=13))
+    # Under strong blur the signal can end within the first two bands.
+    # Quantization then creates small high-frequency peaks which flatten
+    # the estimated slope. Resolve the low frequencies more finely and
+    # stop at the first sustained noise floor.
+    if floor < 6. and energy[1] > 100 * floor and energy[3] < max(4., 8. * floor):
+        fine = np.minimum((q / 0.05).astype(np.int32), 13).ravel()
+        spectrum = np.bincount(fine, weights=power.ravel(), minlength=14) / np.maximum(
+            1, np.bincount(fine, minlength=14))
+        strong = np.flatnonzero(spectrum[1:13] > max(2., 10 * floor)) + 1
+        if len(strong) >= 3:
+            strong = strong[:9]
+            slope = np.polyfit(strong * 0.05, np.log(spectrum[strong] - floor), 1)[0]
+            # At low frequencies the glyph envelope contributes additional
+            # attenuation. Use the estimate only on a clearly steep roll-off.
+            if slope < -22.:
+                return round(min(9., 0.80 * math.sqrt(-slope)), 2), 0, 0
+    selected = np.flatnonzero(energy[1:12] > max(1e-4, 3 * floor))[:5] + 1
+    if selected.size < 2:
+        selected = np.flatnonzero(energy[1:12] > floor + 1e-5)[:3] + 1
+    if selected.size < 2:
+        return fallback, 0, 0
+    slope = np.polyfit(selected * step, np.log(energy[selected] - floor), 1)[0]
+    # Compensate for the intrinsic bandwidth of the unblurred strokes.
+    sigma = round(float(np.clip(math.sqrt(max(0., -slope)) * 0.90, 0.7, 7.0)), 2)
+    def structure(step: int) -> float:
+        return float(np.mean((arr[:, step:] - arr[:, :-step]) ** 2)
+                     + np.mean((arr[step:] - arr[:-step]) ** 2))
+    ratio = structure(1) / max(1e-5, structure(3))
+    # Spatially independent scatter destroys short-range correlation but
+    # retains the overall stroke envelope. Flat background noise alone does not.
+    border = np.concatenate((arr[0], arr[-1]))
+    noise = float(np.median(np.abs(border - np.median(border)))) * 1.4826
+    radius = 0
+    if ratio > 0.29 and floor > max(6., 3 * noise ** 2):
+        radius = 1 if ratio < 0.49 else (2 if ratio < 0.70 else 3)
+    box = 0 if radius else _double_box_radius(power, w, floor, sigma)
+    return sigma, radius, box
+
+
 def probe_region_degradation(crop: np.ndarray) -> DegradationSpec:
     arr = to_luma(crop)
     h, w = arr.shape
@@ -145,7 +244,13 @@ def probe_region_degradation(crop: np.ndarray) -> DegradationSpec:
     if tv_ratio >= 0.52 and flat_s < 0.60:
         return DegradationSpec(kind="pixel_scatter", block_x=8.0, block_y=8.0, scatter_radius=3, fg=fg, bg=bg)
     est_s = round(float(np.clip(contrast / (math.sqrt(2.0 * math.pi) * max(1.0, float(max(gx.max() if gx.size else 1.0, gy.max() if gy.size else 1.0)))), 0.8, 6.0)) * 2.0) / 2.0
-    return DegradationSpec(kind="gaussian_blur", sigma_x=est_s, sigma_y=est_s, fg=fg, bg=bg)
+    effective, scatter, box = _blur_profile(arr, est_s)
+    if box:
+        return DegradationSpec(kind="box_blur", box_radius=box, box_passes=2, fg=fg, bg=bg)
+    if scatter:
+        sigma = round(math.sqrt(max(0.5, effective ** 2 - scatter * (scatter + 1) / 3)), 2)
+        return DegradationSpec(kind="frosted_glass", sigma_x=sigma, sigma_y=sigma, scatter_radius=scatter, fg=fg, bg=bg)
+    return DegradationSpec(kind="gaussian_blur", sigma_x=effective, sigma_y=effective, fg=fg, bg=bg)
 
 
 def find_bubble_interior(rgb: np.ndarray) -> RegionBox | None:
@@ -218,7 +323,9 @@ def split_text_lines(luma_crop: np.ndarray, spec: DegradationSpec, origin_x: int
         if xs.size == 0:
             continue
         lx0, lx1, ly0, ly1 = max(0, int(xs[0]) - px), min(w, int(xs[-1]) + 1 + px), max(0, ry0 - py), min(h, ry1 + py)
-        out.append((RegionBox(x=origin_x + lx0, y=origin_y + ly0, w=lx1 - lx0, h=ly1 - ly0), DegradationSpec(kind=spec.kind, block_x=spec.block_x, block_y=spec.block_y, offset_x=round((float(spec.offset_x) - float(lx0)) % float(spec.block_x), 4), offset_y=round((float(spec.offset_y) - float(ly0)) % float(spec.block_y), 4), sample_dx=spec.sample_dx, sample_dy=spec.sample_dy, sigma_x=spec.sigma_x, sigma_y=spec.sigma_y, jitter_radius=spec.jitter_radius, scatter_radius=spec.scatter_radius, noise_std=spec.noise_std, dither_bound=spec.dither_bound, scale_x=spec.scale_x, scale_y=spec.scale_y, resize_interp=spec.resize_interp, colorspace=spec.colorspace, fg=spec.fg, bg=spec.bg)))
+        local = replace(spec, offset_x=round((spec.offset_x - lx0) % spec.block_x, 4),
+                        offset_y=round((spec.offset_y - ly0) % spec.block_y, 4))
+        out.append((RegionBox(x=origin_x + lx0, y=origin_y + ly0, w=lx1 - lx0, h=ly1 - ly0), local))
     return out or [(RegionBox(x=origin_x, y=origin_y, w=w, h=h), spec)]
 
 
@@ -236,7 +343,7 @@ def detect_regions(image_path: Path, *, rect: tuple[int, int, int, int] | None =
     img, (h, w) = to_luma(rgb), rgb.shape[:2]
     def _mk(crop: np.ndarray) -> tuple[DegradationSpec, bool]:
         sp = probe_region_degradation(crop)
-        if mode_override not in ("auto", "mosaic"):
+        if mode_override not in ("auto", "mosaic", "red"):
             sp.kind = "gaussian_blur" if mode_override == "blur" else mode_override
         return sp, _is_wechat_green_bubble(crop)
     if rect is not None:

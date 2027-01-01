@@ -9,6 +9,8 @@ from typing import Any, Callable, NamedTuple
 
 import numpy as np
 
+from unmosaic.native import line_batch
+
 
 @dataclass(frozen=True)
 class MeanFit:
@@ -71,6 +73,17 @@ def _line_samples(
 
 
 def fit_mean_line(
+    obs: np.ndarray, ids: list[int], sprites: np.ndarray, advances: np.ndarray,
+    xs: np.ndarray, ys: np.ndarray,
+) -> tuple[MeanFit, float, float]:
+    result = line_batch(obs, [ids], sprites, advances, xs, ys, fit=True)
+    if result is None:
+        return _fit_reference(obs, ids, sprites, advances, xs, ys)
+    gain, dx, dy, sse, robust = result[0].tolist()
+    return MeanFit(gain, dx, dy), sse, robust
+
+
+def _fit_reference(
     obs: np.ndarray, ids: list[int], sprites: np.ndarray, advances: np.ndarray,
     xs: np.ndarray, ys: np.ndarray,
 ) -> tuple[MeanFit, float, float]:
@@ -156,25 +169,39 @@ class MeanSearch:
 
     def consider(self, cfg: dict[str, Any], bank: SpriteBank, sx: int, br: int, ids: list[int],
                  penalty: Callable[[str], float], *, advance: float | None = None, length_cost: float = 0.0) -> None:
-        font = str(cfg["font_path"])
-        grid = cfg["native_grid"]
-        key = (font, cfg["size"], cfg["no_hint"], id(grid), sx, br, tuple(ids))
-        if key in self.seen:
+        self.consider_batch(cfg, bank, sx, br, [ids], penalty, advance=advance, length_cost=length_cost)
+
+    def consider_batch(self, cfg: dict[str, Any], bank: SpriteBank, sx: int, br: int, sequences: list[list[int]],
+                       penalty: Callable[[str], float], *, advance: float | None = None, length_cost: float = 0.0) -> None:
+        font, grid = str(cfg["font_path"]), cfg["native_grid"]
+        fresh = []
+        for ids in sequences:
+            key = (font, cfg["size"], cfg["no_hint"], id(grid), sx, br, advance, tuple(ids))
+            if key not in self.seen:
+                self.seen.add(key)
+                fresh.append(ids)
+        if not fresh:
             return
-        self.seen.add(key)
         sp, adv, _, _, _, by, xp = bank
         if advance is not None:
             adv = np.full_like(adv, advance)
-        fit, sse, robust = fit_mean_line(self.obs, ids, sp, adv, grid.xs_rel + xp + sx, grid.ys_rel + by - br)
-        if sse + length_cost >= self.cutoff:
-            return
-        text = "".join(self.charset[i] for i in ids)
-        cost = robust + penalty(text) + length_cost
-        if font not in self.by_font or cost < self.by_font[font].cost:
-            proposal = MeanCandidate(cfg, bank, fit, sx, br, sse, text, cost)
-            self.by_font[font] = proposal
-            if self.best is None or cost < self.best.cost:
-                self.best = proposal
+        xs, ys = grid.xs_rel + xp + sx, grid.ys_rel + by - br
+        result = line_batch(self.obs, fresh, sp, adv, xs, ys, fit=True)
+        for i, ids in enumerate(fresh):
+            if result is None:
+                fit, sse, robust = _fit_reference(self.obs, ids, sp, adv, xs, ys)
+            else:
+                gain, dx, dy, sse, robust = result[i].tolist()
+                fit = MeanFit(gain, dx, dy)
+            if sse + length_cost >= self.cutoff:
+                continue
+            text = "".join(self.charset[j] for j in ids)
+            cost = robust + penalty(text) + length_cost
+            if font not in self.by_font or cost < self.by_font[font].cost:
+                proposal = MeanCandidate(cfg, bank, fit, sx, br, sse, text, cost)
+                self.by_font[font] = proposal
+                if self.best is None or cost < self.best.cost:
+                    self.best = proposal
 
     def at_noise_floor(self) -> bool:
         return self.best is not None and self.best.sse <= self.stop_sse

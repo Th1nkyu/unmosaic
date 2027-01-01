@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw
 
-from unmosaic.schema import DegradationSpec, ResidualMetrics, SlotCandidate
+from unmosaic.schema import BLUR_KINDS, DegradationSpec, ResidualMetrics, SlotCandidate
 
 _INTERP_MAP = {"nearest": Image.Resampling.NEAREST, "bilinear": Image.Resampling.BILINEAR, "bicubic": Image.Resampling.BICUBIC, "area": Image.Resampling.BOX}
 
@@ -35,21 +35,105 @@ def gaussian_kernel_1d(sigma: float) -> np.ndarray:
 
 
 def separable_gaussian_blur(arr: np.ndarray, sigma_x: float, sigma_y: float, bg: float = 255.0) -> np.ndarray:
+    return separable_filter(arr, gaussian_kernel_1d(sigma_x), gaussian_kernel_1d(sigma_y), bg)
+
+
+def separable_filter(arr: np.ndarray, kx: np.ndarray, ky: np.ndarray, bg: float) -> np.ndarray:
     is_2d = arr.ndim == 2
     out = np.asarray(arr, dtype=np.float32)
     if is_2d:
         out = out[None, :, :]
     if out.ndim != 3:
         raise ValueError(f"Expected 2D or 3D array, got shape {arr.shape}")
-    if sigma_x > 0.0:
-        kx = gaussian_kernel_1d(sigma_x); rx = len(kx) // 2; w = out.shape[2]
+    if len(kx) > 1:
+        rx = len(kx) // 2; w = out.shape[2]
         px = np.pad(out, ((0, 0), (0, 0), (rx, rx)), mode="constant", constant_values=float(bg))
         out = sum(wt * px[:, :, i : i + w] for i, wt in enumerate(kx))
-    if sigma_y > 0.0:
-        ky = gaussian_kernel_1d(sigma_y); ry = len(ky) // 2; h = out.shape[1]
+    if len(ky) > 1:
+        ry = len(ky) // 2; h = out.shape[1]
         py = np.pad(out, ((0, 0), (ry, ry), (0, 0)), mode="constant", constant_values=float(bg))
         out = sum(wt * py[:, i : i + h, :] for i, wt in enumerate(ky))
     return out[0] if is_2d else out
+
+
+def prepare_blur(frames: list[np.ndarray], spec: DegradationSpec) -> tuple[list[np.ndarray], np.ndarray, float]:
+    """Observation and matching 1-D ink kernel for a continuous, isotropic blur."""
+    if not frames or any(frame.shape != frames[0].shape for frame in frames):
+        raise ValueError("Blur frames must be nonempty and have matching dimensions")
+    if spec.kind == "box_blur":
+        kernel = np.ones(1, dtype=np.float32)
+        radius, passes = spec.box_radius, spec.box_passes
+    else:
+        kernel = gaussian_kernel_1d(spec.sigma_x)
+        radius, passes = 0, 0
+        if spec.kind == "frosted_glass" and spec.scatter_radius:
+            # Each jittered pixel samples a uniform square around its center.
+            # Denoise after averaging frames and include that same filter in the PSF.
+            radius, passes = spec.scatter_radius, 1
+            smooth = min(1.5, 0.7 + 0.25 * radius)
+            kernel = np.convolve(kernel, gaussian_kernel_1d(smooth))
+            frames = [separable_gaussian_blur(np.mean(frames, axis=0), smooth, smooth, spec.bg)]
+    if passes:
+        box = np.full(2 * radius + 1, 1.0 / (2 * radius + 1), dtype=np.float32)
+        for _ in range(passes):
+            kernel = np.convolve(kernel, box)
+    axis = np.arange(kernel.size) - kernel.size // 2
+    return frames, kernel, math.sqrt(float(kernel @ (axis ** 2)))
+
+
+def repeated_box_blur(arr: np.ndarray, radius: int, passes: int) -> np.ndarray:
+    """Sliding square mean with replicated borders, independent of the mosaic grid."""
+    if radius < 1 or passes < 1 or arr.ndim not in (2, 3):
+        raise ValueError("Expected a 2D image or batch, positive radius and pass count")
+    out = np.asarray(arr, dtype=np.float32)
+    width = 2 * radius + 1
+    for _ in range(passes):
+        for axis in (-1, -2):
+            plane = np.moveaxis(out, axis, -1)
+            pad = [(0, 0)] * (plane.ndim - 1) + [(radius + 1, radius)]
+            sums = np.cumsum(np.pad(plane, pad, mode="edge"), axis=-1, dtype=np.float64)
+            out = np.moveaxis(((sums[..., width:] - sums[..., :-width]) / width).astype(np.float32), -1, axis)
+    return out
+
+
+def blur_expectation(arr: np.ndarray, spec: DegradationSpec, *, before_scatter: bool = False) -> np.ndarray:
+    """Mean image under the specified blur, including the uniform displacement distribution."""
+    linear = spec.colorspace == "linear"
+    src = _srgb_to_linear(arr) if linear else arr
+    bg = float(_srgb_to_linear(np.float32(spec.bg))) if linear else float(spec.bg)
+    if spec.kind == "box_blur":
+        out = repeated_box_blur(src, spec.box_radius, spec.box_passes)
+    else:
+        out = separable_gaussian_blur(src, spec.sigma_x, spec.sigma_y or spec.sigma_x, bg)
+    if linear:
+        out = _linear_to_srgb(out)
+    if spec.kind == "frosted_glass" and not before_scatter and spec.scatter_radius:
+        out = repeated_box_blur(out, spec.scatter_radius, 1)
+    return out
+
+
+def score_frosted_glass(batch: np.ndarray, observed: np.ndarray, spec: DegradationSpec) -> tuple[np.ndarray, np.ndarray]:
+    """Marginalize independent square offsets for each pixel of each proposed line.
+
+    The noise floor allows for quantization and rendering differences. Accumulate
+    in log space so a bad match cannot underflow. Only one offset is live at a time.
+    """
+    if spec.kind != "frosted_glass" or batch.ndim != 3 or observed.shape != batch.shape[1:]:
+        raise ValueError("Expected a frosted-glass batch and a matching luminance image")
+    smooth = blur_expectation(batch, spec, before_scatter=True)
+    r = spec.scatter_radius
+    h, w = observed.shape
+    padded = np.pad(smooth, ((0, 0), (r, r), (r, r)), mode="edge")
+    sigma = max(1., math.hypot(spec.noise_std, spec.dither_bound / math.sqrt(3)))
+    obs = np.asarray(observed, dtype=np.float64)
+    log_prob = np.full(smooth.shape, -np.inf, dtype=np.float64)
+    for y in range(2 * r + 1):
+        for x in range(2 * r + 1):
+            delta = (padded[:, y:y + h, x:x + w] - obs) / sigma
+            np.logaddexp(log_prob, -0.5 * delta ** 2, out=log_prob)
+    log_prob -= math.log((2 * r + 1) ** 2 * sigma * math.sqrt(2 * math.pi))
+    expected = repeated_box_blur(smooth, r, 1) if r else smooth
+    return log_prob.sum(axis=(1, 2)), expected
 
 
 def block_boxes(height: int, width: int, spec: DegradationSpec) -> list[tuple[int, int, int, int]]:
@@ -95,11 +179,12 @@ def apply_forward(img: np.ndarray, spec: DegradationSpec, rng: np.random.Generat
     arr = arr[None, :, :] if is_2d else np.asarray(arr, dtype=np.float32)
     n, h, w = arr.shape
     gen = rng if rng is not None else np.random.default_rng(0)
-    if spec.kind == "gaussian_blur":
-        sx, sy = max(0.0, spec.sigma_x), (spec.sigma_y if spec.sigma_y > 0.0 else max(0.0, spec.sigma_x))
-        out = _linear_to_srgb(separable_gaussian_blur(_srgb_to_linear(arr), sx, sy, bg=float(_srgb_to_linear(np.array([spec.bg], dtype=np.float32))[0]))) if spec.colorspace == "linear" else separable_gaussian_blur(arr, sx, sy, bg=float(spec.bg))
-    elif spec.kind == "pixel_scatter":
-        r = max(1, spec.scatter_radius)
+    if spec.kind in ("gaussian_blur", "box_blur"):
+        out = blur_expectation(arr, spec)
+    elif spec.kind in ("pixel_scatter", "frosted_glass"):
+        if spec.kind == "frosted_glass":
+            arr = blur_expectation(arr, spec, before_scatter=True)
+        r = max(1 if spec.kind == "pixel_scatter" else 0, spec.scatter_radius)
         out = arr[:, np.clip(np.arange(h)[:, None] + gen.integers(-r, r + 1, size=(h, w)), 0, h - 1), np.clip(np.arange(w)[None, :] + gen.integers(-r, r + 1, size=(h, w)), 0, w - 1)]
     else:
         boxes, out = block_boxes(h, w, spec), np.empty_like(arr, dtype=np.float32)
@@ -182,7 +267,9 @@ def build_block_distributions(batch: np.ndarray, spec: DegradationSpec, n_bins: 
                 means[:, oi] = ((integ[:, jy1, jx1] - integ[:, jy0, jx1] - integ[:, jy1, jx0] + integ[:, jy0, jx0]) / float((jy1 - jy0) * (jx1 - jx0))).astype(np.float32)
             mn_v[:, k], mx_v[:, k], hists[:, k] = means.min(axis=1), means.max(axis=1), _soft_hist_from_samples(means, n_bins)
         return hists, mn_v, mx_v
-    if spec.kind == "pixel_scatter":
+    if spec.kind == "frosted_glass":
+        arr = blur_expectation(arr, spec, before_scatter=True)
+    if spec.kind in ("pixel_scatter", "frosted_glass"):
         r, integ = max(1, spec.scatter_radius), _integral_2d(arr)
         yy0, yy1, xx0, xx1 = np.maximum(0, np.arange(h) - r), np.minimum(h, np.arange(h) + r + 1), np.maximum(0, np.arange(w) - r), np.minimum(w, np.arange(w) + r + 1)
         nbr = ((integ[:, yy1[:, None], xx1[None, :]] - integ[:, yy0[:, None], xx1[None, :]] - integ[:, yy1[:, None], xx0[None, :]] + integ[:, yy0[:, None], xx0[None, :]]) / (((yy1 - yy0)[:, None] * (xx1 - xx0)[None, :]).astype(np.float64))[None]).astype(np.float32)
@@ -235,25 +322,27 @@ def score_residual(pred: np.ndarray, target: np.ndarray, mask: np.ndarray | None
         p = np.asarray(Image.fromarray(np.clip(p, 0.0, 255.0).astype(np.uint8), mode="L").resize((t.shape[1], t.shape[0]), Image.Resampling.BILINEAR), dtype=np.float32)
     diff = p - t
     sel = (diff[np.asarray(mask, dtype=bool)] if np.any(mask) else diff.ravel()) if mask is not None else diff.ravel()
-    berrs = [round(float(np.sqrt(np.mean(diff[y0:y1, x0:x1] ** 2))), 4) for y0, y1, x0, x1 in block_boxes(t.shape[0], t.shape[1], spec)] if (spec is not None and spec.kind != "gaussian_blur") else []
+    berrs = [round(float(np.sqrt(np.mean(diff[y0:y1, x0:x1] ** 2))), 4) for y0, y1, x0, x1 in block_boxes(t.shape[0], t.shape[1], spec)] if (spec is not None and spec.kind not in BLUR_KINDS) else []
     return ResidualMetrics(rmse=float(np.sqrt(np.mean(sel * sel))), mae=float(np.mean(np.abs(sel))), max_err=float(np.max(np.abs(sel))), block_errors=berrs)
 
 
-def calibrate_ties(scores: np.ndarray, chars: list[str], *, margin: float = 0.0, min_gap: float = 0.5, is_log_lik: bool = False, top_n: int = 12, max_credible: int = 24) -> tuple[str, int, float, bool, list[str], list[SlotCandidate]]:
+def calibrate_ties(scores: np.ndarray, chars: list[str], *, margin: float = 0.0, min_gap: float = 0.5, is_log_lik: bool = False, top_n: int = 12, max_credible: int | None = None) -> tuple[str, int, float, bool, list[str], list[SlotCandidate]]:
     s = np.asarray(scores, dtype=np.float64)
     if s.size == 0 or len(chars) != s.size:
         raise ValueError("scores and chars must be non-empty and equal length")
+    limit = s.size if max_credible is None else max(1, int(max_credible))
     if is_log_lik:
-        order = np.argsort(-s)
+        order = np.argsort(-s, kind="stable")
         best, second = float(s[order[0]]), float(s[order[1]]) if s.size > 1 else float(s[order[0]]) - 100.0
         probs = np.exp(np.clip(s[order] - best, -80.0, 0.0)); probs /= np.sum(probs)
-        k_cred = max(1, min(int(np.searchsorted(np.cumsum(probs), 0.95) + 1), max_credible, s.size))
+        cutoff = min(s.size - 1, int(np.searchsorted(np.cumsum(probs), 0.95)))
+        k_cred = int(np.count_nonzero(probs >= probs[cutoff]))
         tied = int(np.count_nonzero(s >= best - max(float(margin), 1e-4)))
-        return chars[int(order[0])], tied, float(best - second), (k_cred > 1 or float(probs[0]) < 0.80), [chars[i] for i in order[:k_cred]], [SlotCandidate(char=chars[int(order[i])], score=float(s[order[i]]), prob=float(probs[i])) for i in range(min(top_n, s.size))]
+        return chars[int(order[0])], tied, float(best - second), (k_cred > 1 or float(probs[0]) < 0.80), [chars[i] for i in order[:min(k_cred, limit)]], [SlotCandidate(char=chars[int(order[i])], score=float(s[order[i]]), prob=float(probs[i])) for i in range(min(top_n, s.size))]
     order = np.argsort(s)
     best, second = float(s[order[0]]), float(s[order[1]]) if s.size > 1 else float(s[order[0]]) + 100.0
     tied = int(np.count_nonzero(s <= best + max(float(margin), 0.05 * best, 1e-6)))
-    return chars[int(order[0])], tied, float(second - best), (tied > 1 or (second - best) < float(min_gap)), [chars[int(i)] for i in order[: min(tied, max_credible)]], [SlotCandidate(char=chars[int(order[i])], score=float(s[order[i]])) for i in range(min(top_n, s.size))]
+    return chars[int(order[0])], tied, float(second - best), (tied > 1 or (second - best) < float(min_gap)), [chars[int(i)] for i in order[: min(tied, limit)]], [SlotCandidate(char=chars[int(order[i])], score=float(s[order[i]])) for i in range(min(top_n, s.size))]
 
 
 def render_diff_image(target: np.ndarray, candidates: list[tuple[str, np.ndarray, float]], out_path: Path) -> Path:

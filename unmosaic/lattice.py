@@ -11,17 +11,17 @@ from typing import Any, Callable, NamedTuple
 import numpy as np
 
 from unmosaic.grid import NativeGrid, extract_active_alpha_grids, fit_native_grid, resolve_grid_phase
-from unmosaic.kernel import build_block_distributions, default_psf_sigmas, score_marginal_log_likelihood, to_luma
-from unmosaic.lm import LanguageModel, build_en_word_trie, en_word_nll
+from unmosaic.kernel import prepare_blur, build_block_distributions, default_psf_sigmas, score_marginal_log_likelihood, to_luma
+from unmosaic.lm import LanguageModel, _ZH_COMMON_BIGRAMS, build_en_word_trie, en_word_nll
 from unmosaic.mean_fit import MeanFit, MeanSearch, SpriteBank
 from unmosaic.native import (
     INF_COST, MODEL_CONTINUOUS_PSF, MODEL_EXACT, MODEL_GMM_EXACT,
-    cjk_slot_batch, dp_batch_score, dp_trie_batch_score, dp_trie_variable_width, dp_variable_width, has_native_core, prep_sprites,
+    cjk_slot_batch, dp_batch_score, dp_trie_batch_score, dp_trie_variable_width, dp_variable_width, has_native_core, line_batch, overlap_scores, prep_sprites,
 )
 from unmosaic.paths import FONTS_DIR, LOCAL_FONTS_DIR, WECHAT_MOSAIC_DIR, _resolve_path, list_proportional_fonts, resolve_font
 from unmosaic.raster import RenderParams, directwrite_family_exact, get_alphabet, get_variants, render_sprite_bank
 from unmosaic.rescorer import NullRescorer, SentenceRescorer, build_rescorer, rescore_with_physical_gate
-from unmosaic.schema import CandidateResult, DegradationSpec, PositionInfo, RegionBox, RegionResult, ResidualMetrics, SlotCandidate
+from unmosaic.schema import BLUR_KINDS, CandidateResult, DegradationSpec, PositionInfo, RegionBox, RegionResult, ResidualMetrics, SlotCandidate
 
 _MIXED_ASCII = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ +-:.,!?"
 _CJK_PUNCT = "，。！？、：；"
@@ -97,8 +97,9 @@ def _probs_and_cred(costs: np.ndarray, temp: float = 1.0) -> tuple[np.ndarray, n
     c = np.asarray(costs, dtype=np.float64)
     probs = np.exp(-np.clip((c - float(c.min())) / max(1e-12, float(temp)), 0.0, 80.0))
     probs /= max(1e-12, float(np.sum(probs)))
-    order = np.argsort(-probs)
-    return probs, order, max(1, int(np.searchsorted(np.cumsum(probs[order]), 0.95) + 1))
+    order = np.argsort(-probs, kind="stable")
+    cutoff = min(len(order) - 1, int(np.searchsorted(np.cumsum(probs[order]), 0.95)))
+    return probs, order, int(np.count_nonzero(probs >= probs[order[cutoff]]))
 
 
 def _rescore_stochastic_canvas_exact(
@@ -173,9 +174,39 @@ def _polish_stochastic_canvas_exact(
     return resc
 
 
-def _extract_blur_alpha_grid(norm_targets: list[np.ndarray], spec: DegradationSpec) -> tuple[NativeGrid, list[np.ndarray], np.ndarray, np.ndarray]:
+def _blur_layouts(font: Path, charset: str, obs: np.ndarray, ys: np.ndarray,
+                  kernel: np.ndarray, sigma: float, sizes: list[int], bases: list[int]):
+    """Shortlist font sizes and baselines by vertical ink profiles, before any word search."""
+    # The horizontal integral is invariant to glyph order. Include an
+    # x-height-only profile for lines with few ascenders or descenders.
+    templates = ["etaoinshrdlucmfwypvbgkjqxz", "eaoinsrucmwxz", "thelandbikf"]
+    groups = ["".join(ch for ch in s if ch in charset) for s in templates]
+    groups = [s for s in groups if s] or [charset.replace(" ", "")[:40] or charset]
+    sample = "".join(dict.fromkeys("".join(groups)))
+    weights = np.array([[group.count(ch) / len(group) for ch in sample] for group in groups], dtype=np.float32)
+    target = obs.mean(axis=1)
+    normalizer = max(1e-9, float(target @ target))
+    base = np.asarray(bases)
+    layouts = []
+    for sz in sizes:
+        sp, _, _, hg, _, by, _ = render_sprite_bank(font, sz, sample, blur_kernel=kernel, blur_sigma=sigma)
+        # Sum first to avoid instantiating a 3-D array of glyph copies per baseline.
+        profiles = weights @ sp.sum(axis=2)
+        rows = by + ys[None, :] - base[:, None]
+        profiles = profiles[:, rows.clip(0, hg - 1)] * ((rows >= 0) & (rows < hg))
+        similarity = (profiles @ target) ** 2 / np.maximum(1e-12, (profiles ** 2).sum(axis=2) * normalizer)
+        quality = similarity.max(axis=0)
+        idx = int(quality.argmax())
+        layouts.append((float(quality[idx]), sz, int(base[idx])))
+    ranked = sorted(layouts, reverse=True)
+    # The advance of one hinted font can change at a size where its
+    # vertical projection barely changes. Keep a contiguous size window.
+    return [item for item in ranked if abs(item[1] - ranked[0][1]) <= 3]
+
+
+def _extract_blur_alpha_grid(norm_targets: list[np.ndarray], spec: DegradationSpec, effective_sigma: float | None = None) -> tuple[NativeGrid, list[np.ndarray], np.ndarray, np.ndarray]:
     h, w = norm_targets[0].shape[:2]
-    sig = max(0.5, float(spec.sigma_x))
+    sig = max(0.5, effective_sigma or float(spec.sigma_x))
     step = max(2, min(4, int(round(sig * 1.4))))
     fg_v, bg_v = float(spec.fg), float(spec.bg)
     contrast = max(1.0, abs(bg_v - fg_v))
@@ -564,7 +595,7 @@ def _compute_positions_0lm(pool: list[tuple[float, float, str]], model: int, n_p
             is_u = len(alts) > 1
             disp = "□" if is_u else ch
             honest_chars.append(disp)
-            positions.append(PositionInfo(index=i, best_char=ch, phys_char=ch, display_char=disp, tied_best=max(1, len(alts)), local_gap=round(float(gap), 4), is_uncertain=is_u, credible_set_95=alts[:16]))
+            positions.append(PositionInfo(index=i, best_char=ch, phys_char=ch, display_char=disp, tied_best=max(1, len(alts)), local_gap=round(float(gap), 4), is_uncertain=is_u, credible_set_95=alts))
     else:
         nlls = np.array([p[1] for p in pool], dtype=np.float64)
         probs, _order, k_cred = _probs_and_cred(nlls, 1.0)
@@ -576,7 +607,7 @@ def _compute_positions_0lm(pool: list[tuple[float, float, str]], model: int, n_p
             is_u = len(alts) > 1 or p_pos < 0.80
             disp = "□" if is_u else ch
             honest_chars.append(disp)
-            positions.append(PositionInfo(index=i, best_char=ch, phys_char=ch, display_char=disp, tied_best=max(1, len(alts)), local_gap=round(gap, 4), is_uncertain=is_u, credible_set_95=alts[:16]))
+            positions.append(PositionInfo(index=i, best_char=ch, phys_char=ch, display_char=disp, tied_best=max(1, len(alts)), local_gap=round(gap, 4), is_uncertain=is_u, credible_set_95=alts))
     return positions, "".join(honest_chars)
 
 
@@ -600,11 +631,11 @@ def _positions_from_ranked(ranked: list[dict[str, Any]], best_text: str, phys_te
             cum += p_ch
             if cum >= 0.95:
                 break
-        is_u = len(cred) > 1 or (items[0][1] < 0.80 if items else True)
+        is_u = len(cred) > 1 or mass.get(ch, 0.0) < 0.80
         out.append(PositionInfo(
             index=i, best_char=ch, phys_char=phys_text[i] if i < len(phys_text) else ch,
             display_char="□" if is_u else ch, tied_best=max(1, len(cred)), local_gap=round(gap, 4),
-            is_uncertain=is_u, credible_set_95=cred[:16],
+            is_uncertain=is_u, credible_set_95=cred,
             top=[SlotCandidate(char=k_ch, score=round(float(ranked[0]["phys_cost"]), 4), prob=round(p_ch, 4)) for k_ch, p_ch in items[:6]],
         ))
     return out
@@ -637,7 +668,10 @@ def _merge_cjk_slot_and_seq_positions(
             ci = c_to_i.get(ch)
             is_u = sp.is_uncertain or (k_slot_cred > 1) or ((float(probs[ci]) if ci is not None else 0.0) < 0.80)
             tied = max(sp.tied_best, k_slot_cred)
-            cred = list(dict.fromkeys(sp.credible_set_95 + [charset[int(i)] for i in order[: min(16, k_slot_cred)]]))[:16]
+            # The API returns the entire credible set. Only the CLI preview is truncated.
+            # A sparse observation can tie hundreds of glyphs at the cutoff.
+            support = [charset[int(i)] for i in order[:k_slot_cred]]
+            cred = list(dict.fromkeys(sp.credible_set_95 + support))
             gap = float(sc_t[int(order[1])] - sc_t[int(order[0])]) if sc_t.size > 1 else sp.local_gap
             top_items = [SlotCandidate(char=charset[int(i)], score=round(float(sc_t[int(i)]), 4), prob=round(float(probs[int(i)]), 4)) for i in order[:6]]
         else:
@@ -713,7 +747,7 @@ def _audit_variable_width_positions(
             is_u = pos.is_uncertain or (len(compat) > 1)
             disp = "□" if is_u else ch
             honest.append(disp)
-            out.append(PositionInfo(index=i, best_char=ch, phys_char=pos.phys_char, display_char=disp, tied_best=max(pos.tied_best, len(compat)), local_gap=pos.local_gap, is_uncertain=is_u, credible_set_95=list(dict.fromkeys(pos.credible_set_95 + [charset[c] for c in compat[:16]]))[:16], top=pos.top))
+            out.append(PositionInfo(index=i, best_char=ch, phys_char=pos.phys_char, display_char=disp, tied_best=max(pos.tied_best, len(compat)), local_gap=pos.local_gap, is_uncertain=is_u, credible_set_95=list(dict.fromkeys(pos.credible_set_95 + [charset[c] for c in compat])), top=pos.top))
             continue
         comp_a = np.asarray(compat, dtype=np.int32)
         costs = np.zeros(comp_a.size, dtype=np.float64)
@@ -760,7 +794,7 @@ def _audit_variable_width_positions(
         out.append(PositionInfo(
             index=i, best_char=ch, phys_char=pos.phys_char, display_char=disp, tied_best=max(pos.tied_best, k_cred),
             local_gap=round(float(costs[int(order[1])] - costs[int(order[0])]) if costs.size > 1 else pos.local_gap, 4),
-            is_uncertain=is_u, credible_set_95=list(dict.fromkeys(pos.credible_set_95 + [charset[int(comp_a[int(j)])] for j in order[: min(16, k_cred)]]))[:16],
+            is_uncertain=is_u, credible_set_95=list(dict.fromkeys(pos.credible_set_95 + [charset[int(comp_a[int(j)])] for j in order[:k_cred]])),
             top=[SlotCandidate(char=charset[int(comp_a[int(j)])], score=round(float(costs[int(j)]), 4), prob=round(float(probs[int(j)]), 4)) for j in order[:6]],
         ))
     return out, "".join(honest)
@@ -787,12 +821,26 @@ def _refine_mean_trie(
         yield from configs[:2]
         # If the integer-grid shortlist still fits poorly, screen the original
         # sizes at the complementary half-pixel phase before pruning them.
-        for phase in (MeanFit(0.94, 0.5, 0.5), MeanFit(0.94), MeanFit(0.94, -0.3, -0.3)):
+        for phase in (MeanFit(0.94, 0.5, 0.5), MeanFit(0.94), MeanFit(0.94, -0.3, -0.3),
+                      MeanFit(0.94, -0.25, 0.25), MeanFit(0.94, 0.25, -0.25)):
             if (search.best.sse if search.best else initial_sse) > obs.size * 0.0035 ** 2:
                 yield from rescreen(phase)[:3]
 
     origins, seed_windows = set(), set()
-    checked_neighbors = False
+    checked_origin = None
+
+    def check_neighbors(anchor):
+        grid = anchor.config["native_grid"]
+        sp, adv, _, _, _, by, xp = anchor.bank
+        trial = anchor.fit.transform(sp)
+        for x in (anchor.sx - 1, anchor.sx + 1):
+            paths = dp_trie_variable_width(
+                obs, grid.xs_rel, grid.ys_rel, trial, adv, by, xp, x, anchor.br, trie, model=MODEL_EXACT,
+                box_mean_w=max(1, round(anchor.config["b_orig"])), lm_scale=scale, beam_k=96, top_k=4, **limits,
+            )
+            search.consider_batch(anchor.config, anchor.bank, x, anchor.br, [p[2] for p in paths],
+                                  lambda text: scale * en_word_nll(text))
+
     for index, cfg in enumerate(candidates()):
         origin = (cfg["font_path"], cfg["size"], cfg["no_hint"], id(cfg["native_grid"]), cfg["sx0"], cfg["base_rel"], cfg.get("phase"))
         if origin in origins:
@@ -844,25 +892,17 @@ def _refine_mean_trie(
                 yield x, y, paths
 
         for sx, br, proposals in proposals_by_origin():
-            for _, _, ids, _ in proposals:
-                search.consider(cfg, bank, sx, br, ids, lambda text: scale * en_word_nll(text))
+            search.consider_batch(cfg, bank, sx, br, [p[2] for p in proposals], lambda text: scale * en_word_nll(text))
             if search.at_noise_floor():
                 break
             # A one-pixel change in the first word's advance can preserve the
             # entire suffix. Check adjacent origins using the fitted phase
             # before paying for another full font/size sweep.
             anchor = search.best
-            if (not checked_neighbors and anchor is not None and anchor.config is cfg
+            if (checked_origin is None and anchor is not None and anchor.config is cfg
                     and anchor.sse <= obs.size * 0.008 ** 2):
-                checked_neighbors = True
-                trial = anchor.fit.transform(sp)
-                for x in (anchor.sx - 1, anchor.sx + 1):
-                    paths = dp_trie_variable_width(
-                        *inputs, trial, adv, by, xp, x, anchor.br, trie, model=MODEL_EXACT,
-                        box_mean_w=bw, lm_scale=scale, beam_k=96, top_k=4, **limits,
-                    )
-                    for _, _, ids, _ in paths:
-                        search.consider(cfg, bank, x, anchor.br, ids, lambda text: scale * en_word_nll(text))
+                checked_origin = anchor
+                check_neighbors(anchor)
                 if search.at_noise_floor():
                     break
         if search.at_noise_floor():
@@ -870,6 +910,10 @@ def _refine_mean_trie(
 
     if search.best is None:
         return None
+    # A different font may have taken the first local check. Audit the
+    # eventual winner once as well, unless the residual already matches noise.
+    if search.best is not checked_origin and not search.at_noise_floor():
+        check_neighbors(search.best)
     # Fonts with similar metrics may reproduce the same word sequence at a
     # smaller residual. Transfer the spelling without reopening a full beam.
     anchor = search.best
@@ -946,8 +990,10 @@ def solve_proportional_lattice(
     norm_targets = [to_luma(t) for t in targets]
     h, w = norm_targets[0].shape[:2]
     bx, by = (4.0, 4.0) if spec.kind == "pixel_scatter" else (float(spec.block_x), float(spec.block_y))
-    is_blur = spec.kind == "gaussian_blur"
-    blur_sig = max(0.5, float(spec.sigma_x)) if is_blur else 0.0
+    is_blur = spec.kind in BLUR_KINDS
+    blur_kernel, blur_sig = None, 0.0
+    if is_blur:
+        norm_targets, blur_kernel, blur_sig = prepare_blur(norm_targets, spec)
     is_mean_pert = spec.kind == "jittered_mean"
     use_box_mean = spec.kind in ("mean_srgb", "mean_linear", "jittered_mean")
     use_linear_conv = use_box_mean or is_blur
@@ -984,7 +1030,7 @@ def solve_proportional_lattice(
         ng: NativeGrid = calibration["native_grid"]
         obs_alphas, xs_rel, ys_rel, cand_grids = ng.obs_alphas, ng.xs_rel, ng.ys_rel, [ng]
     elif is_blur:
-        ng_b, obs_alphas, xs_rel, ys_rel = _extract_blur_alpha_grid(norm_targets, spec)
+        ng_b, obs_alphas, xs_rel, ys_rel = _extract_blur_alpha_grid(norm_targets, spec, blur_sig)
         cand_grids = [ng_b]
     else:
         cand_grids, obs_alphas, xs_rel, ys_rel = _candidate_grids_for_spec(targets, spec, bx, size, allow_alt=(not uniform_grid and model != MODEL_GMM_EXACT))
@@ -1035,7 +1081,7 @@ def solve_proportional_lattice(
         key = (str(_resolve_path(str(fp_p))), float(sz_p), bool(nh_p), float(bo_p), rp, backend)
         if key not in sprite_cache:
             bm = (max(1, int(round(bo_p if abs(bo_p - bx) > 1e-4 else by))), max(1, int(round(bo_p)))) if use_box_mean else None
-            sprite_cache[key] = render_sprite_bank(fp_p, sz_p, charset, no_hint=nh_p, backend=backend, params=rp, box_mean=bm, blur_sigma=blur_sig, compute_grad2=use_grad2)
+            sprite_cache[key] = render_sprite_bank(fp_p, sz_p, charset, no_hint=nh_p, backend=backend, params=rp, box_mean=bm, blur_sigma=blur_sig, blur_kernel=blur_kernel, compute_grad2=use_grad2)
         return sprite_cache[key]
 
     def _score_batch(obs_s: np.ndarray, xr_s: np.ndarray, yr_s: np.ndarray, sp_s: np.ndarray, adv_s: np.ndarray,
@@ -1100,6 +1146,16 @@ def solve_proportional_lattice(
                 sx_g_i = list(range(sx_lo, max(sx_lo + 2, sx_max), 2 if (en_trie is not None and use_box_mean) else 1))
                 br_g_i = None
             for fp in cand_fonts:
+                if is_blur and size is None and not sizes and len(charset) <= 128 and en_trie is not None:
+                    extent = max(6, y1_b - y0_b)
+                    lo = max(9, round((extent - 3 * blur_sig) * 0.9))
+                    hi = max(lo + 1, min(80, round(extent * 2.0)))
+                    layouts = _blur_layouts(fp, charset, obs_alpha, ys_rel, blur_kernel, blur_sig,
+                                            list(range(lo, hi + 1)), list(range(max(2, br_est - 8), br_est + 9)))
+                    for rank, (_, sz, base) in enumerate(layouts):
+                        bases = [base, base - 1, base + 1] if rank < 2 else [base]
+                        cfg_specs.append((fp, float(sz), False, g_cand, sx_g_i, bases))
+                    continue
                 for nh in ((False,) if use_box_mean else ((True, False) if fp.suffix.lower() == ".otf" else (False,))):
                     for sz in cand_sizes:
                         cfg_specs.append((fp, sz, nh, g_cand, sx_g_i, br_g_i))
@@ -1461,9 +1517,15 @@ def solve_proportional_lattice(
             pool_items = [(nll_s, nll_s, txt_s) for nll_s, txt_s in resc_s]
     elif model == MODEL_EXACT and use_linear_conv and pool_items:
         rescored = []
-        for tot_p, _ph_p, txt_p in pool_items[:32]:
-            _, pred = _render_full_line_alpha(txt_p, obs_alpha, dp_sp, dp_adv, dp_hg, dp_wg, dp_by, dp_xp, charset, float(dp_sx), float(dp_br), win_g.xs_rel, win_g.ys_rel, additive=True)
-            phys_true = float(np.sum((obs_stack - pred) ** 2, dtype=np.float64))
+        seqs = [[cmap[ch] for ch in text] for _, _, text in pool_items[:32]]
+        scores = line_batch(obs_stack, seqs, dp_sp, dp_adv, win_g.xs_rel + dp_sx + dp_xp,
+                            win_g.ys_rel + dp_by - dp_br, fit=False)
+        for idx, (tot_p, _ph_p, txt_p) in enumerate(pool_items[:32]):
+            if scores is None:
+                _, pred = _render_full_line_alpha(txt_p, obs_alpha, dp_sp, dp_adv, dp_hg, dp_wg, dp_by, dp_xp, charset, float(dp_sx), float(dp_br), win_g.xs_rel, win_g.ys_rel, additive=True)
+                phys_true = float(np.sum((obs_stack - pred) ** 2, dtype=np.float64))
+            else:
+                phys_true = float(scores[idx, 3])
             rescored.append(((phys_true + trie_lm_scale * en_word_nll(txt_p)) if en_trie is not None else tot_p, phys_true, txt_p))
         rescored.sort(key=lambda t: t[0] if en_trie is not None else t[1])
         pool_items = rescored + pool_items[32:]
@@ -1502,7 +1564,11 @@ def solve_proportional_lattice(
         if model == MODEL_EXACT and use_box_mean and en_trie is not None and n_active >= 8:
             active_rmse = min_rmse_p * math.sqrt(obs_alpha.size / n_active)
             declared = (spec.noise_std + 0.6 * spec.dither_bound) / 255.0
-            posterior_sigma = max(0.010, 2.5 * active_rmse, declared)
+            # A well-fitted mean grid has quantization and camera noise, while
+            # a poor fit also carries font and phase uncertainty.
+            posterior_sigma = max(0.006, 1.6 * active_rmse, declared)
+            if active_rmse > 0.010:
+                posterior_sigma = max(posterior_sigma, 2.5 * active_rmse)
             notes.append(f"posterior_sigma={posterior_sigma:.5f}")
         ranked, honest_text, _ = rescore_with_physical_gate(
             in_cands, model=model, n_active_blocks=max(1, n_active), lm_weight=lm_weight,
@@ -1598,6 +1664,33 @@ def _cjk_point_fonts(font_paths: list[Path] | None) -> list[Path]:
     return out or [resolve_font("zh")]
 
 
+def _context_shortlist(costs: list[np.ndarray], uni: np.ndarray, pairs: dict[tuple[int, int], float],
+                       weight: float, k: int) -> list[list[int]]:
+    """Rank every glyph by its cheapest complete path through both neighbors.
+
+    Missing edges have zero bonus. A sparse min reduction avoids a dense
+    alphabet-squared matrix. These messages only prune, so Viterbi counts
+    each actual transition once and reports the original physical loss.
+    """
+    unary = np.asarray(costs, dtype=np.float64) - weight * uni
+    if weight and pairs and len(costs) > 1:
+        edges = np.asarray(list(pairs), dtype=np.int32)
+        bonus = weight * np.fromiter(pairs.values(), dtype=np.float64)
+        score = unary.copy()
+        for direction in (1, -1):
+            src, dst = edges.T[::direction]
+            order = range(len(costs))[::direction]
+            prev = unary[order[0]]
+            for t in order[1:]:
+                msg = np.full(len(uni), prev.min())
+                np.minimum.at(msg, dst, prev[src] - bonus)
+                score[t] += msg
+                prev = unary[t] + msg
+    else:
+        score = unary
+    return np.argsort(score, axis=1, kind="stable")[:, :k].tolist()
+
+
 def _viterbi_topk_cjk(
     slot_costs: list[np.ndarray], charset: str, uni: np.ndarray, bg_idx: dict[tuple[int, int], float],
     *, eff_lm_w: float, uni_bias: float, k_slot: int = 24, top_k: int = 32, histories: int = 2,
@@ -1607,7 +1700,8 @@ def _viterbi_topk_cjk(
     phys_ids = [int(np.argmin(sc)) if sc.size > 0 else 0 for sc in slot_costs]
     phys_only = "".join(charset[i] for i in phys_ids)
     ks = min(k_slot, len(charset))
-    slot_tops = [[int(i) for i in np.argsort(sc - (eff_lm_w * uni_bias) * uni)[:ks]] for sc in slot_costs]
+    slot_tops = (_context_shortlist(slot_costs, uni, bg_idx, eff_lm_w, ks) if histories > 2 and eff_lm_w
+                 else [np.argsort(sc - (eff_lm_w * uni_bias) * uni, kind="stable")[:ks].tolist() for sc in slot_costs])
     slot_phys = [[float(slot_costs[t][i]) for i in slot_tops[t]] for t in range(len(slot_costs))]
     dp_paths = [(slot_phys[0][j] - eff_lm_w * float(uni[slot_tops[0][j]]), slot_phys[0][j], [slot_tops[0][j]]) for j in range(len(slot_tops[0]))]
     for t in range(1, len(slot_tops)):
@@ -1661,9 +1755,9 @@ def _decode_cjk_box_mean_final(
     base_y: int, x_pad: int, adv: float, sx0: int, br: int, n_chars: int, charset: str, uni: np.ndarray,
     bg_idx: dict[tuple[int, int], float], *, model: int, sigma_obs: float, sigma_pos: float,
     eff_lm_w: float, uni_bias: float, box_mean_w: int, k_slot: int = 80, top_k: int = 32,
-    audit: bool = True, fit: MeanFit | None = None,
-) -> tuple[list[tuple[float, str]], str, float, list[np.ndarray]]:
-    """Exact pairwise Markov CJK box_mean decoder + fixed-context full-alphabet slot audit."""
+    fit: MeanFit | None = None,
+) -> tuple[list[tuple[float, str]], str, float, Callable[[str], list[np.ndarray]]]:
+    """Pairwise CJK decoding with a deferred full-alphabet audit of the chosen line."""
     n_c, h_g, w_g = sprites.shape
     _, n_rows, n_cols = obs_stack.shape
     var0, sp2, adv_f = max(1e-6, float(sigma_obs) ** 2), float(sigma_pos) ** 2, max(1.0, float(adv))
@@ -1717,13 +1811,17 @@ def _decode_cjk_box_mean_final(
     dp_paths = [(float(unary[0, ci]) - eff_lm_w * float(uni[ci]), float(unary[0, ci]), [int(ci)]) for ci in tops[0]]
     for t in range(n_chars - 1):
         c_r, c_l_arr = tops[t + 1], np.asarray([p[2][-1] for p in dp_paths], dtype=np.int32)
-        pw = np.zeros((len(dp_paths), k_eff), dtype=np.float32)
-        for k, xi_l, xi_r in pair_cols[t]:
-            pred = np.clip(sp_y[c_l_arr, :, xi_l][:, None, :] + sp_y[c_r, :, xi_r][None, :, :], 0.0, 1.0)
-            d = pred[:, :, None, :] - obs_stack[None, None, :, :, k]
-            if model == MODEL_EXACT:
-                pw += np.sum(d * d, axis=(2, 3)).astype(np.float32)
-            else:
+        left, inverse = np.unique(c_l_arr, return_inverse=True)
+        if model == MODEL_EXACT and pair_cols[t]:
+            # Two histories with the same last glyph share all pixel costs.
+            cols, xl, xr = np.asarray(pair_cols[t], dtype=np.int32).T
+            pw = overlap_scores(sp_y[left[:, None], :, xl], sp_y[c_r[:, None], :, xr],
+                                obs_stack[:, :, cols].transpose(0, 2, 1))[inverse]
+        else:
+            pw = np.zeros((len(dp_paths), k_eff), dtype=np.float32)
+            for k, xi_l, xi_r in pair_cols[t]:
+                pred = np.clip(sp_y[c_l_arr, :, xi_l][:, None, :] + sp_y[c_r, :, xi_r][None, :, :], 0.0, 1.0)
+                d = pred[:, :, None, :] - obs_stack[None, None, :, :, k]
                 gv = (g2_y[c_l_arr, :, xi_l][:, None, :] + g2_y[c_r, :, xi_r][None, :, :]) if g2_y is not None else 0.0
                 var = np.maximum(1e-6, var0 + sp2 * gv)[:, :, None, :]
                 pw += np.sum(0.5 * ((d * d) / var + np.log(2.0 * math.pi * var)), axis=(2, 3)).astype(np.float32)
@@ -1733,7 +1831,6 @@ def _decode_cjk_box_mean_final(
         u = unary[t + 1, c_r].astype(np.float64)
         scores = prev_cost[:, None] + pw + u - eff_lm_w * uni[c_r].astype(np.float64)
         if eff_lm_w:
-            left, inverse = np.unique(c_l_arr, return_inverse=True)
             right = c_r.tolist()
             bonus = np.asarray([[bg_idx.get((cl, cr), 0.0) for cr in right] for cl in left.tolist()])
             scores -= eff_lm_w * bonus[inverse]
@@ -1755,34 +1852,41 @@ def _decode_cjk_box_mean_final(
             if len(out) >= top_k:
                 break
     phys_only_text = "".join(charset[i] for i in (min(dp_paths, key=lambda item: item[1])[2] if dp_paths else []))
-    if not audit:
-        return out, phys_only_text, float(unc_cost), []
-    best_ids = dp_paths[0][2] if dp_paths else []
-    pred_raw = np.zeros((n_rows, n_cols), dtype=np.float32)
-    g2_raw = np.zeros((n_rows, n_cols), dtype=np.float32) if use_g2 else None
-    for t, ci_t in enumerate(best_ids):
-        for k in range(n_cols):
-            xi = sx0 + int(xs_rel[k]) - p_slots[t] + x_pad
-            if 0 <= xi < w_g:
-                pred_raw[:, k] += sp_y[ci_t, :, xi]
-                if g2_raw is not None and g2_y is not None:
-                    g2_raw[:, k] += g2_y[ci_t, :, xi]
-    slot_costs: list[np.ndarray] = []
-    for t, ci_t in enumerate(best_ids):
-        sc_t = np.zeros(n_c, dtype=np.float64)
-        for k in range(n_cols):
-            xi = sx0 + int(xs_rel[k]) - p_slots[t] + x_pad
-            if 0 <= xi < w_g:
-                vals = np.clip((pred_raw[:, k] - sp_y[ci_t, :, xi])[None, :] + sp_y[:, :, xi], 0.0, 1.0)
-                d = vals[:, None, :] - obs_stack[None, :, :, k]
-                if model == MODEL_EXACT:
-                    sc_t += np.sum(d * d, axis=(1, 2))
-                else:
-                    gv = ((g2_raw[:, k] - g2_y[ci_t, :, xi])[None, :] + g2_y[:, :, xi]) if (g2_raw is not None and g2_y is not None) else 0.0
-                    var = np.maximum(1e-6, var0 + sp2 * gv)[:, None, :]
-                    sc_t += np.sum(0.5 * ((d * d) / var + np.log(2.0 * math.pi * var)), axis=(1, 2))
-        slot_costs.append(sc_t)
-    return out, phys_only_text, float(unc_cost), slot_costs
+
+    def audit_slots(text: str) -> list[np.ndarray]:
+        # Reuse the projected glyph bank, but condition the audit on the
+        # final spelling after full-frame verification and LM reranking.
+        if len(text) != n_chars:
+            raise ValueError("Audited line must have the decoded number of slots")
+        indices = {char: i for i, char in enumerate(charset)}
+        best_ids = [indices[char] for char in text]
+        pred_raw = np.zeros((n_rows, n_cols), dtype=np.float32)
+        g2_raw = np.zeros((n_rows, n_cols), dtype=np.float32) if use_g2 else None
+        for t, ci_t in enumerate(best_ids):
+            for k in range(n_cols):
+                xi = sx0 + int(xs_rel[k]) - p_slots[t] + x_pad
+                if 0 <= xi < w_g:
+                    pred_raw[:, k] += sp_y[ci_t, :, xi]
+                    if g2_raw is not None and g2_y is not None:
+                        g2_raw[:, k] += g2_y[ci_t, :, xi]
+        slot_costs: list[np.ndarray] = []
+        for t, ci_t in enumerate(best_ids):
+            sc_t = np.zeros(n_c, dtype=np.float64)
+            for k in range(n_cols):
+                xi = sx0 + int(xs_rel[k]) - p_slots[t] + x_pad
+                if 0 <= xi < w_g:
+                    vals = np.clip((pred_raw[:, k] - sp_y[ci_t, :, xi])[None, :] + sp_y[:, :, xi], 0.0, 1.0)
+                    d = vals[:, None, :] - obs_stack[None, :, :, k]
+                    if model == MODEL_EXACT:
+                        sc_t += np.sum(d * d, axis=(1, 2))
+                    else:
+                        gv = ((g2_raw[:, k] - g2_y[ci_t, :, xi])[None, :] + g2_y[:, :, xi]) if (g2_raw is not None and g2_y is not None) else 0.0
+                        var = np.maximum(1e-6, var0 + sp2 * gv)[:, None, :]
+                        sc_t += np.sum(0.5 * ((d * d) / var + np.log(2.0 * math.pi * var)), axis=(1, 2))
+            slot_costs.append(sc_t)
+        return slot_costs
+
+    return out, phys_only_text, float(unc_cost), audit_slots
 
 
 class _CjkConfig(NamedTuple):
@@ -1832,12 +1936,14 @@ def _refine_point_spacing(cfg: _CjkConfig, charset: str, sse: float) -> tuple[_C
     return (best, bound) if bound < 0.75 * sse else (cfg, sse)
 
 
-@lru_cache(maxsize=4)
-def _cjk_priors(charset: str):
+@lru_cache(maxsize=8)
+def _cjk_priors(charset: str, *, context: bool = True):
     lm = LanguageModel("zh")
-    uni = np.array([lm.unigram_logp(ch) for ch in charset], dtype=np.float32)
+    factor = 0.45 if context else 1.0
+    uni = np.array([factor * lm.unigram_logp(ch) for ch in charset], dtype=np.float32)
     index = {ch: i for i, ch in enumerate(charset)}
-    pairs = {(index[p[0]], index[p[1]]): float(v) * 0.25 for p, v in lm._zh_bigrams.items()
+    keys = lm._zh_bigrams.keys() | _ZH_COMMON_BIGRAMS if context else lm._zh_bigrams.keys()
+    pairs = {(index[p[0]], index[p[1]]): (lm.zh_association(p) if context else 0.25 * lm._zh_bigrams[p]) for p in keys
              if len(p) == 2 and p[0] in index and p[1] in index}
     return lm, uni, pairs
 
@@ -1861,11 +1967,10 @@ def _refine_cjk_means(winners: list[tuple[float, _CjkConfig]], runners: list[tup
         paths, _, _, _ = _decode_cjk_box_mean_final(
             obs, grid.xs_rel, grid.ys_rel, bank[0], None, bank[5], bank[6], adv, sx, br, n,
             charset, uni, bg_idx, model=MODEL_EXACT, sigma_obs=0, sigma_pos=0,
-            eff_lm_w=scale, uni_bias=0.5, box_mean_w=bm_for_grid(grid)[1], k_slot=48, top_k=6, audit=False, fit=fit,
+            eff_lm_w=scale, uni_bias=0.5, box_mean_w=bm_for_grid(grid)[1], k_slot=48, top_k=6, fit=fit,
         )
-        for _, text in paths:
-            search.consider(cfg, bank, sx, br, [cmap[ch] for ch in text],
-                            lambda t: -scale * lm.score_sequence(t), advance=adv, length_cost=extra)
+        search.consider_batch(cfg, bank, sx, br, [[cmap[ch] for ch in text] for _, text in paths],
+                              lambda t: -scale * lm.score_sequence(t), advance=adv, length_cost=extra)
 
     # Reserve slots for distinct sizes before comparing other origins. Small
     # perturbations can swap the first two integer origins of the same size.
@@ -1930,6 +2035,17 @@ def solve_cjk_or_mixed_lattice(
     """Unified CJK slot / mixed CJK+ASCII+punct lattice decoder backed by Rust cjk_slot_batch."""
     if not targets:
         raise ValueError("targets must contain at least one frame")
+    if spec.kind in BLUR_KINDS:
+        from unmosaic.cjk_blur import solve_cjk_blur_line
+        cal = calibration or {}
+        fonts = [Path(cal["font_path"])] if cal.get("font_path") else font_paths
+        region = solve_cjk_blur_line(
+            targets[0], frames=targets, spec=spec, font_path=fonts[0] if fonts else resolve_font("zh"),
+            font_paths=fonts, search_fonts=not fonts, size=size or cal.get("size"), count=count,
+            x=cal.get("x"), baseline=cal.get("baseline"), advance=cal.get("advance"),
+            alphabet_name="custom", extra_chars=build_mixed_charset("zh", top_n_cjk=top_n_chars),
+            lm_weight=lm_weight, margin=margin, rescorer=rescorer, phys_gate=phys_gate)
+        return region, dict(region.raw_engine_meta)
     uniform_grid = False
     if native_grid is None and (calibration is None or calibration.get("native_grid") is None):
         spec, uniform_grid = resolve_grid_phase(targets, spec)
@@ -2114,7 +2230,10 @@ def solve_cjk_or_mixed_lattice(
     search = None
     if (model == MODEL_EXACT and spec.kind in ("mean_srgb", "mean_linear") and n_active >= 8
             and 0.0015 < raw_rmse < 0.06):
-        search = _refine_cjk_means(size_winners, origin_runners, win_obs_st, charset, uni, bg_idx, lm,
+        # Use the frequency prior during layout fitting. The stronger pair
+        # association belongs to the final context pass, after geometry is fixed.
+        _, seed_uni, seed_pairs = _cjk_priors(charset, context=False)
+        search = _refine_cjk_means(size_winners, origin_runners, win_obs_st, charset, seed_uni, seed_pairs, lm,
                                    lm_weight, raw_sse, pen_n, _bm_for_grid)
     proposal = search.best if search is not None else None
     if proposal is not None:
@@ -2130,9 +2249,14 @@ def solve_cjk_or_mixed_lattice(
     else:
         win_adv = float(np.median(adv_w[: min(50, len(adv_w))]))
     eff_lm_w = (float(lm_weight) * 2.0 * (0.005 ** 2)) if (model == MODEL_EXACT and use_box_mean) else (lm_weight if model != MODEL_EXACT else lm_weight * 0.015)
+    if sparse_point and model == MODEL_EXACT:
+        # Match the final sentence objective. An outsized LM in the first
+        # beam can hide all zero-residual continuations of a rare character.
+        eff_lm_w = lm_weight * 2.0 * max(0.005, raw_rmse) ** 2 * n_pix / max(1, n_active)
     uni_bias = 0.15 if model != MODEL_EXACT else 0.5
+    audit_slots = None
     if win_bm is not None and model != MODEL_GMM_EXACT:
-        v_cands, phys_only_text, win_unc, slot_costs = _decode_cjk_box_mean_final(
+        v_cands, phys_only_text, win_unc, audit_slots = _decode_cjk_box_mean_final(
             win_obs_st, win_g.xs_rel, win_g.ys_rel, sp_w, g2_w, by_w, xp_w, win_adv, win_sx0, win_br,
             win_n, charset, uni, bg_idx, model=model, sigma_obs=sigma_obs, sigma_pos=sigma_pos,
             eff_lm_w=eff_lm_w, uni_bias=uni_bias, box_mean_w=int(win_bm[1]), k_slot=80, top_k=32,
@@ -2185,6 +2309,8 @@ def solve_cjk_or_mixed_lattice(
     best_total_cost = float(ranked[0]["total_cost"]) if ranked else best_phys_total
     psf_floor = _excess_psf_floor(win_obs_st, sigma_obs) if model == MODEL_CONTINUOUS_PSF else 0.0
     cjk_ex_nll = (best_phys_total - psf_floor) / max(1, n_active * win_obs_st.shape[0]) if model == MODEL_CONTINUOUS_PSF else None
+    if audit_slots is not None:
+        slot_costs = audit_slots(best_text)
     positions, honest_text = _merge_cjk_slot_and_seq_positions(best_text, phys_only_text, ranked, slot_costs, charset, model, sigma_obs, fit_alpha_rmse=math.sqrt(max(0.0, best_phys_total) / n_pix) if model == MODEL_EXACT else 0.0, excess_nll=cjk_ex_nll, posterior_sigma=posterior_sigma)
     used_mixed = False
     if allow_mixed:
@@ -2364,7 +2490,7 @@ def rerank_and_join_lines(
         for ci, ch in enumerate(b_txt):
             alts = list(dict.fromkeys(p[p_idx][ci] for p in cred_pairs if ci < len(p[p_idx])))
             is_u = (len(alts) > 1) or (is_nll and float(sum(probs[k] for k in range(len(probs)) if ci < len(pairs[k][p_idx]) and pairs[k][p_idx][ci] == ch)) < 0.80)
-            pos_l.append(PositionInfo(index=ci, best_char=ch, phys_char=ch, display_char="□" if is_u else ch, tied_best=max(1, len(alts)), local_gap=round(gap_j if is_nll else (0.0 if is_u else 1.0), 4), is_uncertain=is_u, credible_set_95=alts[:16]))
+            pos_l.append(PositionInfo(index=ci, best_char=ch, phys_char=ch, display_char="□" if is_u else ch, tied_best=max(1, len(alts)), local_gap=round(gap_j if is_nll else (0.0 if is_u else 1.0), 4), is_uncertain=is_u, credible_set_95=alts))
         j_oa, j_g, (j_sp, j_adv, j_gr, j_by, j_xp, j_cs), j_c, (j_pr, j_sa, j_sp_p), (j_pre, j_suf) = (
             (oa1_st, g1, (sp1, adv1, gr1, by1, xp1, l1_cs), c1, (pr1, sa1, sp_p1), ("", bt2)) if p_idx == 3 else (oa2_st, g2_grid, (sp2, adv2, gr2, by2, xp2, l2_cs), c2, (pr2, sa2, sp_p2), (bt1, ""))
         )

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -14,7 +15,7 @@ from unmosaic.cjk_blur import solve_cjk_blur_line
 from unmosaic.detect import detect_regions, probe_region_degradation
 from unmosaic.grid import group_bubbles_for_calibration
 from unmosaic.kernel import (
-    apply_forward,
+    apply_forward, score_frosted_glass,
     build_block_distributions,
     calibrate_ties,
     extract_block_values,
@@ -30,7 +31,7 @@ from unmosaic.paths import _font_covers_charset, _resolve_path, list_proportiona
 from unmosaic.raster import get_variants, render_line
 from unmosaic.rescorer import build_rescorer
 from unmosaic.schema import (
-    CandidateResult,
+    BLUR_KINDS, CandidateResult,
     DegradationSpec,
     PositionInfo,
     RegionBox,
@@ -121,20 +122,25 @@ def _pick_en_vs_zh(en_reg: RegionResult, en_cal: dict[str, Any], zh_reg: RegionR
     return (zh_reg, en_reg) if zh_sc < en_sc else (en_reg, zh_reg)
 
 
-def _apply_spec_overrides(spec: DegradationSpec, *, mode: str, block: float | None, sigma: float | None, jitter: float | None, scatter: int | None, noise_std: float | None) -> DegradationSpec:
+def _apply_spec_overrides(spec: DegradationSpec, *, mode: str, block: float | None, sigma: float | None, jitter: float | None, scatter: int | None, noise_std: float | None, box_radius: int | None = None, box_passes: int | None = None) -> DegradationSpec:
     if block is not None and block > 0:
         spec.block_x = spec.block_y = float(block)
-    if sigma is not None and sigma > 0:
-        spec.sigma_x = spec.sigma_y = float(sigma)
     if jitter is not None and jitter >= 0:
         spec.jitter_radius = float(jitter)
-    if scatter is not None and scatter >= 0:
+    if scatter is not None:
         spec.scatter_radius = int(scatter)
     if noise_std is not None and noise_std >= 0:
         spec.noise_std = float(noise_std)
     if mode not in ("auto", "mosaic", "red"):
         spec.kind = "gaussian_blur" if mode == "blur" else mode
-    return spec
+    if sigma is not None:
+        spec.sigma_x = spec.sigma_y = float(sigma)
+    if spec.kind == "frosted_glass" and scatter is None and not spec.scatter_radius:
+        spec.scatter_radius = 1
+    if spec.kind in BLUR_KINDS and spec.sigma_x <= 0 and sigma is None and spec.kind != "box_blur":
+        spec.sigma_x = spec.sigma_y = 2.0
+    return replace(spec, box_radius=spec.box_radius if box_radius is None else box_radius,
+                   box_passes=spec.box_passes if box_passes is None else box_passes)
 
 
 def solve(
@@ -146,6 +152,8 @@ def solve(
     size: int | None = None,
     block: float | None = None,
     sigma: float | None = None,
+    box_radius: int | None = None,
+    box_passes: int | None = None,
     jitter: float | None = None,
     scatter: int | None = None,
     noise_std: float | None = None,
@@ -195,12 +203,12 @@ def solve(
     all_rgb = [np.asarray(Image.open(p).convert("RGB")) for p in image_paths]
     all_arrs = [to_luma(rgb) for rgb in all_rgb]
     prepared = [
-        (oi, box, _apply_spec_overrides(spec, mode=mode, block=block, sigma=sigma, jitter=jitter, scatter=scatter, noise_std=noise_std), wm_row)
+        (oi, box, _apply_spec_overrides(spec, mode=mode, block=block, sigma=sigma, box_radius=box_radius, box_passes=box_passes, jitter=jitter, scatter=scatter, noise_std=noise_std), wm_row)
         for oi, (box, spec, wm_row) in enumerate(detected)
     ]
 
     def _is_prop(s: DegradationSpec) -> bool:
-        return advance is None and count is None and s.kind in ("point_sample", "stochastic_point", "mean_srgb", "mean_linear", "jittered_mean", "pixel_scatter", "gaussian_blur")
+        return advance is None and count is None and s.kind in ("point_sample", "stochastic_point", "mean_srgb", "mean_linear", "jittered_mean", "pixel_scatter", *BLUR_KINDS)
 
     prop_indices = [i for i, (_, _b, s, _w) in enumerate(prepared) if _is_prop(s)]
     bubble_groups = group_bubbles_for_calibration([(b, s, w) for _, b, s, w in prepared], all_rgb[0])
@@ -224,6 +232,27 @@ def solve(
         bx_r = max(1.0, float(cal.get("anchor_bx", 1.0)))
         bo_r = int(round(float(cal.get("b_orig", bx_r))))
         return {**cal, "sx_shift": int(round((box_x - int(cal["anchor_x"])) / bx_r)) * bo_r}
+
+    def _solve_proportional(crops: list[np.ndarray], degradation: DegradationSpec, **options):
+        region, layout = solve_proportional_lattice(crops, degradation, **options)
+        # Once high frequencies are lost, small errors in the spectral
+        # width can invert word scores. Revisit only the winning font and
+        # size, on precisely the same observations, at most twice.
+        if (mode == "auto" and sigma is None and degradation.kind == "gaussian_blur"
+                and degradation.sigma_x >= 3.8 and region.metrics.rmse > 1.5
+                and layout.get("native_grid") is not None and not options.get("calibration")):
+            local = dict(options, font_paths=[Path(layout["font_path"])], size=layout["size"],
+                         native_grid=layout["native_grid"])
+            for factor in (0.90, 1.10):
+                width = round(degradation.sigma_x * factor, 2)
+                trial = replace(degradation, sigma_x=width, sigma_y=width)
+                candidate, config = solve_proportional_lattice(crops, trial, **local)
+                if candidate.best_text and candidate.metrics.rmse < region.metrics.rmse * 0.9:
+                    region, layout = candidate, config
+                    region.notes.append(f"refined_blur_sigma={width:g}")
+                    if region.metrics.rmse <= 1.5:
+                        break
+        return region, layout
 
     def _solve_zh(rgb_crops: list[np.ndarray], sp_z: DegradationSpec, z_fonts: list[Path] | None, z_lm: float, *, cal_z: dict[str, Any] | None = None, allow_mixed: bool = False, en_lock: bool = False) -> tuple[RegionResult, dict[str, Any]]:
         init_m = MODEL_GMM_EXACT if (sp_z.kind == "stochastic_point" and float(sp_z.jitter_radius) >= 1.0) else MODEL_EXACT
@@ -269,25 +298,63 @@ def solve(
                 blind_resolved.add(oi)
                 continue
 
-        # Explicit fixed-grid stochastic / CJK blur callers
-        if not _is_prop(spec):
-            if spec.kind == "gaussian_blur" and lang in ("zh", "auto", "mixed") and charset is None:
-                reg = solve_cjk_blur_line(
-                    luma_crops[0], font_path=resolve_font("zh", explicit=font), size=size, sigma=sigma or spec.sigma_x,
-                    count=count, x=x, baseline=baseline, advance=advance, fg=spec.fg, bg=spec.bg,
-                    alphabet_name=alphabet, extra_chars=extra_chars, lm_weight=use_lm_w, prefix=prefix, suffix=suffix,
-                    margin=margin, min_gap=min_gap, backend=backend,
+        # A raw uniform displacement field is the zero pre-blur limit of
+        # frosted glass. Retain the legacy fixed-cell likelihood for explicit
+        # scatter grids and constrained character sets.
+        original_spec = spec
+        if (spec.kind == "pixel_scatter" and _is_prop(spec) and charset is None
+                and lang in ("auto", "zh", "mixed") and not (subseq or not_substr)):
+            spec = replace(spec, kind="frosted_glass", sigma_x=0., sigma_y=0.,
+                           scatter_radius=max(1, spec.scatter_radius))
+        # Continuous blur has no mosaic grid. Route Chinese before the
+        # proportional Latin fallback, even when count and advance are unknown.
+        fixed_latin = not _is_prop(spec) and (
+            lang == "en" or alphabet in ("lower", "numeric") or (charset and charset.isascii()))
+        cjk_blur = (lang in ("zh", "auto", "mixed") and alphabet not in ("lower", "numeric")
+                    and (charset is None or not charset.isascii()))
+        if spec.kind in BLUR_KINDS and (fixed_latin or cjk_blur) and not (subseq or not_substr):
+            en_alt = None
+            if lang == "auto" and _is_prop(spec) and charset is None:
+                cs = "abcdefghijklmnopqrstuvwxyz0123456789 "
+                en_alt, _ = _solve_proportional(
+                    luma_crops, spec, charset=cs, font_paths=_en_ui_fonts(cs, font), size=size,
+                    lang="en", lm_weight=use_lm_w, margin=margin, min_gap=min_gap, prefix=prefix,
+                    suffix=suffix, rescorer=rescorer, phys_gate=phys_gate,
                 )
+            if en_alt and (en_alt.metrics.rmse < 3 or (font and not _font_covers_charset(resolve_font("en", explicit=font), "中"))):
+                reg = en_alt
             else:
-                use_sz = int(size) if size is not None else max(16, int(round(luma_crops[0].shape[0] * 0.65)))
-                reg = solve_stochastic_line(
-                    luma_crops, spec, font_path=resolve_font("en" if lang == "en" else "zh", explicit=font), size=use_sz,
-                    x=float(x if x is not None else 4.0), baseline=float(baseline if baseline is not None else luma_crops[0].shape[0] * 0.78),
-                    advance=float(advance if advance is not None else (use_sz if lang != "en" else round(use_sz * 0.62))),
-                    count=int(count if count is not None else max(1, int(round(luma_crops[0].shape[1] / max(1.0, float(use_sz)))))),
-                    alphabet_name=alphabet, extra_chars=extra_chars, lang="en" if lang == "en" else "zh",
-                    lm_weight=use_lm_w, margin=margin, min_gap=min_gap, prefix=prefix, suffix=suffix, backend=backend,
+                chars = charset
+                if fixed_latin and not chars and alphabet in ("common", "numeric"):
+                    chars = ("0123456789.-+:" if alphabet == "numeric" else "abcdefghijklmnopqrstuvwxyz0123456789 ") + extra_chars
+                reg = solve_cjk_blur_line(
+                    luma_crops[0], font_path=resolve_font("en" if fixed_latin else "zh", explicit=font),
+                    size=size, spec=spec, count=count, x=x, baseline=baseline, advance=advance, bg=spec.bg,
+                    alphabet_name="custom" if chars else alphabet, extra_chars=chars or extra_chars,
+                    lm_weight=use_lm_w, prefix=prefix, suffix=suffix, margin=margin, min_gap=min_gap,
+                    backend=backend, frames=luma_crops, search_fonts=font is None and not fixed_latin,
+                    phys_gate=phys_gate, rescorer=rescorer,
                 )
+                if en_alt and en_alt.metrics.rmse <= reg.raw_engine_meta["search_rmse"] + 0.5:
+                    reg = en_alt
+            reg.region_id, reg.box = rid, box
+            if original_spec.kind == "pixel_scatter":
+                reg.spec = original_spec
+            results_by_orig[oi] = reg
+            blind_resolved.add(oi)
+            continue
+
+        # Explicit fixed-grid stochastic callers
+        if not _is_prop(spec):
+            use_sz = int(size) if size is not None else max(16, int(round(luma_crops[0].shape[0] * 0.65)))
+            reg = solve_stochastic_line(
+                luma_crops, spec, font_path=resolve_font("en" if lang == "en" else "zh", explicit=font), size=use_sz,
+                x=float(x if x is not None else 4.0), baseline=float(baseline if baseline is not None else luma_crops[0].shape[0] * 0.78),
+                advance=float(advance if advance is not None else (use_sz if lang != "en" else round(use_sz * 0.62))),
+                count=int(count if count is not None else max(1, int(round(luma_crops[0].shape[1] / max(1.0, float(use_sz)))))),
+                alphabet_name=alphabet, extra_chars=extra_chars, lang="en" if lang == "en" else "zh",
+                lm_weight=use_lm_w, margin=margin, min_gap=min_gap, prefix=prefix, suffix=suffix, backend=backend,
+            )
             reg.region_id, reg.box = rid, box
             if mode == "auto" and reg.engine == "unmosaic.stochastic":
                 reg.escalated_to_stochastic = True
@@ -370,12 +437,12 @@ def solve(
 
         # Explicit charset / lang="en" / blur / constrained proportional lattice
         use_cs = charset or ("0123456789.-+:" if alphabet == "numeric" else ("abcdefghijklmnopqrstuvwxyz " if alphabet == "lower" else ("0123456789abcdef" if lang == "mixed" else "abcdefghijklmnopqrstuvwxyz0123456789 ")))
-        use_fonts = [resolve_font("en" if lang == "en" else "zh", explicit=font)] if font is not None else (_en_ui_fonts(use_cs, None) if (charset is None and lang in ("en", "auto")) else None)
+        use_fonts = [resolve_font("en" if lang == "en" else "zh", explicit=font)] if font is not None else (_en_ui_fonts(use_cs, None) if (lang in ("en", "auto") and (charset is None or spec.kind in BLUR_KINDS)) else None)
         use_lang = "en" if lang in ("en", "auto", "mixed") else "zh"
         is_ml = len(prop_indices) == 2 and bool(subseq or not_substr)
         is_single = len(prop_indices) == 1
         use_cal = _with_shift(shared_cal, box.x) if (shared_cal is not None and (is_ml or _same_bubble(shared_anchor["box"], shared_anchor["wm"], box, wm_row, float(spec.block_x)))) else None
-        p_reg, cal = solve_proportional_lattice(
+        p_reg, cal = _solve_proportional(
             rgb_crops, spec, charset=use_cs, font_paths=use_fonts, size=size,
             calibration=use_cal, lang=use_lang, lm_weight=use_lm_w, margin=margin, min_gap=min_gap,
             subseq=subseq if (is_single or is_ml) else "", not_substr=not_substr if (is_single or is_ml) else "",
@@ -449,7 +516,7 @@ def solve(
 
     report.regions = [results_by_orig[i] for i in sorted(results_by_orig)]
     if diff_out is not None and compare and report.regions:
-        vrep = verify(primary, compare, mode=mode, font=font, size=size, block=block, sigma=sigma, jitter=jitter, scatter=scatter, noise_std=noise_std, rect=rect, x=x, baseline=baseline, advance=advance, backend=backend, margin=margin, diff_out=diff_out)
+        vrep = verify(primary, compare, mode=mode, font=font, size=size, block=block, sigma=sigma, box_radius=box_radius, box_passes=box_passes, jitter=jitter, scatter=scatter, noise_std=noise_std, rect=rect, x=x, baseline=baseline, advance=advance, backend=backend, margin=margin, diff_out=diff_out)
         report.diff_image = vrep.diff_image
     return report
 
@@ -463,6 +530,8 @@ def verify(
     size: int | None = None,
     block: float | None = None,
     sigma: float | None = None,
+    box_radius: int | None = None,
+    box_passes: int | None = None,
     jitter: float | None = None,
     scatter: int | None = None,
     noise_std: float | None = None,
@@ -481,21 +550,27 @@ def verify(
         raise ValueError("verify requires at least one candidate string")
     full_img = _load_luma(Path(image_path))
     crop, box = (full_img[rect[1] : rect[1] + rect[3], rect[0] : rect[0] + rect[2]], RegionBox(*map(int, rect))) if rect is not None else (full_img, RegionBox(0, 0, full_img.shape[1], full_img.shape[0]))
-    spec = _apply_spec_overrides(probe_region_degradation(crop), mode=mode, block=block, sigma=sigma, jitter=jitter, scatter=scatter, noise_std=noise_std)
+    spec = _apply_spec_overrides(probe_region_degradation(crop), mode=mode, block=block, sigma=sigma, box_radius=box_radius, box_passes=box_passes, jitter=jitter, scatter=scatter, noise_std=noise_std)
     spec.sample_dx, spec.sample_dy = sampling_dx, sampling_dy
     is_cjk = any(ord(ch) > 127 for s in candidates for ch in s)
     use_font = resolve_font("zh" if is_cjk else "en", explicit=font)
     use_size = int(size) if size is not None else max(16, int(round(crop.shape[0] * 0.65)))
     use_adv = float(advance) if advance is not None else float(use_size if is_cjk else round(use_size * 0.62))
+    if spec.kind in BLUR_KINDS and advance is None and not is_cjk:
+        use_adv = None
     clean_preds = [render_line(s, use_font, size=use_size, width=crop.shape[1], height=crop.shape[0], x=float(x if x is not None else 4.0), baseline=float(baseline if baseline is not None else round(crop.shape[0] * 0.78)), advance=use_adv, fg=spec.fg, bg=spec.bg, backend=backend) for s in candidates]
     diff_items: list[tuple[str, np.ndarray, float]] = []
     cand_results: list[CandidateResult] = []
     if spec.is_stochastic:
-        hists, mins, maxs = build_block_distributions(np.stack(clean_preds, axis=0), spec, n_bins=16)
-        scores = score_marginal_log_likelihood(extract_block_values(crop, spec), hists, mins, maxs, obs_sigma=max(10.0, spec.noise_std * 1.5 + 4.0), dither_bound=spec.dither_bound)
+        if spec.kind == "frosted_glass":
+            scores, expected = score_frosted_glass(np.stack(clean_preds), crop, spec)
+        else:
+            hists, mins, maxs = build_block_distributions(np.stack(clean_preds, axis=0), spec, n_bins=16)
+            scores = score_marginal_log_likelihood(extract_block_values(crop, spec), hists, mins, maxs, obs_sigma=max(10.0, spec.noise_std * 1.5 + 4.0), dither_bound=spec.dither_bound)
         best_text, tied_best, _gap, is_unc, _cred, _top = calibrate_ties(scores, candidates, margin=margin, is_log_lik=True)
         for i, s in enumerate(candidates):
-            det_p = apply_forward(clean_preds[i], DegradationSpec(kind="mean_srgb", block_x=spec.block_x, block_y=spec.block_y, fg=spec.fg, bg=spec.bg))
+            det_p = (expected[i] if spec.kind == "frosted_glass" else
+                     apply_forward(clean_preds[i], DegradationSpec(kind="mean_srgb", block_x=spec.block_x, block_y=spec.block_y, fg=spec.fg, bg=spec.bg)))
             m = score_residual(det_p, crop, spec=spec)
             m.log_likelihood = round(float(scores[i]), 4)
             cand_results.append(CandidateResult(text=s, score=round(float(scores[i]), 4), engine="unmosaic.verify", metrics=m, is_log_lik=True))

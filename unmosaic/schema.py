@@ -6,8 +6,9 @@ import json, math
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-DEGRADATION_KINDS = ("mean_srgb", "mean_linear", "point_sample", "gaussian_blur", "stochastic_point", "jittered_mean", "pixel_scatter")
-STOCHASTIC_KINDS = ("stochastic_point", "jittered_mean", "pixel_scatter")
+BLUR_KINDS = ("gaussian_blur", "box_blur", "frosted_glass")
+DEGRADATION_KINDS = ("mean_srgb", "mean_linear", "point_sample", *BLUR_KINDS, "stochastic_point", "jittered_mean", "pixel_scatter")
+STOCHASTIC_KINDS = ("stochastic_point", "jittered_mean", "pixel_scatter", "frosted_glass")
 
 
 @dataclass
@@ -31,6 +32,8 @@ class DegradationSpec:
     colorspace: str = "srgb"
     fg: int = 0
     bg: int = 255
+    box_radius: int = 2
+    box_passes: int = 3
 
     def __post_init__(self) -> None:
         if self.kind not in DEGRADATION_KINDS:
@@ -47,6 +50,10 @@ class DegradationSpec:
             v = getattr(self, name)
             if not (math.isfinite(v) and v >= 0.0):
                 raise ValueError(f"{name} must be finite and >= 0, got {v!r}")
+        for name in ("box_radius", "box_passes"):
+            value = getattr(self, name)
+            if type(value) is not int or value < 1:
+                raise ValueError(f"{name} must be a positive integer")
         if self.scatter_radius < 0:
             raise ValueError(f"scatter_radius must be >= 0, got {self.scatter_radius!r}")
         if self.colorspace not in ("srgb", "linear"):
