@@ -98,3 +98,46 @@ def test_native_point_dp_recovers_all_two_character_synthetic_lines():
         assert expected in native_texts, (
             f"native point-DP missed {expected!r}; returned {native_texts}"
         )
+
+
+
+def test_native_trie_dp_recovers_synthetic_two_character_words():
+    if not has_native_core():
+        import pytest
+        pytest.skip("native Rust core is not built")
+
+    from unmosaic.lattice import _render_full_line_alpha
+    from unmosaic.native import dp_trie_variable_width
+
+    charset = "ab"
+    sprites = np.zeros((2, 3, 3), dtype=np.float32)
+    sprites[0, 1, 0] = 1.0
+    sprites[1, 1, 2] = 1.0
+    advances = np.asarray([2.0, 2.0], dtype=np.float32)
+    xs_rel = np.arange(7, dtype=np.int32)
+    ys_rel = np.asarray([0], dtype=np.int32)
+    trie = {
+        "edge_off": np.asarray([0, 2, 4, 6, 6, 6, 6, 6], dtype=np.int32),
+        "edge_ch": np.asarray([0, 1, 0, 1, 0, 1], dtype=np.int32),
+        "edge_to": np.asarray([1, 2, 3, 4, 5, 6], dtype=np.int32),
+        "word_cost": np.asarray([-1, -1, -1, 0, 0, 0, 0], dtype=np.float32),
+        "min_cost": np.zeros(7, dtype=np.float32),
+        "space_id": -1,
+        "n_nodes": 7,
+    }
+
+    for expected in ("aa", "ab", "ba", "bb"):
+        _, rendered = _render_full_line_alpha(
+            expected, np.zeros((1, 7), dtype=np.float32),
+            sprites, advances, 3, 3, 1, 0, charset, 0.0, 0.0,
+            xs_rel, ys_rel,
+        )
+        obs = rendered[None, ...]
+        native = dp_trie_variable_width(
+            obs, xs_rel, ys_rel, sprites, advances, 1, 0, 0, 0, trie,
+            model=0, q=2, lm_scale=0.0, beam_k=32, top_k=32, max_len=2,
+        )
+        native_texts = ["".join(charset[i] for i in ids) for _, _, ids, _ in native]
+        assert expected in native_texts, (
+            f"native Trie DP missed {expected!r}; returned {native_texts}"
+        )
