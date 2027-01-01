@@ -1,9 +1,14 @@
-"""Single-glyph CJK sampler for the v6 coarse classifier.
+"""Single-glyph CJK sampler for the coarse classifier.
 
-Glyphs are rasterized once per font into a small 32 x 32 bank, then every batch
-picks a random font and applies a GPU mosaic. The crop follows the training
-contract: x = pen start, y = baseline - 0.86 * size, side = size, resampled to
-32 x 32. Ink is 0 paper / 1 full ink.
+Glyphs are rasterized once per font into a small bank, then every batch picks a
+random font and applies a GPU mosaic. The crop follows the training contract:
+x = pen start, y = baseline - 0.86 * size, side = size. Ink is 0 paper / 1 full
+ink.
+
+Real images mosaic at the source glyph size and only then shrink the frame, so
+``native_sizes`` builds one bank per source size, mosaics at that size and
+antialias-resamples to 32 x 32 afterwards. An empty ``native_sizes`` keeps the
+older order, render at 48 px, crop, resample to 32, then mosaic.
 """
 
 from __future__ import annotations
@@ -19,6 +24,13 @@ RENDER_SIZE = 48
 PAD = 12
 BLOCK_TABLE = 1024
 EXCLUDED_FONT_NAMES = ("pingfangsc", "vivo", "simsun")
+STRENGTH_RANGE = (0.07, 0.29)
+WIDTH_RANGE = (2, 9)
+WIDTH_FLOOR = 2
+MIXED_SNAP_CHANCE = 0.5
+BLEND_SHARE = 0.06
+EDGE_POLLUTION_CHANCE = 0.25
+PHASE_Y_ALIGNED_SHARE = 0.75
 
 
 def _font_candidates(root: Path) -> list[Path]:
@@ -54,34 +66,73 @@ def _coverage(path: Path, charset: str) -> np.ndarray:
     return np.asarray([face.get_char_index(ord(ch)) != 0 for ch in charset], dtype=bool)
 
 
-def _tile(sprites: np.ndarray, base_y: int, x_pad: int, size: int) -> torch.Tensor:
-    """Crop x = pen start, y = baseline - 0.86 * size, side = size, then 32 x 32."""
+def _tile(sprites: np.ndarray, base_y: int, x_pad: int, size: int, out_size: int | None = IMAGE_SIZE) -> torch.Tensor:
+    """Crop x = pen start, y = baseline - 0.86 * size, side = size."""
     y0 = int(round(base_y - 0.86 * size))
     x0 = int(x_pad)
     tiles = sprites[:, y0 : y0 + size, x0 : x0 + size]
     out = torch.from_numpy(np.ascontiguousarray(tiles, dtype=np.float32)).unsqueeze(1)
-    if size != IMAGE_SIZE:
-        out = F.interpolate(out, size=(IMAGE_SIZE, IMAGE_SIZE), mode="bilinear", align_corners=False, antialias=True)
+    if out_size is not None and size != out_size:
+        out = F.interpolate(out, size=(out_size, out_size), mode="bilinear", align_corners=False, antialias=True)
     return out.clamp_(0.0, 1.0)
 
 
 def sample_mix(n: int, *, device, generator=None) -> torch.Tensor:
-    """Per-sample blend: 20% pure point, 30% pure block mean, rest mean-biased."""
+    """Per-sample blend from the same plan ``GlyphSampler`` draws from."""
     return sample_mix_plan(n, device=device, generator=generator)[0]
 
 
 def sample_mix_plan(n: int, *, device, generator=None) -> tuple[torch.Tensor, torch.Tensor]:
-    """Per-sample blend plus a per-block snap chance, negative when the blend applies.
+    """Per-sample fill plus a per-block snap chance, negative when the blend applies.
 
-    20% pure point, 30% pure block mean, 30% pick mean or point per block with a
-    sample-specific chance, and 20% stay mean-biased blends inside ``[0, 0.5)``.
+    Synthesis paints one fill per line, so the draw mimics a whole line: block
+    mean, a single sampled point, or a per-block coin flip between the two at
+    ``MIXED_SNAP_CHANCE``. The remaining ``BLEND_SHARE`` keeps continuous
+    mean-to-point blends so the coarse stage still sees partial fills.
     """
     kind = torch.rand(n, device=device, generator=generator)
     draw = torch.rand(n, device=device, generator=generator)
-    chance = 0.1 + 0.8 * torch.rand(n, device=device, generator=generator)
-    mix = torch.where(kind < 0.2, torch.ones_like(draw), torch.where(kind < 0.5, torch.zeros_like(draw), draw * 0.5))
-    block_prob = torch.where((kind >= 0.5) & (kind < 0.8), chance, torch.full_like(chance, -1.0))
+    share = (1.0 - BLEND_SHARE) / 3.0
+    point_end = 2.0 * share
+    mixed_end = 3.0 * share
+    mix = torch.where(
+        kind < share,
+        torch.zeros_like(draw),
+        torch.where(kind < point_end, torch.ones_like(draw), draw * 0.5),
+    )
+    block_prob = torch.where(
+        (kind >= point_end) & (kind < mixed_end),
+        torch.full_like(draw, MIXED_SNAP_CHANCE),
+        torch.full_like(draw, -1.0),
+    )
     return mix, block_prob
+
+
+def sample_widths(n: int, *, device, generator=None, base_size: int = IMAGE_SIZE) -> torch.Tensor:
+    """Block width in source pixels for a glyph of ``base_size`` at 0.07..0.29 strength."""
+    low, high = STRENGTH_RANGE
+    draw = torch.rand(n, device=device, generator=generator) * (high - low) + low
+    width = (draw * base_size).round().to(torch.long)
+    ceiling = max(WIDTH_FLOOR, int(round(high * base_size)))
+    return width.clamp(WIDTH_FLOOR, ceiling)
+
+
+def sample_phase(n: int, widths: torch.Tensor, *, device, generator=None) -> tuple[torch.Tensor, torch.Tensor]:
+    """Phase of the block grid relative to the training crop.
+
+    The source mosaic starts 0..3 px above the crop top, so an aligned grid needs
+    ``phase_y == pad (mod width)``. A minority of samples draw a fully random
+    vertical phase so the model does not depend on a known crop phase, and the
+    horizontal phase stays uniform because the crop origin and the mosaic origin
+    are the same column but a different multiple of the block width.
+    """
+    pad = torch.randint(0, 4, (n,), device=device, generator=generator)
+    aligned = pad % widths
+    free_y = (torch.rand(n, device=device, generator=generator) * widths.to(torch.float32)).to(torch.long)
+    use_aligned = torch.rand(n, device=device, generator=generator) < PHASE_Y_ALIGNED_SHARE
+    phase_y = torch.where(use_aligned, aligned, free_y)
+    phase_x = (torch.rand(n, device=device, generator=generator) * widths.to(torch.float32)).to(torch.long)
+    return phase_y, phase_x
 
 
 def mosaic(
@@ -97,9 +148,14 @@ def mosaic(
     noise: float = 0.0,
     generator=None,
 ) -> torch.Tensor:
-    """Quantize ink into blocks aligned to x0 = ((x + phase) // w) * w - phase."""
+    """Quantize ink into blocks aligned to x0 = ((x + phase) // w) * w - phase.
+
+    The frame side is taken from ``images`` so a batch can be mosaicked at its
+    native glyph size before it is resampled to 32 x 32.
+    """
     n = images.shape[0]
     dev = images.device
+    side = images.shape[-1]
     w = widths.reshape(n, 1, 1, 1).to(torch.long)
     ph_y = phase_y.reshape(n, 1, 1, 1).to(torch.long)
     ph_x = phase_x.reshape(n, 1, 1, 1).to(torch.long)
@@ -111,8 +167,8 @@ def mosaic(
     hp, wp = padded.shape[2], padded.shape[3]
     cum = F.pad(padded, (1, 0, 1, 0)).cumsum(2).cumsum(3).reshape(n, (hp + 1) * (wp + 1))
 
-    rows = torch.arange(IMAGE_SIZE, device=dev).reshape(1, 1, IMAGE_SIZE, 1)
-    cols = torch.arange(IMAGE_SIZE, device=dev).reshape(1, 1, 1, IMAGE_SIZE)
+    rows = torch.arange(side, device=dev).reshape(1, 1, side, 1)
+    cols = torch.arange(side, device=dev).reshape(1, 1, 1, side)
     by = (rows + ph_y) // w
     bx = (cols + ph_x) // w
     y0 = torch.minimum((by * w - ph_y + PAD + sh_y).clamp_min(0), (hp - w).expand(n, 1, 1, 1))
@@ -121,26 +177,27 @@ def mosaic(
     x1 = torch.minimum(x0 + w, torch.full_like(x0, wp))
 
     def corners(yy: torch.Tensor, xx: torch.Tensor) -> torch.Tensor:
-        return cum.gather(1, (yy * (wp + 1) + xx).reshape(n, -1)).reshape(n, 1, IMAGE_SIZE, IMAGE_SIZE)
+        return cum.gather(1, (yy * (wp + 1) + xx).reshape(n, -1)).reshape(n, 1, side, side)
 
     mean_img = (corners(y1, x1) - corners(y0, x1) - corners(y1, x0) + corners(y0, x0)) / (wt * wt)
 
-    block = (by * IMAGE_SIZE + bx).clamp(0, BLOCK_TABLE - 1).reshape(n, -1)
-    table = torch.rand(n, BLOCK_TABLE, 2, device=dev, generator=generator)
-    jy = (table[:, :, 0].gather(1, block) * wt.reshape(n, 1)).to(torch.long).reshape(n, 1, IMAGE_SIZE, IMAGE_SIZE)
-    jx = (table[:, :, 1].gather(1, block) * wt.reshape(n, 1)).to(torch.long).reshape(n, 1, IMAGE_SIZE, IMAGE_SIZE)
+    table_blocks = side * side if side != IMAGE_SIZE else BLOCK_TABLE
+    block = (by * side + bx).clamp(0, table_blocks - 1).reshape(n, -1)
+    table = torch.rand(n, table_blocks, 2, device=dev, generator=generator)
+    jy = (table[:, :, 0].gather(1, block) * wt.reshape(n, 1)).to(torch.long).reshape(n, 1, side, side)
+    jx = (table[:, :, 1].gather(1, block) * wt.reshape(n, 1)).to(torch.long).reshape(n, 1, side, side)
     py = torch.minimum(y0 + jy, torch.full_like(y0, hp - 1))
     px = torch.minimum(x0 + jx, torch.full_like(x0, wp - 1))
-    point_img = padded.reshape(n, -1).gather(1, (py * wp + px).reshape(n, -1)).reshape(n, 1, IMAGE_SIZE, IMAGE_SIZE)
+    point_img = padded.reshape(n, -1).gather(1, (py * wp + px).reshape(n, -1)).reshape(n, 1, side, side)
 
     weight = mix.reshape(n, 1, 1, 1).to(images.dtype)
     if block_prob is not None:
-        roll = torch.rand(n, BLOCK_TABLE, device=dev, generator=generator).gather(1, block)
+        roll = torch.rand(n, table_blocks, device=dev, generator=generator).gather(1, block)
         chance = block_prob.reshape(n, 1, 1, 1).to(images.dtype)
-        weight = torch.where(chance >= 0, (roll.reshape(n, 1, IMAGE_SIZE, IMAGE_SIZE) < chance.clamp_min(0)).to(images.dtype), weight)
+        weight = torch.where(chance >= 0, (roll.reshape(n, 1, side, side) < chance.clamp_min(0)).to(images.dtype), weight)
     out = torch.lerp(mean_img, point_img, weight)
     if noise > 0.0:
-        out = out + torch.randn(n, 1, IMAGE_SIZE, IMAGE_SIZE, device=dev, generator=generator) * float(noise)
+        out = out + torch.randn(n, 1, side, side, device=dev, generator=generator) * float(noise)
     return out.clamp_(0.0, 1.0)
 
 
@@ -151,19 +208,27 @@ def _paste_neighbors(images, others, hit, left, width):
     band in pixels. Only the outermost columns move, so no ink appears above or
     below the glyph.
     """
-    n, dev = images.shape[0], images.device
-    cols = torch.arange(IMAGE_SIZE, device=dev).reshape(1, 1, 1, IMAGE_SIZE).expand(n, 1, IMAGE_SIZE, IMAGE_SIZE)
+    n, dev, side = images.shape[0], images.device, images.shape[-1]
+    cols = torch.arange(side, device=dev).reshape(1, 1, 1, side).expand(n, 1, side, side)
     span = width.reshape(n, 1, 1, 1).expand_as(cols)
     touch = left.reshape(n, 1, 1, 1).expand_as(cols)
-    src = torch.where(touch, cols + IMAGE_SIZE - span, cols - IMAGE_SIZE + span).clamp_(0, IMAGE_SIZE - 1)
-    keep = hit.reshape(n, 1, 1, 1).expand_as(cols) & torch.where(touch, cols < span, cols >= IMAGE_SIZE - span)
+    src = torch.where(touch, cols + side - span, cols - side + span).clamp_(0, side - 1)
+    keep = hit.reshape(n, 1, 1, 1).expand_as(cols) & torch.where(touch, cols < span, cols >= side - span)
     return torch.where(keep, others.gather(3, src), images)
 
 
 class GlyphSampler:
     """Random single-glyph mosaic sampler shared by training and evaluation."""
 
-    def __init__(self, charset: str, device, seed: int = 0, root: Path | None = None) -> None:
+    def __init__(
+        self,
+        charset: str,
+        device,
+        seed: int = 0,
+        root: Path | None = None,
+        native_sizes: tuple[int, ...] | None = None,
+        legacy_share: float = 0.25,
+    ) -> None:
         self.charset = "".join(dict.fromkeys(charset))
         if not self.charset:
             raise ValueError("charset is empty")
@@ -178,6 +243,12 @@ class GlyphSampler:
         self.bank, self.valid = self._build_bank()
         self.bank = self.bank.to(self.device)
         self.valid = self.valid.to(self.device)
+        self.native_sizes = tuple(sorted({int(size) for size in (native_sizes or ())}))
+        self.legacy_share = 0.0 if not self.native_sizes else min(1.0, max(0.0, float(legacy_share)))
+        self._native_banks: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        for size in self.native_sizes:
+            bank, valid = self._build_native_bank(size)
+            self._native_banks[size] = (bank, valid.to(self.device))
 
     def _discover_fonts(self) -> list[Path]:
         found = []
@@ -216,34 +287,109 @@ class GlyphSampler:
         scores = scores.masked_fill(~self.valid[:, labels], -1.0)
         return self.bank[scores.argmax(dim=0), labels]
 
-    def _pollute_edges(self, images: torch.Tensor) -> torch.Tensor:
-        """Press a random other glyph flush against the left or right edge."""
+    def _build_native_bank(self, size: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Rasterize the charset at its source glyph size, before any resample."""
+        from unmosaic.raster import render_sprite_bank
+
+        banks, valids = [], []
+        for path in self.fonts:
+            sprites, _adv, _grad, _h, _w, base_y, x_pad = render_sprite_bank(path, size, self.charset)
+            banks.append(_tile(sprites, base_y, x_pad, size, out_size=None))
+            valids.append(torch.from_numpy(_coverage(path, self.charset)))
+        valid = torch.stack(valids)
+        bank = torch.stack(banks).masked_fill(~valid[:, :, None, None, None], 0.0)
+        return bank.contiguous().to(self.device), valid.contiguous()
+
+    def _pick_native(self, labels: torch.Tensor, size: int) -> torch.Tensor:
+        """Draw one glyph per label at native size from a font that covers it."""
+        bank, valid = self._native_banks[size]
+        scores = torch.rand(len(self.fonts), labels.shape[0], device=self.device, generator=self._aug_gen)
+        scores = scores.masked_fill(~valid[:, labels], -1.0)
+        return bank[scores.argmax(dim=0), labels]
+
+    def _pollute_edges(self, images: torch.Tensor, scale: float = 1.0, picker=None) -> torch.Tensor:
+        """Press a random other glyph flush against the left or right edge.
+
+        The neighbour must be drawn at the same side as ``images``, so native-size
+        batches pass a picker bound to their own bank.
+        """
         n, dev, gen = images.shape[0], self.device, self._aug_gen
-        hit = torch.rand(n, device=dev, generator=gen) < 0.25
+        hit = torch.rand(n, device=dev, generator=gen) < EDGE_POLLUTION_CHANCE
         left = torch.rand(n, device=dev, generator=gen) < 0.5
-        width = torch.randint(1, 4, (n,), device=dev, generator=gen)
+        band = torch.randint(1, 4, (n,), device=dev, generator=gen).to(torch.float32) * float(scale)
+        width = band.round().to(torch.long).clamp_(1, max(1, int(round(3 * float(scale)))))
         labels = torch.randint(0, len(self.charset), (n,), generator=self._cpu_gen).to(dev)
-        return _paste_neighbors(images, self._pick(labels), hit, left, width)
+        others = self._pick(labels) if picker is None else picker(labels)
+        return _paste_neighbors(images, others, hit, left, width)
 
     def _augment(self, images: torch.Tensor) -> torch.Tensor:
         n = images.shape[0]
         dev = self.device
         gen = self._aug_gen
-        gain = 0.9 + 0.2 * torch.rand(n, 1, 1, 1, device=dev, generator=gen)
+        gain = 0.92 + 0.16 * torch.rand(n, 1, 1, 1, device=dev, generator=gen)
         images = self._pollute_edges((images * gain).clamp_(0.0, 1.0))
-        widths = (3 + (torch.rand(n, device=dev, generator=gen) ** 1.4 * 8).floor().to(torch.long)).clamp(3, 10)
-        phase_y = (torch.rand(n, device=dev, generator=gen) * widths.to(images.dtype)).to(torch.long)
-        phase_x = (torch.rand(n, device=dev, generator=gen) * widths.to(images.dtype)).to(torch.long)
-        shift_y = torch.randint(-2, 3, (n,), device=dev, generator=gen) + torch.randint(-1, 2, (n,), device=dev, generator=gen)
+        widths = sample_widths(n, device=dev, generator=gen)
+        phase_y, phase_x = sample_phase(n, widths, device=dev, generator=gen)
+        shift_y = torch.randint(-1, 2, (n,), device=dev, generator=gen)
         shift_x = torch.randint(-2, 3, (n,), device=dev, generator=gen) + torch.randint(-1, 2, (n,), device=dev, generator=gen)
         mix, block_prob = sample_mix_plan(n, device=dev, generator=gen)
         return mosaic(
-            images, widths, phase_y, phase_x, shift_y, shift_x, mix, block_prob=block_prob, noise=0.02, generator=gen
+            images, widths, phase_y, phase_x, shift_y, shift_x, mix, block_prob=block_prob, noise=0.01, generator=gen
+        )
+
+    def _augment_native(self, images: torch.Tensor, size: int) -> torch.Tensor:
+        """Mosaic at the source glyph size, then let the caller shrink to 32 x 32."""
+        n = images.shape[0]
+        dev = self.device
+        gen = self._aug_gen
+        scale = size / float(IMAGE_SIZE)
+        gain = 0.92 + 0.16 * torch.rand(n, 1, 1, 1, device=dev, generator=gen)
+        pick = lambda neighbours: self._pick_native(neighbours, size)
+        images = self._pollute_edges((images * gain).clamp_(0.0, 1.0), scale=scale, picker=pick)
+        widths = sample_widths(n, device=dev, generator=gen, base_size=size)
+        phase_y, phase_x = sample_phase(n, widths, device=dev, generator=gen)
+        shift_y = torch.randint(-1, 2, (n,), device=dev, generator=gen)
+        shift_x = torch.randint(-2, 3, (n,), device=dev, generator=gen) + torch.randint(-1, 2, (n,), device=dev, generator=gen)
+        mix, block_prob = sample_mix_plan(n, device=dev, generator=gen)
+        return mosaic(
+            images, widths, phase_y, phase_x, shift_y, shift_x, mix, block_prob=block_prob, noise=0.01, generator=gen
         )
 
     def batch(self, batch_size: int) -> tuple[torch.Tensor, torch.Tensor]:
         """Return freshly mosaicked images and their charset labels on device."""
         if batch_size <= 0:
             raise ValueError("batch_size must be positive")
-        labels = torch.randint(0, len(self.charset), (batch_size,), generator=self._cpu_gen).to(self.device)
-        return self._augment(self._pick(labels)), labels.to(torch.long)
+        drawn = torch.randint(0, len(self.charset), (batch_size,), generator=self._cpu_gen)
+        labels = drawn.to(self.device)
+        use_native = bool(self.native_sizes) and float(torch.rand((), generator=self._cpu_gen)) >= self.legacy_share
+        if not use_native:
+            return self._augment(self._pick(labels)), labels.to(torch.long)
+        pick = int(torch.randint(0, len(self.native_sizes), (), generator=self._cpu_gen))
+        size = self.native_sizes[pick]
+        mosaic_native = self._augment_native(self._pick_native(labels, size), size)
+        if size == IMAGE_SIZE:
+            return mosaic_native, labels.to(torch.long)
+        shrunk = F.interpolate(mosaic_native, size=(IMAGE_SIZE, IMAGE_SIZE), mode="bilinear", align_corners=False, antialias=True)
+        return shrunk.clamp_(0.0, 1.0), labels.to(torch.long)
+
+    def describe(self) -> dict:
+        """Sampling parameters recorded with a run so a run can be reproduced."""
+        share = round((1.0 - BLEND_SHARE) / 3.0, 4)
+        return {
+            "fonts": [path.name for path in self.fonts],
+            "image_size": IMAGE_SIZE,
+            "block_width_range_at_32": list(WIDTH_RANGE),
+            "native_sizes": list(self.native_sizes),
+            "legacy_share": self.legacy_share,
+            "mosaic_order": "native-size mosaic then antialias to 32" if self.native_sizes else "resample to 32 then mosaic",
+            "block_strength_range": list(STRENGTH_RANGE),
+            "fill_weights": {"mean": share, "point": share, "mixed": share, "blend": BLEND_SHARE},
+            "mixed_snap_chance": MIXED_SNAP_CHANCE,
+            "phase_y": {"aligned_share": PHASE_Y_ALIGNED_SHARE, "aligned": "pad % width, pad in 0..3", "free": "uniform"},
+            "phase_x": "uniform inside one block",
+            "shift_y": [-1, 1],
+            "shift_x": [-3, 3],
+            "edge_pollution": EDGE_POLLUTION_CHANCE,
+            "gain": [0.92, 1.08],
+            "noise": 0.01,
+        }

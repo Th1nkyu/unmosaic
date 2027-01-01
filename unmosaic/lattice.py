@@ -2241,13 +2241,16 @@ def _refine_cjk_means(winners: list[tuple[float, _CjkConfig]], runners: list[tup
 def solve_cjk_or_mixed_lattice(
     targets: list[np.ndarray], spec: DegradationSpec, *, font_paths: list[Path] | None = None,
     size: int | None = None, count: int | None = None, pert_r: int | None = None,
-    lm_weight: float = 0.25, top_n_chars: int = 2000, margin: float = 0.0,
+    lm_weight: float = 0.25, top_n_chars: int | None = None, margin: float = 0.0,
     calibration: dict[str, Any] | None = None, allow_mixed: bool = False,
     likelihood_model: str | int | None = None, rescorer: SentenceRescorer | None = None,
     phys_gate: float | None = None, native_grid: NativeGrid | None = None,
     cjk_onnx: Path | str | None = None,
 ) -> tuple[RegionResult, dict[str, Any]]:
     """Unified CJK slot / mixed CJK+ASCII+punct lattice decoder backed by Rust cjk_slot_batch."""
+    auto_charset = top_n_chars is None
+    if auto_charset:
+        top_n_chars = 2000
     if not targets:
         raise ValueError("targets must contain at least one frame")
     if (spec.kind == "point_sample" and len(targets) > 1 and count and size and font_paths
@@ -2349,6 +2352,18 @@ def solve_cjk_or_mixed_lattice(
                                                 size=size, count=count, spec=spec, evidence=onnx_evidence)
             if screened is not None and onnx_info.get("status") == "ok":
                 s1_chars = screened
+    # Random-block decoding has its own full-alphabet pass after alignment.
+    # Limit the intermediate GMM origin search to the screened bank when the
+    # line geometry is supplied and the network provided real slot evidence.
+    origin_ids = None
+    if ("logits" in onnx_evidence and size is not None and count is not None and not allow_mixed
+            and spec.kind == "stochastic_point" and model == MODEL_GMM_EXACT
+            and len(onnx_evidence["slots"]) == count and len(cand_grids) == 1
+            and not cand_grids[0].is_alternating and spec.block_x == round(spec.block_x)
+            and spec.block_y == round(spec.block_y) and min(spec.block_x, spec.block_y) >= 2
+            and size > 4 * max(spec.block_x, spec.block_y)):
+        keep = set(s1_chars)
+        origin_ids = np.array([i for i, ch in enumerate(charset) if ch in keep], dtype=np.int32)
     # A single explicit font at a known size on one grid must reach the same
     # full-scope sprite bank in S2. Render it once here so the S1 subset is a
     # plain index instead of a second render of overlapping characters.
@@ -2475,7 +2490,8 @@ def solve_cjk_or_mixed_lattice(
                     starts = list(dict.fromkeys(v - round(adv) if v >= adv else v for v in starts))
                 j_sx, j_br, j_nc = zip(*[(sx0, br, n_ch) for br in range(max(4, br_c - 2), br_c + 3)
                                         for sx0 in starts if sx0 >= -(bm_w2 // 2) for n_ch in n_opts])
-                tots, _, _ = cjk_slot_batch(obs_st, g_cur.xs_rel, g_cur.ys_rel, sp_f, by_f, xp_f, adv, np.array(j_sx, dtype=np.int32), np.array(j_br, dtype=np.int32), np.array(j_nc, dtype=np.int32), grad2=g2_f, model=model, pert_r=use_pert_r, sigma_obs=sigma_obs, sigma_pos=sigma_pos, pen_n=pen_n, box_mean_w=bm_w2, k_slot=64, best_bound=(best_cfg_score + (0.015 if use_box_mean else 1e-3) if best_cfg_score < INF_COST * 0.5 else INF_COST))
+                origin_bank = sp_f if origin_ids is None else sp_f[origin_ids]
+                tots, _, _ = cjk_slot_batch(obs_st, g_cur.xs_rel, g_cur.ys_rel, origin_bank, by_f, xp_f, adv, np.array(j_sx, dtype=np.int32), np.array(j_br, dtype=np.int32), np.array(j_nc, dtype=np.int32), grad2=g2_f, model=model, pert_r=use_pert_r, sigma_obs=sigma_obs, sigma_pos=sigma_pos, pen_n=pen_n, box_mean_w=bm_w2, k_slot=64, best_bound=(best_cfg_score + (0.015 if use_box_mean else 1e-3) if best_cfg_score < INF_COST * 0.5 else INF_COST))
                 bi = int(np.argmin(tots))
                 score = float(tots[bi])
                 if score >= INF_COST * 0.5:
@@ -2531,6 +2547,7 @@ def solve_cjk_or_mixed_lattice(
         # beam can hide all zero-residual continuations of a rare character.
         eff_lm_w = lm_weight * 2.0 * max(0.005, raw_rmse) ** 2 * n_pix / max(1, n_active)
     uni_bias = 0.15 if model != MODEL_EXACT else 0.5
+    joint = None
     audit_slots = None
     if win_bm is not None and model != MODEL_GMM_EXACT:
         v_cands, phys_only_text, win_unc, audit_slots = _decode_cjk_box_mean_final(
@@ -2540,14 +2557,73 @@ def solve_cjk_or_mixed_lattice(
             fit=proposal.fit if proposal is not None else None,
         )
     else:
-        _, slot_mat, win_unc = cjk_slot_batch(win_obs_st, win_g.xs_rel, win_g.ys_rel, sp_w, by_w, xp_w, win_adv, np.array([win_sx0], dtype=np.int32), np.array([win_br], dtype=np.int32), np.array([win_n], dtype=np.int32), grad2=g2_w, model=model, pert_r=use_pert_r, sigma_obs=sigma_obs, sigma_pos=sigma_pos, pen_n=pen_n, return_matrix=True)
-        assert slot_mat is not None
-        slot_costs = [slot_mat[t] for t in range(win_n)]
+        def slot_matrix(ids=None):
+            _, mat, outside = cjk_slot_batch(
+                win_obs_st, win_g.xs_rel, win_g.ys_rel, sp_w if ids is None else sp_w[ids],
+                by_w, xp_w, win_adv, np.array([win_sx0], dtype=np.int32), np.array([win_br], dtype=np.int32),
+                np.array([win_n], dtype=np.int32), grad2=g2_w, model=model, pert_r=use_pert_r,
+                sigma_obs=sigma_obs, sigma_pos=sigma_pos, pen_n=pen_n, return_matrix=True)
+            assert mat is not None
+            if ids is not None:
+                full = np.full((win_n, len(charset)), INF_COST, dtype=np.float32)
+                full[:, ids] = mat
+                mat = full
+            return mat, outside
+
+        slot_mat, win_unc = slot_matrix(origin_ids)
+        if (cjk_onnx is not None and onnx_info is not None and not allow_mixed
+                and model == MODEL_GMM_EXACT and spec.kind == "stochastic_point" and len(targets) == 1
+                and ("logits" in onnx_evidence or onnx_info.get("reason") == "sparse_grid")):
+            from unmosaic.cjk_joint import fit_joint
+            from unmosaic.cjk_topk import CjkModelError
+
+            # The CNN can nominate glyphs beyond the default frequency head.
+            # Reuse one larger, cacheable bank for those lines. Never expand
+            # an explicit caller limit or trust arbitrary model metadata as text.
+            joint_charset = charset
+            model_chars = onnx_evidence.get("charset", "")
+            # Equal frequencies can change order across NumPy releases, even
+            # at the 3500th entry. Validate against the training pool instead.
+            if auto_charset and len(model_chars) == 3500 and set(model_chars) <= set(_load_top_cjk_chars(4000)):
+                joint_charset = "".join(dict.fromkeys(charset + model_chars))
+            joint_coarse = slot_mat
+            if len(joint_charset) > len(charset):
+                joint_coarse = np.pad(slot_mat, ((0, 0), (0, len(joint_charset) - len(charset))),
+                                      constant_values=INF_COST)
+            hints = (win_nh, False) if win_nh and calibration is None else (win_nh,)
+            banks = {nh: render_sprite_bank(win_fp, float(win_sz), joint_charset, no_hint=nh,
+                                            backend=win_backend, params=win_rp) for nh in hints}
+            try:
+                joint = fit_joint(cjk_onnx, spec, win_g, banks={nh: bank[0] for nh, bank in banks.items()},
+                                  base_y=by_w, x_pad=xp_w,
+                                  size=win_sz, advance=win_adv, sx=win_sx0, baseline=win_br,
+                                  charset=joint_charset, coarse=joint_coarse, evidence=onnx_evidence)
+            except CjkModelError as exc:
+                onnx_info["joint"] = dict(status="error", reason=str(exc)[:160])
+            if joint is not None:
+                onnx_info["joint"] = dict(status="ok", **joint.diagnostics,
+                                          coarse_text="".join(charset[i] for i in slot_mat.argmin(axis=1)),
+                                          coarse_nll=float(win_unc + slot_mat.min(axis=1).sum(dtype=np.float64)))
+                onnx_evidence = joint.evidence
+                win_nh, win_sx0, win_br = joint.no_hint, joint.sx, joint.baseline
+                if joint_charset != charset:
+                    charset = joint_charset
+                    _, uni, bg_idx = _cjk_priors(charset)
+                sp_w, adv_w, _, hg_w, wg_w, by_w, xp_w = banks[win_nh]
+                win_unc = joint.outside
+                slot_mat = joint.physical
+            else:
+                onnx_info.setdefault("joint", dict(status="skipped", reason="unsupported_layout"))
+                if origin_ids is not None:
+                    slot_mat, win_unc = slot_matrix()
+        slot_costs = list(slot_mat)
         if sparse_point and raw_sse < 1e-9:
             # On a lossless point grid, an observed antialiased level can
             # disprove a character even if its neighbors form a common word.
             # Prune only the Viterbi paths. Keep raw costs for confidence.
             decode_costs = [np.where(row <= row.min() + 1e-9, row, INF_COST) for row in slot_costs]
+        elif joint is not None:
+            decode_costs = list(joint.physical + joint.penalty)
         else:
             decode_costs = slot_costs
         v_cands, phys_only_text = _viterbi_topk_cjk(decode_costs, charset, uni, bg_idx, eff_lm_w=eff_lm_w,
@@ -2555,10 +2631,13 @@ def solve_cjk_or_mixed_lattice(
 
     notes = [
         f"font={win_fp.name}", f"size={win_sz}", f"no_hint={win_nh}", f"sx0={win_sx0}", f"base_rel={win_br}",
-        f"grid={win_obs_st.shape[1]}x{win_obs_st.shape[2]}", f"native_grid={win_g.label}", f"likelihood_model={_MODEL_NAMES[model]}",
+        f"grid={win_obs_st.shape[1]}x{win_obs_st.shape[2]}", f"native_grid={win_g.label}",
+        f"likelihood_model={'random_block' if joint is not None else _MODEL_NAMES[model]}",
         f"rescorer={use_rescorer.name}", f"native_core={'rust' if native_ok else 'numpy'}", f"backend={win_backend}",
         f"H_block={h_blk:.2f}b", f"obs_bits={obs_bits:.1f}b/{n_active}blk", f"pert_r={use_pert_r}", f"n_chars={win_n}", f"charset={len(charset)}",
     ]
+    if joint is not None:
+        notes.append("cjk_joint=random_block")
     if win_bm is not None:
         notes.append(f"box_mean={win_bm[1]}x{win_bm[0]}")
     if onnx_info is not None:
@@ -2576,7 +2655,10 @@ def solve_cjk_or_mixed_lattice(
     if win_rp != RenderParams():
         notes.append(f"render_params=emb:{win_rp.embolden:.2f},gam:{win_rp.gamma:.2f},dx:{win_rp.subpixel_dx:.2f},dy:{win_rp.subpixel_dy:.2f}")
 
-    in_cands = [{"text": txt, "phys_cost": float(win_unc + ph), **({"alpha_rmse": math.sqrt(max(0.0, float(win_unc + ph)) / n_pix)} if model == MODEL_EXACT else {})} for ph, txt in v_cands]
+    if joint is not None:
+        in_cands, phys_only_text = joint.candidates(v_cands, charset)
+    else:
+        in_cands = [{"text": txt, "phys_cost": float(win_unc + ph), **({"alpha_rmse": math.sqrt(max(0.0, float(win_unc + ph)) / n_pix)} if model == MODEL_EXACT else {})} for ph, txt in v_cands]
     if proposal is not None:
         # Verify the fitted spelling independently of top-k truncation and keep
         # all subsequent sentence rescoring inside the full-observation gate.
@@ -2669,7 +2751,7 @@ def solve_cjk_or_mixed_lattice(
         meta["advance"] = win_adv
     if proposal is not None and not used_mixed:
         meta.update(mean_fit=proposal.fit, font_candidates=search.alternatives())
-    if (onnx_info is not None and onnx_info.get("status") == "ok" and not used_mixed
+    if (onnx_info is not None and (onnx_info.get("status") == "ok" or joint is not None) and not used_mixed
             and len(targets) == 1 and spec.kind == "stochastic_point"):
         conflicts = _cjk_onnx_conflicts(best_text, positions, onnx_evidence)
         if conflicts is None:

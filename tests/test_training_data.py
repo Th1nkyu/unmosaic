@@ -119,19 +119,54 @@ def test_fonts_skip_held_out_files():
     assert all(path.is_file() for path in sampler.fonts)
 
 
-def test_mix_plan_keeps_fixed_pure_modes():
-    mix, block_prob = glyph_data.sample_mix_plan(40000, device=torch.device("cpu"), generator=torch.Generator().manual_seed(11))
-    assert float((mix == 1.0).float().mean()) == pytest.approx(0.2, abs=0.01)
-    assert float((mix == 0.0).float().mean()) == pytest.approx(0.3, abs=0.01)
+def test_mix_plan_matches_line_synthesis_modes():
+    mix, block_prob = glyph_data.sample_mix_plan(60000, device=torch.device("cpu"), generator=torch.Generator().manual_seed(11))
+    share = (1.0 - glyph_data.BLEND_SHARE) / 3.0
+    assert float((mix == 1.0).float().mean()) == pytest.approx(share, abs=0.01)
+    assert float((mix == 0.0).float().mean()) == pytest.approx(share, abs=0.01)
     blockwise = block_prob >= 0
-    assert float(blockwise.float().mean()) == pytest.approx(0.3, abs=0.01)
+    assert float(blockwise.float().mean()) == pytest.approx(share, abs=0.01)
     blend = ~blockwise & (mix > 0.0) & (mix < 1.0)
-    assert float(blend.float().mean()) == pytest.approx(0.2, abs=0.01)
-    chance = block_prob[blockwise]
-    assert float(chance.min()) >= 0.1 and float(chance.max()) <= 0.9
-    assert float(chance.std()) > 0.1, "per-block snap chance must vary per sample"
+    assert float(blend.float().mean()) == pytest.approx(glyph_data.BLEND_SHARE, abs=0.01)
+    assert torch.equal(block_prob[blockwise], torch.full_like(block_prob[blockwise], glyph_data.MIXED_SNAP_CHANCE))
+    assert float(block_prob[~blockwise].max()) < 0.0, "non-mixed lines must keep the single blend weight"
     legacy = glyph_data.sample_mix(4096, device=torch.device("cpu"), generator=torch.Generator().manual_seed(2))
     assert tuple(legacy.shape) == (4096,) and float(legacy.min()) >= 0.0 and float(legacy.max()) <= 1.0
+
+
+def test_sample_widths_follow_glyph_strength_band():
+    widths = glyph_data.sample_widths(40000, device=torch.device("cpu"), generator=torch.Generator().manual_seed(13))
+    low, high = glyph_data.WIDTH_RANGE
+    assert int(widths.min()) == low and int(widths.max()) == high
+    assert int((widths < 3).float().sum()) > 0, "light strengths must reach the narrowest blocks"
+    assert int((widths > 7).float().sum()) > 0, "heavy strengths must reach the widest blocks"
+
+
+def test_aligned_phase_puts_grid_pad_pixels_above_the_crop():
+    widths = torch.full((6000,), 6)
+    torch.manual_seed(19)
+    phase_y, phase_x = glyph_data.sample_phase(6000, widths, device=torch.device("cpu"), generator=torch.Generator().manual_seed(19))
+    assert float((phase_y < widths).float().mean()) == 1.0 and float((phase_x < widths).float().mean()) == 1.0
+    residues = (phase_y % widths)
+    assert int(residues.unique().numel()) > 1, "vertical phase must cover several grid offsets"
+    assert int((phase_y == 0).float().sum()) > 0
+
+    pad, size = glyph_data.PAD, glyph_data.IMAGE_SIZE
+    for pad_px in range(4):
+        phase = pad_px % 6
+        groups = _groups(6, phase, 0)
+        top = min(key[0] for key in groups)
+        assert top == pad - pad_px, "aligned phase must place the grid pad px above the crop top"
+
+
+def test_phase_y_keeps_a_random_share():
+    widths = torch.full((20000,), 7)
+    generator = torch.Generator().manual_seed(29)
+    phase_y, _ = glyph_data.sample_phase(20000, widths, device=torch.device("cpu"), generator=generator)
+    aligned_residues = {pad % 7 for pad in range(4)}
+    free = ~torch.isin(phase_y, torch.tensor(sorted(aligned_residues)))
+    expected = (1.0 - glyph_data.PHASE_Y_ALIGNED_SHARE) * (7 - len(aligned_residues)) / 7
+    assert float(free.float().mean()) == pytest.approx(expected, abs=0.01)
 
 
 def test_blockwise_snap_is_constant_per_block():
@@ -175,3 +210,79 @@ def test_sampler_batch_pollutes_side_bands():
     left = images[:, :, :, 0].amax(dim=(1, 2))
     right = images[:, :, :, glyph_data.IMAGE_SIZE - 1].amax(dim=(1, 2))
     assert bool((left > 0).any()) and bool((right > 0).any()), "neighbour glyphs must reach the outer columns"
+
+
+def _native_groups(side, width, phase_y, phase_x):
+    pad = glyph_data.PAD
+    span = side + 2 * pad
+    groups = {}
+    for row in range(side):
+        for col in range(side):
+            y0 = min(max(((row + phase_y) // width) * width - phase_y + pad, 0), span - width)
+            x0 = min(max(((col + phase_x) // width) * width - phase_x + pad, 0), span - width)
+            groups.setdefault((y0, x0), []).append((row, col))
+    return groups
+
+
+def test_native_banks_keep_their_own_side():
+    charset = build_charset(200)
+    sampler = glyph_data.GlyphSampler(
+        charset, torch.device("cpu"), seed=41, native_sizes=(24, 44), legacy_share=0.0
+    )
+    assert sorted(sampler._native_banks) == [24, 44]
+    for size in (24, 44):
+        bank, valid = sampler._native_banks[size]
+        assert tuple(bank.shape) == (len(sampler.fonts), len(charset), 1, size, size)
+        labels = torch.arange(8)
+        picked = sampler._pick_native(labels, size)
+        assert tuple(picked.shape) == (8, 1, size, size)
+        assert float(picked.min()) >= 0.0 and float(picked.max()) <= 1.0
+
+
+def test_native_batch_covers_both_extreme_sizes():
+    charset = build_charset(200)
+    sampler = glyph_data.GlyphSampler(
+        charset, torch.device("cpu"), seed=43, native_sizes=(24, 44), legacy_share=0.0
+    )
+    images, labels = sampler.batch(96)
+    check_batch(images, labels, 96, len(charset))
+    assert tuple(images.shape) == (96, 1, glyph_data.IMAGE_SIZE, glyph_data.IMAGE_SIZE)
+    assert float(images.max()) > 0.0
+    assert sampler.describe()["mosaic_order"].startswith("native-size mosaic")
+
+
+def test_native_edge_pollution_uses_neighbour_of_same_side():
+    charset = build_charset(200)
+    sampler = glyph_data.GlyphSampler(
+        charset, torch.device("cpu"), seed=47, native_sizes=(24, 44), legacy_share=0.0
+    )
+    for size in (24, 44):
+        images = torch.zeros(256, 1, size, size)
+        out = sampler._pollute_edges(
+            images, scale=size / glyph_data.IMAGE_SIZE, picker=lambda lb, s=size: sampler._pick_native(lb, s)
+        )
+        assert tuple(out.shape) == (256, 1, size, size), "neighbour must match the native frame side"
+        assert float(out.min()) >= 0.0 and float(out.max()) <= 1.0
+        assert float(out[:, :, :, 0].amax()) > 0.0 or float(out[:, :, :, -1].amax()) > 0.0
+
+
+def test_mosaic_keeps_a_non_32_frame_side():
+    side = 36
+    torch.manual_seed(53)
+    images = torch.zeros(2, 1, side, side)
+    images[:, :, 4:32, 4:32] = torch.rand(1, 1, 28, 28)
+    out = glyph_data.mosaic(
+        images,
+        torch.tensor([6, 5]),
+        torch.tensor([0, 1]),
+        torch.tensor([2, 3]),
+        torch.tensor([0, 0]),
+        torch.tensor([0, 0]),
+        torch.tensor([1.0, 0.0]),
+    )
+    assert tuple(out.shape) == (2, 1, side, side)
+    assert float(out.min()) >= 0.0 and float(out.max()) <= 1.0
+    groups = _native_groups(side, 6, 0, 2)
+    for cells in groups.values():
+        values = {float(out[0, 0, row, col]) for row, col in cells}
+        assert len(values) == 1, "a snapped block at the native side must stay constant"

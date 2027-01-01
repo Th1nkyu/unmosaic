@@ -232,7 +232,9 @@ def rescore_with_physical_gate(
         physical = float(item["phys_cost"])
         if is_sse:
             physical = float(item.get("observation_mse", float(item["alpha_rmse"]) ** 2))
-        item["total_cost"] = physical - eff_lm_w * float(lm_s)
+        # A second view of the same pixels may rank admissible paths. It must
+        # never affect the physical cutoff, the residual or its reported units.
+        item["total_cost"] = physical + float(item.get("visual_cost", 0.0)) - eff_lm_w * float(lm_s)
     min_tot = min(float(c["total_cost"]) for c in gated)
     weights = [math.exp(max(-80.0, -(float(c["total_cost"]) - min_tot) / temp)) for c in gated]
     z = sum(weights) or 1.0

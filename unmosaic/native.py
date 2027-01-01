@@ -39,6 +39,8 @@ def _bind(lib: ctypes.CDLL) -> None:
         specs["unmosaic_overlap_scores"] = [_FP, _FP, _FP, _I, _I, _I, _I, _I, _FP]
     if hasattr(lib, "unmosaic_blur_bank"):
         specs["unmosaic_blur_bank"] = [_FP, _I, _I, _I, _FP, _I, _FP]
+    if hasattr(lib, "unmosaic_block_nll"):
+        specs["unmosaic_block_nll"] = [_FP, _I, _I, _I, _IP, _I, _FP, _IP, _IP, _I, _I, _I, _F, _F, _F, _I, _FP]
     for name, args in specs.items():
         fn = getattr(lib, name)
         fn.argtypes, fn.restype = args, _I
@@ -87,6 +89,8 @@ def native_core_info() -> str:
 
 def _f32(a: np.ndarray | None) -> np.ndarray | None: return None if a is None else np.ascontiguousarray(a, dtype=np.float32)
 def _i32(a: Any) -> np.ndarray | None: return None if a is None else np.ascontiguousarray(a, dtype=np.int32)
+
+
 def _pf(a: np.ndarray | None) -> Any: return None if (a is None or a.size == 0) else a.ctypes.data_as(_FP)
 def _pi(a: np.ndarray | None) -> Any: return None if (a is None or a.size == 0) else a.ctypes.data_as(_IP)
 
@@ -145,6 +149,25 @@ def blur_bank(sprites: np.ndarray, kernel: np.ndarray) -> np.ndarray:
     out = np.empty_like(sp)
     if fn(_pf(sp), *sp.shape, _pf(weights), weights.size, _pf(out)):
         raise RuntimeError("unmosaic_blur_bank failed")
+    return out
+
+
+def block_nll(sprites: np.ndarray, ids: np.ndarray, obs: np.ndarray, left: np.ndarray, top: np.ndarray,
+              width: int, height: int, *, sigma: float, mean_weight: float, outlier: float) -> np.ndarray | None:
+    """Summed per-block edge negative log-likelihood. None for pre-extension DLLs."""
+    fn = getattr(_require_lib(), "unmosaic_block_nll", None)
+    if fn is None:
+        return None
+    sp, gid, a, xs, ys = _f32(sprites), _i32(ids), _f32(obs), _i32(left), _i32(top)
+    if sp.ndim != 3 or not sp.size or gid.ndim != 1 or not gid.size or a.ndim != 1 or not a.size:
+        raise ValueError("Expected a glyph bank, glyph IDs and observed block values")
+    if xs.shape != a.shape or ys.shape != a.shape:
+        raise ValueError("obs, left and top must share one length")
+    out = np.empty(gid.size, dtype=np.float32)
+    rc = fn(_pf(sp), *sp.shape, _pi(gid), gid.size, _pf(a), _pi(xs), _pi(ys), a.size,
+            int(width), int(height), float(sigma), float(mean_weight), float(outlier), 0, _pf(out))
+    if rc != 0:
+        raise RuntimeError(f"unmosaic_block_nll failed with rc={rc}")
     return out
 
 

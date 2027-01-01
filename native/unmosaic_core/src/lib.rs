@@ -1,4 +1,5 @@
 //! Zero-dependency Rust native acceleration core for unmosaic (ABI v1).
+mod block;
 mod blur;
 mod line;
 use std::collections::HashMap;

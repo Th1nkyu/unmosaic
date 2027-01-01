@@ -83,20 +83,22 @@ unmosaic verify "均值.png" --mode box_blur --box-radius 2 --box-passes 3 --fon
 | [`docs/invariants.md`](./docs/invariants.md) | `I1`–`I12` 隐式不变量、证明提纲、反例修复与校准约束 |
 | `tests/` | 回归测试（含独立穷举 oracle、属性测试、扰动与双语回归） |
 
-### 中文粗筛模型（可选）
+### 单帧中文 ONNX 粗筛与联合解码（可选）
 
-`--cjk-onnx` 指向一个单字 32×32 粗分类 ONNX 模型，用于在 S1 阶段替换部分高频字预算。默认关闭，不传该参数时行为与之前一致。推理只在本机 CPU 上进行，不发起外部请求。运行期只额外需要 onnxruntime，可用 `pip install ".[onnx]"` 安装。模型自带有序字符表元数据，推理字体只需覆盖当前筛选出的字集。
+用 `--cjk-onnx` 指定 32×32 单字分类模型，推理在本机 CPU 上完成。安装 `pip install ".[onnx]"` 后即可使用，无需安装训练用的 PyTorch。权重单独存放。下例使用 [v7 训练说明](./training/README.md) 中的第 2500 步微调检查点。更新源码后，运行 `python scripts/build_native.py` 以启用 Rust 逐块评分，旧版 DLL 会回退到较慢的 NumPy 实现。
 
 ```powershell
-$model = "D:/unmosaic-lab/v6/run/cjk.onnx"   # 训练默认输出，或换成自己的权重路径
-unmosaic solve "行.png" --lang zh --mode mean_srgb --block 2 --size 24 --cjk-onnx $model --format json
+$model = "D:/unmosaic-lab/v7/run_ft/stage_0002500.onnx"
+unmosaic solve "行.png" --lang zh --mode stochastic_point --block 6 --size 32 --count 8 --cjk-onnx $model --format json
 ```
 
-Python API 使用同一参数名，`unmosaic.pipeline.solve([Path("行.png")], ..., cjk_onnx=Path("D:/unmosaic-lab/v6/run/cjk.onnx"))` 即可传入。
+按实际图片填写块宽、字号和字数。未知时可以省略这些提示。`mean_srgb`、`mean_linear` 和 `point_sample` 仅使用模型粗筛。单帧中文 `stochastic_point` 还会尝试联合解码。显式指定字数时，请保留默认字表，不加坐标、字距或前后缀等限制。未指定模型时沿用原解码流程。
 
-生效范围限于单帧中文的 `mean_srgb`、`mean_linear`、`point_sample` 与 `stochastic_point`。已知字数时的 `stochastic_point` 会走另一条解码路径，示例因此不传 `--count`。每个字位覆盖的块数不超过 4 时整行跳过，4 到 8 块之间模型可替换的比例线性上升，超过 8 块后保持一半。高频字头始终保留，最终候选仍经过全量精排。诊断写入 `raw_engine_meta.cjk_onnx`，`status`、`reason`、`blocks`、`share`、`recommended` 可用于核对是否真正生效。另外，显式开启且模型可用时，单帧 `stochastic_point` 的中文 lattice 在估计字数与精排字数一致时，原本未被标不确定且模型可识别、却不在该位置非空 Top-128 内的字会在 `honest_text` 标成 `□`，冲突位置见 `raw_engine_meta.cjk_onnx.conflicts`，`best_text` 与物理分数不变。
+- `best_text` 是综合随机采样似然、模型和上下文的首选。`phys_only_text` 是同一拟合位置下只用物理评分的结果。
+- `honest_text` 用 `□` 标出有歧义或模型与精排冲突的字位。极稀疏样本可能有多个合理答案，首选不能证明原文。
+- JSON 中 `raw_engine_meta.cjk_onnx.status` 表示粗筛状态。检查 `raw_engine_meta.cjk_onnx.joint.status` 是否为 `ok` 可判断联合解码是否运行。较稀的网格可能跳过粗筛，随后仍进入联合解码。
 
-模型、权重与评测图都放在仓库之外，默认根目录为 `D:/unmosaic-lab/v6`，与仓库同在 D 盘的不同目录。训练环境、字体与字符表要求、复现命令见 [`training/README.md`](./training/README.md)。
+模型、训练环境和评测数据保存在仓库外。训练脚本、推理代码和测试一起管理，具体路径和命令见 [训练说明](./training/README.md)。
 
 ## 安装与构建
 

@@ -137,7 +137,7 @@ def predict_line(
     are scored in one CPU inference pass. A slot without ink yields ``""``.
 
     ``_evidence`` is an internal out-parameter. When given it receives the model
-    ``charset`` and the ``slots`` computed by this same call, so callers can
+    ``charset``, ``logits`` and ``slots`` from this same call, so callers can
     audit the line without loading the model again. It is written only after a
     successful load and inference, leaving the caller free to fall back on any
     ``CjkModelError``.
@@ -174,6 +174,7 @@ def predict_line(
         candidates.append("".join(ordered[int(index)] for index in top))
     if _evidence is not None:
         _evidence["charset"], _evidence["slots"] = charset, list(candidates)
+        _evidence["logits"] = logits
     return candidates
 
 

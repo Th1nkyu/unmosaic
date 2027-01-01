@@ -20,6 +20,7 @@ import hashlib
 import json
 import math
 import os
+import pickle
 import sys
 import time
 from pathlib import Path
@@ -255,6 +256,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--dropout", type=float, default=0.1)
     parser.add_argument("--amp", choices=("bf16", "fp16", "none"), default="bf16")
     parser.add_argument("--seed", type=int, default=20270101)
+    parser.add_argument("--native-sizes", default="", help="comma separated source glyph sizes, empty keeps the legacy order")
+    parser.add_argument("--legacy-share", type=float, default=0.25, help="share of batches kept on the legacy resample-then-mosaic order")
+    parser.add_argument("--init-from", type=Path, default=None, help="initialise weights from a checkpoint before training")
     parser.add_argument("--charset-size", type=int, default=CHARSET_SIZE)
     parser.add_argument("--log-every", type=int, default=20)
     parser.add_argument("--ckpt-every", type=int, default=200)
@@ -266,6 +270,32 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _plain_args(args: argparse.Namespace) -> dict:
+    """Record run options as plain types so a checkpoint reloads under ``weights_only=True``."""
+    return {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()}
+
+
+def load_checkpoint(path: Path, device):
+    """Load a checkpoint without unpickling arbitrary objects.
+
+    New checkpoints hold tensors, numbers, strings and dictionaries only, so they
+    load under the safe weights-only unpickler. Older ones stored ``Path``
+    objects in their recorded arguments, and that unpickler rejects them unless
+    the path classes are allowlisted. Only the two standard path classes are
+    added, nothing else.
+    """
+    try:
+        return torch.load(path, map_location=device, weights_only=True)
+    except pickle.UnpicklingError as error:
+        message = str(error)
+        if "pathlib.WindowsPath" not in message and "pathlib.PosixPath" not in message:
+            raise
+        import pathlib
+
+        with torch.serialization.safe_globals([pathlib.PosixPath, pathlib.WindowsPath]):
+            return torch.load(path, map_location=device, weights_only=True)
+
+
 def save_checkpoint(path: Path, model: nn.Module, optimizer, step: int, charset: str, args, loss: float) -> None:
     payload = {
         "model": model.state_dict(),
@@ -274,7 +304,7 @@ def save_checkpoint(path: Path, model: nn.Module, optimizer, step: int, charset:
         "charset": charset,
         "charset_digest": charset_digest(charset),
         "loss": loss,
-        "args": vars(args),
+        "args": _plain_args(args),
     }
     staged = path.with_name(path.name + ".tmp")
     torch.save(payload, staged)
@@ -285,6 +315,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if str(REPO_ROOT) not in sys.path:
         sys.path.insert(0, str(REPO_ROOT))
+    native_sizes = tuple(int(part) for part in args.native_sizes.replace(",", " ").split() if part)
     torch.manual_seed(args.seed)
     torch.backends.cudnn.benchmark = True
     torch.backends.cuda.matmul.allow_tf32 = True
@@ -314,6 +345,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     (args.run_dir / "charset.txt").write_text(charset, encoding="utf-8")
 
+    if args.init_from is not None:
+        payload = load_checkpoint(args.init_from, device)
+        if payload.get("charset") != charset:
+            raise RuntimeError("init-from checkpoint charset differs from the current charset")
+        model.load_state_dict(payload["model"])
+        log(f"init-from path={args.init_from} step={payload.get('step')} loss={payload.get('loss')}")
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay, betas=(0.9, 0.99))
     amp_dtype = {"bf16": torch.bfloat16, "fp16": torch.float16}.get(args.amp)
     use_amp = amp_dtype is not None and device.type == "cuda"
@@ -323,7 +360,7 @@ def main(argv: list[str] | None = None) -> int:
     start_step = 0
     resumed = False
     if checkpoint_path.is_file() and not args.no_resume:
-        payload = torch.load(checkpoint_path, map_location=device, weights_only=False)
+        payload = load_checkpoint(checkpoint_path, device)
         if payload.get("charset") != charset:
             raise RuntimeError("checkpoint charset differs from the current charset, use --no-resume or another run dir")
         model.load_state_dict(payload["model"])
@@ -343,7 +380,15 @@ def main(argv: list[str] | None = None) -> int:
 
     sampler_seed = resume_seed(args.seed, start_step)
     log(f"sampler seed={sampler_seed}")
-    sampler = GlyphSampler(charset, device, seed=sampler_seed)
+    sampler = GlyphSampler(
+        charset,
+        device,
+        seed=sampler_seed,
+        native_sizes=native_sizes,
+        legacy_share=args.legacy_share,
+    )
+    distribution = sampler.describe()
+    log(f"distribution {json.dumps(distribution)}")
 
     started = time.perf_counter()
     running_loss = 0.0
@@ -428,6 +473,12 @@ def main(argv: list[str] | None = None) -> int:
         "stop_reason": stop_reason,
         "steps": args.steps,
         "seen_images": seen_images,
+        "seed": args.seed,
+        "sampler_seed": sampler_seed,
+        "native_sizes": list(native_sizes),
+        "legacy_share": args.legacy_share,
+        "init_from": str(args.init_from) if args.init_from is not None else None,
+        "distribution": distribution,
         "minutes": round(elapsed / 60.0, 2),
         "images_per_s": round(seen_images / max(1e-9, elapsed), 1),
         "last_loss": last_loss,

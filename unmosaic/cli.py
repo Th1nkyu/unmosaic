@@ -110,7 +110,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--min-gap", type=float, default=0.5)
     ps.add_argument("--lm-weight", type=float, default=None)
     ps.add_argument("--phys-gate", type=float, default=None)
-    ps.add_argument("--cjk-onnx", type=Path, default=None, help="Coarse CJK ONNX model used to screen the S1 charset budget.")
+    ps.add_argument("--cjk-onnx", type=Path, default=None, help="Coarse CJK ONNX model. Screens the S1 charset budget, and on one explicit stochastic_point frame it also drives the joint random-block layout decode.")
     ps.add_argument("--scan-all", action="store_true")
     pv = sub.add_parser("verify", help="Re-render and re-degrade candidate strings.")
     _add_common_opts(pv, ("auto", "mosaic", "blur", *BLUR_KINDS, "mean_srgb", "mean_linear", "point_sample", "stochastic_point", "jittered_mean", "pixel_scatter"))

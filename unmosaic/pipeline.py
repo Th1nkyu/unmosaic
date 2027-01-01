@@ -385,7 +385,12 @@ def solve(
             blind_resolved.add(oi)
             continue
 
-        if (lang == "zh" and spec.kind in ("point_sample", "mean_srgb") and count is not None
+        # One explicit random-block frame with a coarse model shares the point
+        # sampling layout, so both decode through the same lattice route. A
+        # multiframe or unconstrained call keeps its previous decoder.
+        zh_lattice = (("point_sample", "mean_srgb", "stochastic_point")
+                      if (cjk_onnx is not None and len(all_rgb) == 1) else ("point_sample", "mean_srgb"))
+        if (lang == "zh" and spec.kind in zh_lattice and count is not None
                 and advance is None and x is None and baseline is None and charset is None
                 and alphabet == "common" and not (prefix or suffix or extra_chars or subseq or not_substr)):
             fonts = [resolve_font("zh", explicit=font)] if font else None
