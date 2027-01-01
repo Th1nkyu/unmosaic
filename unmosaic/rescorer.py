@@ -229,7 +229,10 @@ def rescore_with_physical_gate(
             lm_scores = LocalNGramRescorer().score_candidates(texts, lang=lang)
     for item, lm_s in zip(gated, lm_scores):
         item["lm_score"] = float(lm_s)
-        item["total_cost"] = ((float(item["alpha_rmse"]) ** 2) if is_sse else float(item["phys_cost"])) - eff_lm_w * float(lm_s)
+        physical = float(item["phys_cost"])
+        if is_sse:
+            physical = float(item.get("observation_mse", float(item["alpha_rmse"]) ** 2))
+        item["total_cost"] = physical - eff_lm_w * float(lm_s)
     min_tot = min(float(c["total_cost"]) for c in gated)
     weights = [math.exp(max(-80.0, -(float(c["total_cost"]) - min_tot) / temp)) for c in gated]
     z = sum(weights) or 1.0

@@ -12,6 +12,7 @@ from PIL import Image
 
 from unmosaic.adapters import run_unpixel
 from unmosaic.cjk_blur import solve_cjk_blur_line
+from unmosaic.color import estimate_contrast, ink_axis
 from unmosaic.detect import detect_regions, probe_region_degradation
 from unmosaic.grid import group_bubbles_for_calibration
 from unmosaic.kernel import (
@@ -24,10 +25,10 @@ from unmosaic.kernel import (
     score_residual,
     to_luma,
 )
-from unmosaic.lattice import rerank_and_join_lines, solve_cjk_or_mixed_lattice, solve_proportional_lattice
+from unmosaic.lattice import _cjk_point_fonts, rerank_and_join_lines, solve_cjk_or_mixed_lattice, solve_proportional_lattice
 from unmosaic.lm import en_word_nll, solve_wechat_green_inproc
 from unmosaic.native import MODEL_CONTINUOUS_PSF, MODEL_EXACT, MODEL_GMM_EXACT
-from unmosaic.paths import _font_covers_charset, _resolve_path, list_proportional_fonts, resolve_font
+from unmosaic.paths import LOCAL_FONTS_DIR, _font_covers_charset, _resolve_path, list_proportional_fonts, resolve_font
 from unmosaic.raster import get_variants, render_line
 from unmosaic.rescorer import build_rescorer
 from unmosaic.schema import (
@@ -89,6 +90,10 @@ def _en_ui_fonts(en_cs: str, explicit_font: Path | None) -> list[Path]:
         if fp_h not in seen and _font_covers_charset(fp_h, en_cs):
             seen.add(fp_h)
             fonts.append(fp_h)
+    for filename in ("DejaVuSans.ttf", "Roboto-Regular.ttf"):
+        fp = LOCAL_FONTS_DIR / filename
+        if fp.is_file() and fp not in seen and _font_covers_charset(fp, en_cs):
+            fonts.append(fp)
     return fonts or list_proportional_fonts(en_cs)[:8]
 
 
@@ -283,6 +288,7 @@ def solve(
             return z_psf, psf_m
         return z_reg, z_meta
 
+    color_fits = {}
     for idx in solve_order:
         oi, box, spec, wm_row = prepared[idx]
         rid = oi + 1
@@ -297,6 +303,28 @@ def solve(
                 results_by_orig[oi] = g_res
                 blind_resolved.add(oi)
                 continue
+
+        color_alt = None
+        axis = ink_axis(rgb_crops[0])
+        if axis is not None and spec.kind in (*BLUR_KINDS, "mean_srgb", "point_sample", "jittered_mean"):
+            chinese = lang in ("zh", "mixed") or (lang == "auto" and not (charset and charset.isascii()))
+            face = resolve_font("zh" if chinese else "en", explicit=font)
+            contrast = estimate_contrast(axis, rgb_crops[0], spec, face, size, chinese)
+            if font is None and lang == "zh" and count is None and spec.kind in ("gaussian_blur", "mean_srgb"):
+                # Thin strokes and weak contrast are indistinguishable from
+                # the peak alone. Keep one distinctly thinner face for a
+                # bounded second fit, scored in the original color scale.
+                tests = [(estimate_contrast(axis, rgb_crops[0], spec, fp, size, True), fp)
+                         for fp in _cjk_point_fonts(None)]
+                high, thin = max(tests, key=lambda item: item[0])
+                if high > 1.18 * contrast:
+                    color_alt = (thin, high, [axis.project(frame, high) for frame in rgb_crops])
+            luma_crops = [axis.project(frame, contrast) for frame in rgb_crops]
+            rgb_crops = luma_crops
+            spec = replace(spec, fg=0, bg=255)
+            prepared[idx] = (oi, box, spec, wm_row)
+            color_fits[oi] = dict(background_rgb=axis.background.round().astype(int).tolist(),
+                                  estimated_ink_rgb=axis.ink_rgb(contrast))
 
         # A raw uniform displacement field is the zero pre-blur limit of
         # frosted glass. Retain the legacy fixed-cell likelihood for explicit
@@ -335,6 +363,16 @@ def solve(
                     backend=backend, frames=luma_crops, search_fonts=font is None and not fixed_latin,
                     phys_gate=phys_gate, rescorer=rescorer,
                 )
+                if color_alt and reg.metrics.rmse > 2.:
+                    thin, high, frames = color_alt
+                    alt = solve_cjk_blur_line(frames[0], font_path=thin, size=size, spec=spec,
+                        count=count, x=x, baseline=baseline, advance=advance, bg=spec.bg,
+                        alphabet_name="custom" if chars else alphabet, extra_chars=chars or extra_chars,
+                        lm_weight=use_lm_w, prefix=prefix, suffix=suffix, margin=margin, min_gap=min_gap,
+                        backend=backend, frames=frames, phys_gate=phys_gate, rescorer=rescorer)
+                    if alt.metrics.rmse * high < reg.metrics.rmse * contrast:
+                        reg = alt
+                        color_fits[oi]["estimated_ink_rgb"] = axis.ink_rgb(high)
                 if en_alt and en_alt.metrics.rmse <= reg.raw_engine_meta["search_rmse"] + 0.5:
                     reg = en_alt
             reg.region_id, reg.box = rid, box
@@ -342,6 +380,17 @@ def solve(
                 reg.spec = original_spec
             results_by_orig[oi] = reg
             blind_resolved.add(oi)
+            continue
+
+        if (lang == "zh" and spec.kind in ("point_sample", "mean_srgb") and count is not None
+                and advance is None and x is None and baseline is None and charset is None
+                and alphabet == "common" and not (prefix or suffix or extra_chars or subseq or not_substr)):
+            fonts = [resolve_font("zh", explicit=font)] if font else None
+            reg, _ = solve_cjk_or_mixed_lattice(rgb_crops, spec, font_paths=fonts, size=size, count=count,
+                                                lm_weight=use_lm_w, margin=margin, rescorer=rescorer,
+                                                phys_gate=phys_gate)
+            reg.region_id, reg.box = rid, box
+            results_by_orig[oi] = reg
             continue
 
         # Explicit fixed-grid stochastic callers
@@ -378,6 +427,14 @@ def solve(
                     z_reg.notes.append("group_cal_shared=true")
                 elif gi >= 0 and len(bubble_groups[gi]) > 1:
                     group_cjk_cal[gi] = (z_meta, float(z_meta.get("alpha_rmse", 0.02)))
+                if color_alt and z_reg.metrics.rmse > 2. and cal_zin is None:
+                    thin, high, frames = color_alt
+                    alt, alt_meta = _solve_zh(frames, spec, [thin], z_lm)
+                    if alt.metrics.rmse * high < z_reg.metrics.rmse * contrast:
+                        z_reg, z_meta = alt, alt_meta
+                        color_fits[oi]["estimated_ink_rgb"] = axis.ink_rgb(high)
+                        if gi in group_cjk_cal:
+                            group_cjk_cal[gi] = (z_meta, float(z_meta.get("alpha_rmse", .02)))
                 z_reg.region_id, z_reg.box = rid, box
                 results_by_orig[oi] = z_reg
                 blind_resolved.add(oi)
@@ -437,7 +494,7 @@ def solve(
 
         # Explicit charset / lang="en" / blur / constrained proportional lattice
         use_cs = charset or ("0123456789.-+:" if alphabet == "numeric" else ("abcdefghijklmnopqrstuvwxyz " if alphabet == "lower" else ("0123456789abcdef" if lang == "mixed" else "abcdefghijklmnopqrstuvwxyz0123456789 ")))
-        use_fonts = [resolve_font("en" if lang == "en" else "zh", explicit=font)] if font is not None else (_en_ui_fonts(use_cs, None) if (lang in ("en", "auto") and (charset is None or spec.kind in BLUR_KINDS)) else None)
+        use_fonts = [resolve_font("en" if lang == "en" else "zh", explicit=font)] if font is not None else (_en_ui_fonts(use_cs, None) if (lang in ("en", "auto") and (charset is None or spec.kind in BLUR_KINDS or oi in color_fits)) else None)
         use_lang = "en" if lang in ("en", "auto", "mixed") else "zh"
         is_ml = len(prop_indices) == 2 and bool(subseq or not_substr)
         is_single = len(prop_indices) == 1
@@ -514,6 +571,8 @@ def solve(
                 rerank_and_join_lines(prepared, prop_ordered[0], prop_ordered[1], all_rgb, results_by_orig, prop_cals, prop_meta, subseq=subseq, not_substr=not_substr, lm_weight=use_lm_w, margin=margin, min_gap=min_gap, font_locked=(font is not None), rescorer=rescorer, phys_gate=phys_gate, specs_override=esc_specs, notes_out=report.notes)
             report.notes.append("auto_escalated=jitter_r1")
 
+    for oi, colors in color_fits.items():
+        results_by_orig[oi].raw_engine_meta["color_fit"] = colors
     report.regions = [results_by_orig[i] for i in sorted(results_by_orig)]
     if diff_out is not None and compare and report.regions:
         vrep = verify(primary, compare, mode=mode, font=font, size=size, block=block, sigma=sigma, box_radius=box_radius, box_passes=box_passes, jitter=jitter, scatter=scatter, noise_std=noise_std, rect=rect, x=x, baseline=baseline, advance=advance, backend=backend, margin=margin, diff_out=diff_out)
@@ -548,13 +607,19 @@ def verify(
     """Physically re-render & re-degrade candidate strings under unified kernel F_theta / P_theta."""
     if not candidates:
         raise ValueError("verify requires at least one candidate string")
-    full_img = _load_luma(Path(image_path))
+    full_rgb = np.asarray(Image.open(image_path).convert("RGB"))
+    full_img = to_luma(full_rgb)
     crop, box = (full_img[rect[1] : rect[1] + rect[3], rect[0] : rect[0] + rect[2]], RegionBox(*map(int, rect))) if rect is not None else (full_img, RegionBox(0, 0, full_img.shape[1], full_img.shape[0]))
-    spec = _apply_spec_overrides(probe_region_degradation(crop), mode=mode, block=block, sigma=sigma, box_radius=box_radius, box_passes=box_passes, jitter=jitter, scatter=scatter, noise_std=noise_std)
+    rgb = full_rgb[box.y:box.y + box.h, box.x:box.x + box.w]
+    axis = ink_axis(rgb)
+    spec = _apply_spec_overrides(probe_region_degradation(rgb if axis else crop), mode=mode, block=block, sigma=sigma, box_radius=box_radius, box_passes=box_passes, jitter=jitter, scatter=scatter, noise_std=noise_std)
     spec.sample_dx, spec.sample_dy = sampling_dx, sampling_dy
     is_cjk = any(ord(ch) > 127 for s in candidates for ch in s)
     use_font = resolve_font("zh" if is_cjk else "en", explicit=font)
     use_size = int(size) if size is not None else max(16, int(round(crop.shape[0] * 0.65)))
+    if axis is not None and spec.kind in (*BLUR_KINDS, "mean_srgb", "point_sample", "jittered_mean"):
+        crop = axis.project(rgb, estimate_contrast(axis, rgb, spec, use_font, use_size, is_cjk))
+        spec = replace(spec, fg=0, bg=255)
     use_adv = float(advance) if advance is not None else float(use_size if is_cjk else round(use_size * 0.62))
     if spec.kind in BLUR_KINDS and advance is None and not is_cjk:
         use_adv = None

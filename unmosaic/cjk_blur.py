@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
-from unmosaic.kernel import blur_expectation, prepare_blur, score_residual, to_luma
+from unmosaic.kernel import blur_expectation, prepare_blur, repeated_box_blur, score_residual, to_luma
 from unmosaic.lattice import (
     _cjk_point_fonts, _cjk_priors, _decode_cjk_box_mean_final, _load_top_cjk_chars,
     _merge_cjk_slot_and_seq_positions,
@@ -98,7 +98,14 @@ def _find_layout(arr, obs, xs, ys, fonts, kernel, sigma, chars, size, count, x, 
     # close layouts with more glyphs and one-pixel offsets before committing.
     shortlist = "".join(ch for ch in _load_top_cjk_chars(1500) if ch in common) or chars[:1500]
     best = layouts[0]
-    for i, (cost, fp, sz, n, adv, a, b) in enumerate(layouts[:3]):
+    # Extra faces can crowd out all sizes of the primary face. Preserve
+    # its best competing layout if the early alphabet could not separate it.
+    finalists = layouts[:3]
+    if not any(item[1] == fonts[0] for item in finalists):
+        primary = next((item for item in layouts if item[1] == fonts[0]), None)
+        if primary is not None:
+            finalists.append(primary)
+    for i, (cost, fp, sz, n, adv, a, b) in enumerate(finalists):
         if cost > 1.5 * layouts[0][0] + 0.001:
             break
         bank = render_sprite_bank(fp, sz, shortlist, backend=backend, blur_kernel=kernel)
@@ -108,6 +115,50 @@ def _find_layout(arr, obs, xs, ys, fonts, kernel, sigma, chars, size, count, x, 
         if not i or score < best[0]:
             best = score, fp, sz, n, adv, px, py
     return best[1:]
+
+
+def _glass_evidence(clean, raw, spec):
+    """Approximate the displacement likelihood with its first two moments.
+
+    Near a stroke the expected scatter variance is much higher than in
+    the background. Compare independent frames without smoothing this cue.
+    """
+    smooth = blur_expectation(clean, spec, before_scatter=True) - float(spec.bg)
+    radius = spec.scatter_radius
+    mean = repeated_box_blur(smooth, radius, 1)
+    second = repeated_box_blur(smooth ** 2, radius, 1)
+    var = np.maximum(0., second - mean ** 2) + max(3., spec.noise_std) ** 2
+    error = sum((mean - (frame - float(spec.bg))) ** 2 for frame in raw) / len(raw)
+    return np.sum(np.log(var) + error / var, axis=(-2, -1), dtype=np.float64)
+
+
+def _glass_neighbors(text, costs, chars, render, raw, spec, x, advance, uni, pairs, lm_weight):
+    """Propose local substitutions, then verify the combined line as a whole."""
+    result, combined = [], list(text)
+    lookup = {ch: i for i, ch in enumerate(chars)}
+    pad = math.ceil(3 * spec.sigma_x + spec.scatter_radius) + 2
+    for i, row in enumerate(costs):
+        # The sampled search can prune the only useful continuation of a
+        # prefix. Reopen nearby glyphs in a bounded full-resolution window.
+        prior = uni.copy()
+        if lm_weight:
+            left = lookup[text[i - 1]] if i else -1
+            right = lookup[text[i + 1]] if i + 1 < len(text) else -1
+            prior += np.array([pairs.get((left, j), 0.) + pairs.get((j, right), 0.) for j in range(len(chars))])
+        ids = list(dict.fromkeys([lookup[text[i]], *np.argsort(row, kind="stable")[:20],
+                                  *np.argsort(row - .003 * lm_weight * prior, kind="stable")[:16]]))
+        choices = [text[:i] + chars[j] + text[i + 1:] for j in ids]
+        lo = max(0, round(x + i * advance) - pad)
+        hi = min(raw[0].shape[1], round(x + (i + 1) * advance) + pad)
+        if hi <= lo or len(choices) == 1:
+            continue
+        clean = np.stack([render(t)[:, lo:hi] for t in choices])
+        scores = _glass_evidence(clean, [frame[:, lo:hi] for frame in raw], spec)
+        best = int(np.argmin(scores - 2. * lm_weight * prior[ids] / len(raw)))
+        if best:
+            result.append(choices[best])
+            combined[i] = choices[best][i]
+    return result + ["".join(combined)]
 
 
 def solve_cjk_blur_line(
@@ -175,7 +226,13 @@ def solve_cjk_blur_line(
         texts = list(dict.fromkeys(texts + alternatives))
         spec = replace(spec, fg=int(round(spec.bg - contrast * gain)))
         contrast = float(spec.bg - spec.fg)
-    predictions = blur_expectation(np.stack([render(s) for s in texts]), spec)
+    use_moments = (spec.kind == "frosted_glass" and spec.scatter_radius >= 3 and n <= 16)
+    if use_moments:
+        extra = _glass_neighbors(texts[0], audit_slots(texts[0]), chars, render, raw, spec, x0, adv,
+                                 uni, pairs, lm_weight)
+        texts = list(dict.fromkeys(texts + extra))
+    clean = np.stack([render(s) for s in texts])
+    predictions = blur_expectation(clean, spec)
     # Average per-frame SSE. Never compare a candidate against one random draw.
     losses = sum(np.mean((predictions - frame) ** 2, axis=(1, 2), dtype=np.float64) for frame in raw) / len(raw)
     physical = texts[int(losses.argmin())]
@@ -187,6 +244,13 @@ def solve_cjk_blur_line(
                    alpha_rmse=math.sqrt(float(losses[i])) / abs(contrast)) for i, s in enumerate(texts)]
     notes = [f"font={fp.name}", f"size={sz}", f"x={x0}", f"baseline={br}", f"effective_sigma={effective:.3f}",
              f"sub={step}", f"alphabet={len(chars)}", f"frames={len(raw)}"]
+    if use_moments and len(texts) > 1:
+        # The raw RMSE still determines eligibility. Model the varying noise
+        # of scattered pixels in the posterior, in units of normalized MSE.
+        evidence = _glass_evidence(clean, raw, spec)
+        for item, delta in zip(inputs, evidence - evidence.min()):
+            item["observation_mse"] = float(delta) * sigma_obs ** 2 / (h * w)
+        notes.append("glass_moment_audit=true")
     ranked, _, _ = rescore_with_physical_gate(
         inputs, model=MODEL_EXACT, n_active_blocks=n_effective, lm_weight=lm_weight,
         rescorer=rescorer or build_rescorer(lm_weight=lm_weight), lang=language, notes=notes,

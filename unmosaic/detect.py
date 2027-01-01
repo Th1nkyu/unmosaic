@@ -10,6 +10,8 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
+from unmosaic.color import ink_axis
+
 from unmosaic.grid import edge_phase, measure_peak_centroids
 from unmosaic.kernel import block_boxes, to_luma
 from unmosaic.schema import DegradationSpec, RegionBox
@@ -136,6 +138,35 @@ def _blur_profile(arr: np.ndarray, fallback: float) -> tuple[float, int, int]:
     power = np.abs(np.fft.rfft2(arr - np.median(arr))) ** 2 / arr.size
     q = (np.fft.rfftfreq(w) ** 2 + np.fft.fftfreq(h)[:, None] ** 2) * (2 * np.pi) ** 2
     floor = float(np.median(power[q > 8])) / math.log(2)
+    # Estimate scatter before searching for a Gaussian slope. Strong glass
+    # can wipe out all but one of the ordinary radial bands. White noise
+    # contributes the same variance at each nonzero spatial lag.
+    def structure(step: int) -> float:
+        return float(np.mean((arr[:, step:] - arr[:, :-step]) ** 2)
+                     + np.mean((arr[step:] - arr[:-step]) ** 2))
+    d1, d3 = structure(1), structure(3)
+    ratio = d1 / max(1e-5, d3)
+    border = np.concatenate((arr[0], arr[-1]))
+    noise = float(np.median(np.abs(border - np.median(border)))) * 1.4826
+    scattered = ratio > 0.29 and floor > max(6., 3 * noise ** 2)
+    if (scattered and ratio >= .68) or (1. < floor < 8. and .13 < ratio < .26):
+        # For a locally smooth line, (D3-D1)/8 estimates the gradient
+        # energy. Relate it to the noise power to resolve larger offsets.
+        spread = math.sqrt(max(0., floor - noise ** 2) * 8 / max(1., d3 - d1))
+        radius = int(np.clip(round(1.3 * spread), 3, 6))
+        fine = np.minimum((q / .025).astype(np.int32), 13).ravel()
+        energy = np.bincount(fine, weights=power.ravel(), minlength=14) / np.maximum(
+            1, np.bincount(fine, minlength=14))
+        strong = np.flatnonzero(energy[1:13] > 2 * floor) + 1
+        if strong.size >= 3:
+            slope = np.polyfit(strong * .025, np.log(energy[strong] - floor), 1)[0]
+            if not scattered and slope < -14.:
+                # Displacement followed by smoothing leaves a correlated
+                # residual. Use the envelope below the noise-dominated tail.
+                return round(min(9., .88 * math.sqrt(-slope)), 2), 0, 0
+            if scattered and slope < -10.:
+                effective = .75 * math.sqrt(-slope)
+                return round(float(np.clip(effective, 2., 9.)), 2), radius, 0
     # In frequency space, log power falls as -sigma^2 * angular_frequency^2.
     step = 0.1 if fallback >= 2.0 else 0.2
     bands = np.minimum((q / step).astype(np.int32), 12).ravel()
@@ -164,22 +195,17 @@ def _blur_profile(arr: np.ndarray, fallback: float) -> tuple[float, int, int]:
     slope = np.polyfit(selected * step, np.log(energy[selected] - floor), 1)[0]
     # Compensate for the intrinsic bandwidth of the unblurred strokes.
     sigma = round(float(np.clip(math.sqrt(max(0., -slope)) * 0.90, 0.7, 7.0)), 2)
-    def structure(step: int) -> float:
-        return float(np.mean((arr[:, step:] - arr[:, :-step]) ** 2)
-                     + np.mean((arr[step:] - arr[:-step]) ** 2))
-    ratio = structure(1) / max(1e-5, structure(3))
-    # Spatially independent scatter destroys short-range correlation but
-    # retains the overall stroke envelope. Flat background noise alone does not.
-    border = np.concatenate((arr[0], arr[-1]))
-    noise = float(np.median(np.abs(border - np.median(border)))) * 1.4826
     radius = 0
-    if ratio > 0.29 and floor > max(6., 3 * noise ** 2):
+    if scattered:
         radius = 1 if ratio < 0.49 else (2 if ratio < 0.70 else 3)
     box = 0 if radius else _double_box_radius(power, w, floor, sigma)
     return sigma, radius, box
 
 
 def probe_region_degradation(crop: np.ndarray) -> DegradationSpec:
+    axis = ink_axis(crop)
+    if axis is not None:
+        crop = axis.project(crop, min(axis.extent, 1.2 * axis.peak))
     arr = to_luma(crop)
     h, w = arr.shape
     if h < 6 or w < 6:
@@ -351,7 +377,12 @@ def detect_regions(image_path: Path, *, rect: tuple[int, int, int, int] | None =
         rw, rh = max(1, min(w - rx, int(rect[2]))), max(1, min(h - ry, int(rect[3])))
         sp, wg = _mk(rgb[ry : ry + rh, rx : rx + rw])
         return [(RegionBox(rx, ry, rw, rh), sp, {"wechat_green": wg})]
+    # A chromatic glyph on a uniform background can look like a small
+    # colored bubble. Only skip bubble segmentation for a single ink axis.
+    axis = ink_axis(rgb)
     bubbles = find_bubble_interiors(rgb)
+    if axis is not None and not any(b.w * b.h >= .35 * h * w for b in bubbles):
+        bubbles = []
     if bubbles:
         out: list[tuple[RegionBox, DegradationSpec, dict[str, Any]]] = []
         for bi, b in enumerate(bubbles):
@@ -360,5 +391,7 @@ def detect_regions(image_path: Path, *, rect: tuple[int, int, int, int] | None =
             out.extend((lb, ls, {"bubble_cropped": True, "bubble_id": bi, "wechat_green": wg and len(lines) == 1}) for lb, ls in lines)
         return out
     sp, wg = _mk(rgb)
+    if axis is not None:
+        img = axis.project(rgb, min(axis.extent, 1.2 * axis.peak))
     lines = split_text_lines(img, sp)
     return [(lb, ls, {"bubble_cropped": False, "wechat_green": wg and len(lines) == 1}) for lb, ls in lines]

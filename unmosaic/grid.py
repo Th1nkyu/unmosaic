@@ -63,8 +63,9 @@ def edge_phase(profile: np.ndarray, pitch: int) -> tuple[int, float]:
     return k, float(mass[k] / max(1e-8, mass.sum()))
 
 
-def resolve_grid_phase(targets: list[np.ndarray], spec: DegradationSpec) -> tuple[DegradationSpec, bool]:
-    """Infer unspecified integer offsets. Preserve measured fractional or explicit offsets."""
+def resolve_grid_phase(targets: list[np.ndarray], spec: DegradationSpec, *,
+                       independent_frame: bool = False) -> tuple[DegradationSpec, bool]:
+    """Only let a later frame override an integer offset with strong evidence."""
     if spec.kind not in ("mean_srgb", "mean_linear", "point_sample", "stochastic_point"):
         return spec, False
     shifts = {}
@@ -76,7 +77,8 @@ def resolve_grid_phase(targets: list[np.ndarray], spec: DegradationSpec) -> tupl
         profile = np.mean([_axis_profile([frame], axis) for frame in targets], axis=0)
         offset, support = edge_phase(profile, round(pitch))
         previous = getattr(spec, key) % pitch
-        if previous == 0 and offset and support >= 0.65:
+        if ((previous == 0 and offset and support >= 0.65) or
+                (independent_frame and float(previous).is_integer() and support >= 0.98 and offset != previous)):
             shifts[key] = float(offset)
         uniform &= support >= 0.98 and offset == shifts.get(key, previous)
     return (replace(spec, **shifts) if shifts else spec), uniform
@@ -133,7 +135,8 @@ def estimate_neutral_ink_rgb(rgb_samples: np.ndarray, *, dark_on_light: bool | N
     return bg_rgb, best_ch, fg_est, bool(dark_on_light)
 
 
-def _sample_indices(centers: np.ndarray, step: float, fraction: float, kind: str) -> np.ndarray:
+def _sample_indices(centers: np.ndarray, step: float, fraction: float, kind: str,
+                    *, clipped_length: int | None = None) -> np.ndarray:
     """Map grid centers to source pixels in both absolute and relative coordinates."""
     if kind in ("mean_srgb", "mean_linear", "jittered_mean"):
         return np.floor(centers + 1e-6).astype(np.int32)
@@ -141,6 +144,12 @@ def _sample_indices(centers: np.ndarray, step: float, fraction: float, kind: str
         if abs(step - round(step)) < 1e-6:
             # Rounding successive half-integers would alternate b-1/b+1 strides.
             left = np.floor(centers - step / 2 + 1e-6)
+            if clipped_length is not None:
+                right = np.minimum(left + round(step), clipped_length)
+                start = np.maximum(0, left)
+                # Keep the virtual blank halo outside the source canvas.
+                return np.where(centers < 0, left + math.floor(round(step) * fraction),
+                                start + np.floor((right - start) * fraction)).astype(np.int32)
             return (left + math.floor(round(step) * fraction)).astype(np.int32)
         # A floating pitch can come from a rescaled screenshot. Keep its
         # continuous phase until the final nearest-pixel lookup.
@@ -148,7 +157,7 @@ def _sample_indices(centers: np.ndarray, step: float, fraction: float, kind: str
     return np.rint(centers).astype(np.int32)
 
 
-def _sample_active_alpha_at_centers(arrs: list[np.ndarray], spec: DegradationSpec, xs_c: np.ndarray, ys_c: np.ndarray) -> tuple[list[np.ndarray], int, int, int, int]:
+def _sample_active_alpha_at_centers(arrs: list[np.ndarray], spec: DegradationSpec, xs_c: np.ndarray, ys_c: np.ndarray, *, keep_blank: bool = False) -> tuple[list[np.ndarray], int, int, int, int]:
     a0 = np.asarray(arrs[0], dtype=np.float32)
     h, w = a0.shape[:2]
     is_rgb = a0.ndim == 3 and a0.shape[2] >= 3
@@ -183,6 +192,10 @@ def _sample_active_alpha_at_centers(arrs: list[np.ndarray], spec: DegradationSpe
         out = (np.median if inside else np.nanmedian)(patches, axis=(2, 3))
         sampled.append(out)
     is_dil = spec.kind in ("mean_srgb", "mean_linear", "jittered_mean", "gaussian_blur")
+    # On short grids almost every cell may contain ink. A few identical
+    # white/black cells establish the endpoint better than a percentile.
+    hard_bg = (not is_rgb and is_dil and ys_c.size <= 4 and spec.bg in (0, 255)
+               and np.count_nonzero(sampled[0] == spec.bg) >= 2 and spec.noise_std < 1.)
     if is_rgb:
         bg_rgb, best_ch, fg_est, dark = estimate_neutral_ink_rgb(np.concatenate([g.reshape(-1, 3) for g in sampled], axis=0), linear=(spec.kind == "mean_linear"))
         raw_grids = [g[:, :, best_ch] for g in sampled]
@@ -202,7 +215,7 @@ def _sample_active_alpha_at_centers(arrs: list[np.ndarray], spec: DegradationSpe
         med_v, min_o, max_o = float(np.median(all_raw)), float(all_raw.min()), float(all_raw.max())
         dark = med_v >= 127.0 or (med_v - min_o) >= (max_o - med_v)
         if is_dil:
-            bg_eff = float(np.percentile(all_raw, 90)) if dark else float(np.percentile(all_raw, 10))
+            bg_eff = float(spec.bg) if hard_bg else float(np.percentile(all_raw, 90 if dark else 10))
             fg_eff = float(spec.fg) if ((dark and 0 <= spec.fg < min_o) or ((not dark) and max_o < spec.fg <= 255)) else (0.0 if dark else 255.0)
         elif spec.bg < 235:
             bg_eff = float(np.percentile(all_raw, 90))
@@ -221,11 +234,11 @@ def _sample_active_alpha_at_centers(arrs: list[np.ndarray], spec: DegradationSpe
     fulls, union_act = [], np.zeros((ys_c.size, xs_c.size), dtype=bool)
     for raw in raw_grids:
         full = np.clip((bg_lin - np.power(np.clip(raw, 0.0, 255.0) / 255.0, 2.2)) / denom_lin, 0.0, 1.0).astype(np.float32) if use_lin else np.clip((bg_eff - raw) / denom, 0.0, 1.0).astype(np.float32)
-        if denoise:
+        if denoise and not hard_bg:
             full = np.where(full < 0.04, 0.0, full).astype(np.float32)
         union_act |= full > (0.04 if is_dil else 0.06)
         fulls.append(full)
-    if np.any(union_act):
+    if not keep_blank and np.any(union_act):
         ar, ac = np.where(union_act)
         r0, r1, c0, c1 = max(0, int(ar.min()) - 1), min(ys_c.size, int(ar.max()) + 2), max(0, int(ac.min()) - 1), min(xs_c.size, int(ac.max()) + 2)
     else:
@@ -233,22 +246,22 @@ def _sample_active_alpha_at_centers(arrs: list[np.ndarray], spec: DegradationSpe
     return [f[r0:r1, c0:c1] for f in fulls], r0, r1, c0, c1
 
 
-def extract_active_alpha_grids(targets: list[np.ndarray], spec: DegradationSpec) -> tuple[list[np.ndarray], np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+def extract_active_alpha_grids(targets: list[np.ndarray], spec: DegradationSpec, *, keep_blank: bool = False) -> tuple[list[np.ndarray], np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     h, w = np.asarray(targets[0], dtype=np.float32).shape[:2]
     bx, by, ox, oy = (4.0, 4.0, 0.0, 0.0) if spec.kind == "pixel_scatter" else (float(spec.block_x), float(spec.block_y), float(spec.offset_x) % float(spec.block_x), float(spec.offset_y) % float(spec.block_y))
     xs_c, ys_c = _uniform_centers(w, bx, ox), _uniform_centers(h, by, oy)
     if xs_c.size == 0 or ys_c.size == 0:
         z, zf = np.zeros(1, dtype=np.int32), np.zeros(1, dtype=np.float64)
         return [np.zeros((1, 1), dtype=np.float32) for _ in targets], z, z, zf, zf
-    alphas, r0, r1, c0, c1 = _sample_active_alpha_at_centers(targets, spec, xs_c, ys_c)
+    alphas, r0, r1, c0, c1 = _sample_active_alpha_at_centers(targets, spec, xs_c, ys_c, keep_blank=keep_blank)
     xs_crop, ys_crop = xs_c[c0:c1], ys_c[r0:r1]
     thr = 0.04 if spec.kind in ("mean_srgb", "mean_linear", "jittered_mean", "gaussian_blur") else 0.06
     if any(float(a[:, 0].max()) > thr for a in alphas if a.size):
         alphas, xs_crop = [np.pad(a, ((0, 0), (1, 0)), mode="constant") for a in alphas], np.concatenate([[xs_crop[0] - bx], xs_crop])
     if any(float(a[0, :].max()) > thr for a in alphas if a.size):
         alphas, ys_crop = [np.pad(a, ((1, 0), (0, 0)), mode="constant") for a in alphas], np.concatenate([[ys_crop[0] - by], ys_crop])
-    xs_i = _sample_indices(xs_crop, bx, spec.sample_dx, spec.kind)
-    ys_i = _sample_indices(ys_crop, by, spec.sample_dy, spec.kind)
+    xs_i = _sample_indices(xs_crop, bx, spec.sample_dx, spec.kind, clipped_length=w if keep_blank else None)
+    ys_i = _sample_indices(ys_crop, by, spec.sample_dy, spec.kind, clipped_length=h if keep_blank else None)
     return alphas, xs_i - int(xs_i[min(1, xs_crop.size - 1)]), ys_i - int(ys_i[min(1, ys_crop.size - 1)]), xs_crop, ys_crop
 
 

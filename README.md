@@ -21,6 +21,18 @@
 - **整行对比度与亚像素位移拟合**：中英文均值解码共用 `MeanSearch`，整行拟合单个 `gain`（`[0.80, 1.12]`）与 `(dx, dy)`（`±0.95 px`）。初筛对孤立噪点做离群截断，最终验收始终计算全帧全块完整 SSE，改善不足 15% 则保留原候选。
 - **诊断字段**：JSON `notes` 中 `mean_fit` 记录对比度系数与亚像素位移，`posterior_sigma` 记录后验掩码使用的噪声尺度；`raw_engine_meta.font_candidates` 记录通过残差门限的各字体初筛结果。竞争读法与逐位不确定性见 `candidates` 与 `positions`。
 
+### 彩字、低对比度和稀疏点采样
+
+对于背景较均匀的单行截图，程序会尝试在 RGB 空间估计从背景到笔画的颜色方向，保留灰度接近的异色文字。自动估计对比度时会参考候选字体的笔画分布。JSON 中的 `raw_engine_meta.color_fit` 给出背景和估计字色。模糊图往往缺少实心笔画，原始字色有多种可能。该路径的 `spec.fg` 与 `spec.bg` 描述归一化后的灰度坐标。复杂纹理、渐变或多个字色共存时，建议先按行、按颜色裁剪。
+
+中文点采样会保留没有命中笔画的空白格，搜索字距、起点和基线。已知单一字体、字号、字数与块宽时，若有多张**同一位置、同一尺寸、网格相位不同**的截图，可使用多帧联合解码。各帧应裁出相同的单行区域。以下示例只指定字数和图像参数，位置及网格相位自动检测。
+
+~~~powershell
+unmosaic solve line1.png --frame line2.png --frame line3.png --mode point_sample --lang zh --font "C:/Windows/Fonts/simsun.ttc" --size 37 --count 6 --block 19 --format json
+~~~
+
+多帧成功匹配时，`raw_engine_meta.point_phases` 列出不同的采样相位。重复同一张截图不会提供新信息。若确认多帧相位不同但无法得到逐帧都成立的精确读法，只返回首帧假设，整句标为不确定，诊断中记录 `first_frame_only=true`。对同分字符请核对 `honest_text` 中的 □ 与 `positions[].credible_set_95`。高频词可改变首选读法，仍有多种等价字形时需要保留不确定性。
+
 ### 单行高斯、多遍均值与毛玻璃
 
 先裁出一行文字，保留笔画外的背景。可以只指定语言和字符集，知道字体或字号时加上 `--font`、`--size` 会减少搜索量。重新构建原生库后可用以下命令。
@@ -45,6 +57,8 @@ unmosaic verify "均值.png" --mode box_blur --box-radius 2 --box-passes 3 --fon
 
 毛玻璃的 `verify` 对每个像素枚举可能的邻域位移，用各位移的平均似然比较候选，不依赖马赛克块大小。显式 `--sigma 0` 表示省略预模糊，`--scatter 0` 表示省略随机位移。多帧需要同尺寸、同位置且随机位移相互独立。
 
+极强毛玻璃会降低高频信号。自动模式结合空间相关性与低频能量估计位移半径和模糊宽度。中文用局部亮度均值、方差复核相近读法，英文在完整的降噪区域上比较候选及相邻横向起点。先随机位移再模糊的图像仍主要按等效高斯处理，这种顺序在小字号上更难识别。
+
 中文采用固定字距和相邻字联合评分，英文比例字体先用垂直投影筛选字号与基线。极小字、宽模糊核、透明图层与复杂背景都可能造成多个读法。请结合 `honest_text`、`positions` 和候选残差判断，`credible_set_95` 的 95% 是模型内累计概率目标。实际覆盖率取决于图像、字库和搜索范围。
 
 ### 代码结构速览
@@ -54,6 +68,7 @@ unmosaic verify "均值.png" --mode box_blur --box-radius 2 --box-passes 3 --fon
 | [`native/unmosaic_core/src/lib.rs`](./native/unmosaic_core/src/lib.rs) | 零依赖 Rust 原生求解器（ABI v1，多线程批处理、`PsfTables`、Trie/DFA DP、分组 CJK 槽位、`prep_sprites`） |
 | [`line.rs`](./native/unmosaic_core/src/line.rs)、[`blur.rs`](./native/unmosaic_core/src/blur.rs) | 整句批量残差、稳健亚像素拟合、相邻字共享列评分和字形卷积 |
 | [`unmosaic/detect.py`](./unmosaic/detect.py) | 区域/气泡检测、退化参数与相位探测 |
+| [`unmosaic/color.py`](./unmosaic/color.py) | 彩字方向估计、低对比度标定与灰度投影 |
 | [`unmosaic/grid.py`](./unmosaic/grid.py) | 原生网格拟合、中性墨色闭式斜率反解、跨气泡校准分组 |
 | [`unmosaic/raster.py`](./unmosaic/raster.py) | FreeType / DirectWrite / Pillow 渲染、1-bit MONO 解包、前缀字形缓存 |
 | [`unmosaic/lattice.py`](./unmosaic/lattice.py) | 变宽晶格 / CJK / 混合脚本求解器、跨 `(font, size)` Trie 重排与多行 DFA 联合 |
