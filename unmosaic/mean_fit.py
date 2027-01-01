@@ -29,6 +29,24 @@ class MeanFit:
                 plane[..., 0] *= 1.0 - weight
         return out
 
+    def transform_rows(self, sprites: np.ndarray, rows: np.ndarray) -> np.ndarray:
+        """Evaluate only the rows sampled by a CJK line, including zero padding."""
+        height = sprites.shape[1]
+        valid = (rows >= 0) & (rows < height)
+        # Pack the required source neighbor next to each output row. Both
+        # horizontal interpolation and gain precede the vertical interpolation.
+        source = np.concatenate((rows, rows - int(np.sign(self.dy)))) if self.dy else rows
+        packed = MeanFit(self.gain, self.dx).transform(sprites[:, source.clip(0, height - 1)])
+        out = packed[:, :rows.size]
+        if self.dy:
+            neighbor = source[rows.size:]
+            border = (neighbor < 0) | (neighbor >= height)
+            weight = np.float32(abs(self.dy))
+            out[:, ~border] += weight * (packed[:, rows.size:][:, ~border] - out[:, ~border])
+            out[:, border] *= 1.0 - weight
+        out[:, ~valid] = 0
+        return out
+
 
 def _line_samples(
     ids: list[int], sprites: np.ndarray, advances: np.ndarray, xs: np.ndarray, ys: np.ndarray,
@@ -137,7 +155,7 @@ class MeanSearch:
         self.best: MeanCandidate | None = None
 
     def consider(self, cfg: dict[str, Any], bank: SpriteBank, sx: int, br: int, ids: list[int],
-                 penalty: Callable[[str], float], *, advance: float | None = None) -> None:
+                 penalty: Callable[[str], float], *, advance: float | None = None, length_cost: float = 0.0) -> None:
         font = str(cfg["font_path"])
         grid = cfg["native_grid"]
         key = (font, cfg["size"], cfg["no_hint"], id(grid), sx, br, tuple(ids))
@@ -148,10 +166,10 @@ class MeanSearch:
         if advance is not None:
             adv = np.full_like(adv, advance)
         fit, sse, robust = fit_mean_line(self.obs, ids, sp, adv, grid.xs_rel + xp + sx, grid.ys_rel + by - br)
-        if sse >= self.cutoff:
+        if sse + length_cost >= self.cutoff:
             return
         text = "".join(self.charset[i] for i in ids)
-        cost = robust + penalty(text)
+        cost = robust + penalty(text) + length_cost
         if font not in self.by_font or cost < self.by_font[font].cost:
             proposal = MeanCandidate(cfg, bank, fit, sx, br, sse, text, cost)
             self.by_font[font] = proposal

@@ -656,7 +656,6 @@ fn score_cjk_slots_grouped(
     }
     let unc_for = |nch: usize| -> f32 { (0..c_u).filter(|&k| owner[k] >= nch).map(|k| bg_cols[k]).sum() };
     let mut out = Vec::with_capacity(jobs.len());
-    let mut slot_mins = vec![0.0f32; max_n];
     let mut sum_min = 0.0f32;
     let mut ji = 0usize;
     let gb_init = gb.map_or(INF_COST, |a| f32::from_bits(a.load(Ordering::Relaxed)));
@@ -675,10 +674,14 @@ fn score_cjk_slots_grouped(
                         if acc >= best_ci { break 'rows; }
                     }
                 }
-                if acc < best_ci { best_ci = acc; }
+                if acc < best_ci {
+                    best_ci = acc;
+                    // This batch only needs the minimum. The matrix pass still
+                    // scores every glyph for posterior probabilities and ties.
+                    if mp.model == MODEL_EXACT && best_ci == 0.0 { break; }
+                }
             }
-            slot_mins[pos] = if best_ci.is_finite() { best_ci } else { 0.0 };
-            sum_min += slot_mins[pos];
+            if best_ci.is_finite() { sum_min += best_ci; }
         }
         while ji < jobs.len() && jobs[ji].1 == pos + 1 {
             let (orig_idx, nch) = jobs[ji];
@@ -689,7 +692,9 @@ fn score_cjk_slots_grouped(
         }
         if ji >= jobs.len() { break; }
         let cur_gb = gb.map_or(gb_init, |a| f32::from_bits(a.load(Ordering::Relaxed)));
-        if cur_gb < INF_COST * 0.5 && sum_min + min_pen_all >= cur_gb { pruned = true; break; }
+        // Preserve equal-score origins. The caller breaks ties in input order,
+        // independent of hash iteration order and parallel worker scheduling.
+        if cur_gb < INF_COST * 0.5 && sum_min + min_pen_all > cur_gb { pruned = true; break; }
     }
     if pruned {
         while ji < jobs.len() { out.push((jobs[ji].0, INF_COST)); ji += 1; }

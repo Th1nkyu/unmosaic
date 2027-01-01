@@ -85,6 +85,13 @@ def _blit(dst: np.ndarray, src: np.ndarray, gx: int, gy: int, *, use_max: bool =
         dst[dy0 : dy0 + ch_h, dx0 : dx0 + cw] = np.maximum(dst[dy0 : dy0 + ch_h, dx0 : dx0 + cw], src[sy0 : sy0 + ch_h, sx0 : sx0 + cw]) if use_max else src[sy0 : sy0 + ch_h, sx0 : sx0 + cw]
 
 
+def _sprite_canvas(size: float, bh: int, bw: int, blur_pad: int) -> tuple[int, int, int, int]:
+    pad = max(10, bw + 2, blur_pad)
+    height = max(48, math.ceil(size) + 2 * max(bh, blur_pad) + 32)
+    width = max(40, math.ceil(size) + pad + max(bw, blur_pad) + 14)
+    return height, width, round(height * 0.72), pad
+
+
 def render_sprite_bank(font_path: Path | str, size: float, charset: str, *, no_hint: bool = False, backend: str = "freetype", params: RenderParams | None = None, box_mean: tuple[int, int] | None = None, blur_sigma: float = 0.0, compute_grad2: bool = False) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, int, int, int, int]:
     fp = Path(font_path); rp_str = str(_resolve_path(str(fp)))
     p, sz_f, blur_s = params or RenderParams(), float(size), max(0.0, float(blur_sigma))
@@ -93,23 +100,29 @@ def render_sprite_bank(font_path: Path | str, size: float, charset: str, *, no_h
         _SPRITE_BANK_CACHE.move_to_end(key); return _SPRITE_BANK_CACHE[key]
     bm_h, bm_w = (max(1, int(box_mean[0])), max(1, int(box_mean[1]))) if box_mean is not None else (0, 0)
     bpad = max(4, math.ceil(3.0 * blur_s) + 2) if blur_s > 1e-4 else 0
-    x_pad = max(10, bm_w + 2, bpad)
-    h_g, w_g = max(48, int(math.ceil(sz_f)) + 2 * max(bm_h, bpad) + 32), max(40, int(math.ceil(sz_f)) + x_pad + max(bm_w, bpad) + 14)
-    base_y, n = int(round(h_g * 0.72)), len(charset)
-    raw_key = (rp_str, round(sz_f, 3), bool(no_hint), backend, p, h_g, w_g, x_pad)
+    crop_shape = _sprite_canvas(sz_f, bm_h, bm_w, bpad)
+    n = len(charset)
+    # FreeType pixels depend on the glyph origin, not on the averaging grid.
+    # Keep a shared byte canvas for common pitches and take the original
+    # baseline-aligned crop before convolution (even for asymmetric boxes).
+    share_raw = backend == "freetype" and box_mean is not None and max(bm_h, bm_w) <= 12 and not bpad
+    h_g, w_g, base_y, x_pad = _sprite_canvas(sz_f, 12, 12, 0) if share_raw else crop_shape
+    raw_dtype = np.uint8 if share_raw else np.float32
+    raw_key = (rp_str, round(sz_f, 3), bool(no_hint), backend, p, h_g, w_g, x_pad, share_raw)
     cached_raw = _RAW_PREFIX_CACHE.get(raw_key)
     start_idx = 0
     if cached_raw is not None and cached_raw[0].startswith(charset):
         _RAW_PREFIX_CACHE.move_to_end(raw_key)
-        sprites, advances = cached_raw[1][:n].copy(), cached_raw[2][:n].copy()
+        sprites = cached_raw[1][:n] if share_raw else cached_raw[1][:n].copy()
+        advances = cached_raw[2][:n].copy()
         start_idx = n
     elif cached_raw is not None and charset.startswith(cached_raw[0]):
-        sprites, advances = np.zeros((n, h_g, w_g), dtype=np.float32), np.zeros(n, dtype=np.float32)
+        sprites, advances = np.zeros((n, h_g, w_g), dtype=raw_dtype), np.zeros(n, dtype=np.float32)
         m = len(cached_raw[0])
         sprites[:m], advances[:m] = cached_raw[1], cached_raw[2]
         start_idx = m
     else:
-        sprites, advances = np.zeros((n, h_g, w_g), dtype=np.float32), np.zeros(n, dtype=np.float32)
+        sprites, advances = np.zeros((n, h_g, w_g), dtype=raw_dtype), np.zeros(n, dtype=np.float32)
     if start_idx < n:
         if backend == "directwrite":
             fam, csz = directwrite_family_exact(fp), int(round(sz_f))
@@ -153,14 +166,18 @@ def render_sprite_bank(font_path: Path | str, size: float, charset: str, *, no_h
                 advances[idx] = max(1.0, (float(g.linearHoriAdvance) / 65536.0) if no_hint else (float(g.advance.x) / 64.0))
                 buf = _ft_bitmap_to_u8(g)
                 if buf is not None:
-                    _blit(sprites[idx], _U8_F32[buf], int(round(x_pad + g.bitmap_left)), int(round(base_y - g.bitmap_top)))
+                    _blit(sprites[idx], buf if share_raw else _U8_F32[buf], int(round(x_pad + g.bitmap_left)), int(round(base_y - g.bitmap_top)))
         else:
             raise ValueError(f"Unknown raster backend: {backend!r}")
         if n > 0 and (cached_raw is None or len(charset) > len(cached_raw[0])):
-            _RAW_PREFIX_CACHE[raw_key] = (charset, sprites.copy(), advances.copy())
+            _RAW_PREFIX_CACHE[raw_key] = (charset, sprites if share_raw else sprites.copy(), advances.copy())
             _RAW_PREFIX_CACHE.move_to_end(raw_key)
             while len(_RAW_PREFIX_CACHE) > 128:
                 _RAW_PREFIX_CACHE.popitem(last=False)
+    if share_raw:
+        y0, x0 = base_y - crop_shape[2], x_pad - crop_shape[3]
+        h_g, w_g, base_y, x_pad = crop_shape
+        sprites = sprites[:, y0:y0 + h_g, x0:x0 + w_g] * _U8_F32[1]
     if abs(float(p.gamma) - 1.0) > 1e-6:
         sprites = np.power(np.clip(sprites, 0.0, 1.0), max(0.1, float(p.gamma))).astype(np.float32)
     grad2: np.ndarray | None = None

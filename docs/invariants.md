@@ -39,6 +39,18 @@ For CJK box means the Rust batch computes the pixelwise maximum of the glyph ban
 
 English and CJK lines share [MeanSearch](../unmosaic/mean_fit.py). Its duplicate key includes the font, size, hinting, grid identity, origin and glyph sequence. Each proposal has to pass the original all-frame SSE gate before its robust loss and language penalty can participate in the cross-font comparison. The stopping tolerance uses the faint observations at the grid boundary and is capped at 0.85 gray levels. CJK uses this refinement for exact means with at least eight active blocks and initial alpha RMSE between 0.0015 and 0.06. The final CJK slot audit covers the full requested alphabet.
 
+### Local refinement and sparse point sampling
+
+English rechecks both horizontal neighbors of a promising word path once, using the fitted gain and translation. Repeated screenings at different phases may reuse the same local seed window. Prefix and suffix constraints still apply to each proposed spelling.
+
+When a CJK advance changes by delta, the mean displacement of the glyph origins is delta times (count − 1) / 2. The second search includes this translated window and the original one. The solver retains up to four font and size configurations and two additional origins on the same observation grid. Two close font candidates can each repeat the fit on the original glyph bank. A stalled fit may try one half-pixel translation on each axis. Acceptance uses the full observation error throughout.
+
+For sparse lines, one more coarse hypothesis can compete if it uses fewer characters and is within two character penalties of the best. During refinement, each character beyond the initial winning length consumes one character penalty from the acceptance budget. The reported physical error still measures only the residual. If the initial fit remains poor, the two leading configurations may try a lower contrast and four diagonal offsets.
+
+For FreeType box means with both pitches at most 12 pixels, the raw prefix cache stores unsigned bytes on a shared canvas. Each request restores its own origin, crop and scale before averaging. Evaluating just the sampled rows uses the same interpolation order and boundary conditions as a full sprite transform.
+
+For exact Chinese point samples with at most 3.5 grid steps per advance, the solver can test nearby integer tracking adjustments of up to three pixels. It keeps a new geometry only when its squared error drops by more than 25%. The grouped Rust search retains origins equal to the running best so input order resolves ties across threads. The final matrix evaluates every character. Multiple characters can yield identical samples even at zero residual. See [calibration regressions](../tests/test_calibration_refinement.py).
+
 ## Details (Proof Sketches & Counterexamples)
 
 - **`I1` (Admissible `open_col_lb`):** *Counterexample:* earlier `k0_init` / `new_ko` added `+ half_r + 1` on already box-meaned sprites, double-counting the kernel radius (`seq=[0]: 2.3198 vs 1.3734`), and the `under` term in `open_col_lb` could exceed true remaining residual with overlapping dense non-negative sprites. *Fix:* `k0_init = searchsorted(xs_int, g_min_l)`, `new_ko = searchsorted(xs_int, np_int + g_min_l)`, and pure `over^2` lower bound (since adding future non-negative ink can only increase `vc`, never reduce `max(0, vc - obs)^2`).
