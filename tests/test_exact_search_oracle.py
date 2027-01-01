@@ -85,7 +85,10 @@ def test_native_point_dp_recovers_all_two_character_synthetic_lines():
             obs, xs_rel, ys_rel, sprites, advances,
             base_y=1, x_pad=0, charset=charset, sx0=0, br=0, max_len=2,
         )
-        assert oracle[0][1] == expected, (expected, oracle[:3])
+        best_sse = oracle[0][0]
+        exact_minimizers = {text for score, text in oracle if abs(score - best_sse) <= 1e-9}
+        assert expected in exact_minimizers, (expected, oracle[:3])
+        assert best_sse == 0.0, (expected, oracle[:3])
 
         native = dp_variable_width(
             obs, xs_rel, ys_rel, sprites, advances, 1, 0, 0, 0,
