@@ -78,14 +78,15 @@ def compare_beam_to_oracle(
     br: int,
     *,
     max_len: int,
-    beam_width: int,
+    k_keep: int = 3,
     top_k: int = 32,
     q: int = 2,
 ) -> dict[str, Any]:
-    """Compare one native DP run with the exhaustive physical-score oracle.
+    """Compare one native point-DP run with the exhaustive physical-score oracle.
 
     A missing oracle winner is a measured search-recall failure for this
-    configuration. Score gaps are computed in the same full-image SSE space.
+    configuration. The point-sample native API uses k_keep; beam_k is used
+    by the box-mean solver.
     """
     oracle = exhaustive_physical_rank(
         obs_stack, xs_rel, ys_rel, sprites, advances, base_y, x_pad,
@@ -94,7 +95,7 @@ def compare_beam_to_oracle(
     native = dp_variable_width(
         obs_stack, xs_rel, ys_rel, sprites, advances, base_y, x_pad,
         sx0, br, model=MODEL_EXACT, q=q, open_right=False,
-        top_k=top_k, max_len=max_len, beam_k=beam_width,
+        top_k=top_k, max_len=max_len, k_keep=k_keep,
     )
     native_texts = ["".join(charset[i] for i in ids) for _, _, ids, _ in native]
     native_scores = {text: float(phys) for _, phys, ids, _ in native
@@ -110,6 +111,6 @@ def compare_beam_to_oracle(
         "native_score_for_oracle_winner": native_best_score,
         "oracle_ranked": oracle,
         "native_paths": native,
-        "beam_width": int(beam_width),
+        "k_keep": int(k_keep),
         "max_len": int(max_len),
     }
