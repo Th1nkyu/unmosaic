@@ -14,7 +14,7 @@ def test_exhaustive_oracle_ranks_exact_render_first():
 
     target = np.zeros((1, 5), dtype=np.float32)
     target[0, 1] = 1.0
-    target[0, 3] = 1.0
+    target[0, 4] = 1.0
 
     ranked = exhaustive_physical_rank(
         target[None, ...], xs_rel, ys_rel, sprites, advances,
