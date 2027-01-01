@@ -15,7 +15,7 @@ from unmosaic.grid import (
 )
 from unmosaic.kernel import default_psf_sigmas, score_continuous_psf_nll
 from unmosaic.native import MODEL_CONTINUOUS_PSF, MODEL_GMM_EXACT, cjk_slot_batch
-from unmosaic.paths import resolve_font
+from unmosaic.paths import FONTS_DIR, LOCAL_FONTS_DIR, resolve_font
 from unmosaic.raster import RenderParams, directwrite_family_exact, render_sprite_bank
 from unmosaic.schema import DegradationSpec, RegionBox
 
@@ -142,18 +142,20 @@ def test_render_sprite_bank_params_and_grad2():
 
 
 def test_directwrite_family_exact_and_bounds():
-    assert directwrite_family_exact("C:/Windows/Fonts/msyh.ttc") == "Microsoft YaHei"
-    assert directwrite_family_exact("C:/Windows/Fonts/simsun.ttc") == "SimSun"
-    assert directwrite_family_exact("D:/unmosaic/fonts/WeChatSansStd-Regular.ttf") is None
-    assert directwrite_family_exact("D:/unmosaic/fonts/PingFangSC-Regular.otf") is None
+    msyh = FONTS_DIR / "msyh.ttc"
+    simsun = FONTS_DIR / "simsun.ttc"
+    assert directwrite_family_exact(msyh) == "Microsoft YaHei"
+    assert directwrite_family_exact(simsun) == "SimSun"
+    assert directwrite_family_exact(LOCAL_FONTS_DIR / "WeChatSansStd-Regular.ttf") is None
+    assert directwrite_family_exact(LOCAL_FONTS_DIR / "PingFangSC-Regular.otf") is None
 
     with pytest.raises(ValueError, match="no exact DirectWrite family"):
-        render_sprite_bank("D:/unmosaic/fonts/UnknownCustomFont.ttf", 16.0, "明", backend="directwrite")
+        render_sprite_bank(LOCAL_FONTS_DIR / "UnknownCustomFont.ttf", 16.0, "明", backend="directwrite")
 
     with pytest.raises(ValueError, match="outside supported range"):
-        render_sprite_bank("C:/Windows/Fonts/msyh.ttc", 60.0, "明", backend="directwrite")
+        render_sprite_bank(msyh, 60.0, "明", backend="directwrite")
 
-    sp_dw, adv_dw, g2_dw, *_ = render_sprite_bank("C:/Windows/Fonts/msyh.ttc", 16.0, "明天", backend="directwrite", compute_grad2=True)
+    sp_dw, adv_dw, g2_dw, *_ = render_sprite_bank(msyh, 16.0, "明天", backend="directwrite", compute_grad2=True)
     assert sp_dw.shape[0] == 2
     assert np.all(adv_dw == 16.0)
     assert float(sp_dw.max()) > 0.5

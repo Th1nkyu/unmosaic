@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -28,7 +27,7 @@ from unmosaic.native import (
     dp_variable_width,
     prep_sprites,
 )
-from unmosaic.paths import resolve_font
+from unmosaic.paths import FONTS_DIR, resolve_font
 from unmosaic.raster import render_line, render_sprite_bank
 from unmosaic.rescorer import LocalNGramRescorer, rescore_with_physical_gate
 from unmosaic.schema import DegradationSpec, RegionBox
@@ -358,7 +357,7 @@ def test_i11_gmm_trailing_parity_and_small_font_br_lo():
 
 def test_i12_mono_bitmap_trailing_blanks_and_green_min_block():
     """I12: 1-bit MONO bitmap safety (msgothic.ttc@18px if present), Trie trailing blanks (1..6), and green_inproc b<12 guard."""
-    msgothic = Path("C:/Windows/Fonts/msgothic.ttc")
+    msgothic = FONTS_DIR / "msgothic.ttc"
     if msgothic.is_file():
         sp, adv, _, _, _, _, _ = render_sprite_bank(msgothic, 18.0, "abc中")
         assert sp.shape[0] == 4 and float(sp.max()) > 0.0 and float(adv.min()) >= 1.0

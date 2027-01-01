@@ -4,27 +4,29 @@
 
 ## 目录与默认路径
 
-| 用途 | 默认路径 |
-|---|---|
-| 仓库根 | `D:/unmosaic` |
-| 实验根 | `D:/unmosaic-lab/v6` |
-| 训练输出 | `D:/unmosaic-lab/v6/run` |
-| 评测输入 | `D:/unmosaic-lab/v6/eval` |
-| 评测模型 | `D:/unmosaic-lab/v6/run/cjk.onnx` |
+以下命令均在仓库根目录的 PowerShell 中执行。`..` 表示仓库的上级目录，实验目录与仓库并列。脚本按自身位置推导默认目录，不依赖仓库名称或盘符。
 
-[`train.py`](./train.py) 的 `--run-dir` 默认为 `REPO_ROOT.parent / "unmosaic-lab" / "v6" / "run"`，与 [`evaluate.py`](./evaluate.py) 的 `LAB_ROOT` 保持一致。两份默认值都可用 `--run-dir`、`--eval-root`、`--model` 覆盖，也可用环境变量 `UNMOSAIC_EVAL_ROOT`、`UNMOSAIC_MODEL` 指定。仓库内不存权重和评测图。
+| 用途 | 相对于仓库根目录的路径 |
+|---|---|
+| [训练脚本](./train.py) 默认输出 | `../unmosaic-lab/v6/run` |
+| [评测脚本](./evaluate.py) 默认输入 | `../unmosaic-lab/v6/eval` |
+| 默认评测模型 | `../unmosaic-lab/v6/run/cjk.onnx` |
+| [v7 实验](#v7-实验记录) 指定的输出目录 | `../unmosaic-lab/v7` |
+
+用 `--run-dir` 指定训练输出目录。评测时可用 `--eval-root` 和 `--model` 指定数据目录和模型，也可分别设置 `UNMOSAIC_EVAL_ROOT` 和 `UNMOSAIC_MODEL`。仓库不含预训练权重和评测图。
 
 ## 环境与依赖
 
-训练环境与仓库的 `.venv` 分开，用 `uv` 创建。uv 创建的虚拟环境不带 pip，后续安装全部通过 `uv pip install --python` 完成。
+以下示例使用 `uv` 在仓库外创建训练环境。`$py` 指向该环境的解释器。后续命令可在同一 PowerShell 窗口运行，重新打开窗口时只需再次设置 `$py`。
 
 ```powershell
-uv venv --python 3.12 D:/unmosaic-lab/v6/.venv
-uv pip install --python D:/unmosaic-lab/v6/.venv/Scripts/python.exe --index-url https://download.pytorch.org/whl/cu126 torch
-uv pip install --python D:/unmosaic-lab/v6/.venv/Scripts/python.exe -r training/requirements.txt
+$py = "../unmosaic-lab/v6/.venv/Scripts/python.exe"
+uv venv --python 3.12 ../unmosaic-lab/v6/.venv
+uv pip install --python $py --index-url https://download.pytorch.org/whl/cu126 torch
+uv pip install --python $py -r training/requirements.txt
 ```
 
-`requirements.txt` 包含 torch、numpy、pillow、freetype-py、fonttools、onnx、onnxruntime、pytest。训练环境不需要再安装本仓库，`train.py` 会把仓库根插入 `sys.path`。推理端只需要 onnxruntime，在运行环境的仓库里用 `pip install ".[onnx]"` 安装即可。
+`requirements.txt` 包含 torch、numpy、pillow、freetype-py、fonttools、onnx、onnxruntime、pytest。训练环境无需安装本仓库，`train.py` 会把仓库根插入 `sys.path`。仅做推理时可在仓库根目录安装 `python -m pip install -e ".[onnx]"`。
 
 ## 字符表与字频来源
 
@@ -41,7 +43,7 @@ uv pip install --python D:/unmosaic-lab/v6/.venv/Scripts/python.exe -r training/
 ## 训练
 
 ```powershell
-D:/unmosaic-lab/v6/.venv/Scripts/python.exe training/train.py --steps 5000 --batch-size 512
+& $py training/train.py --steps 5000 --batch-size 512
 ```
 
 默认步数 4000、批大小 512，其余默认值含 bf16 混合精度、AdamW、余弦退火、每 200 步存盘、每 1000 步阶段性导出。中断后重跑同一 `--run-dir` 会从 `ckpt_last.pt` 续训，`--no-resume` 强制从头开始，`--export-only` 只对现有检查点重新导出。
@@ -73,14 +75,17 @@ v7 把训练分布对齐到单帧合成图的实际生成方式，并新增按�
 | v7 14k | 新采样 | 14000 | 8.96m | 0.5248 | 0.7886 | 0.5314 |
 | v7 微调 | `--init-from` 14k，`--native-sizes 24,28,32,36,40,44 --legacy-share 0.25`，`--lr 4e-4 --warmup 100` | 5500 | 4.16m | 0.5378 | 0.7982 | 0.5507 |
 
-表中指标来自 `D:/unmosaic-lab/v6/confirm` 开发集的 138 行、1,102 个字。每个字按原位、偏移 1 像素和偏移 2 像素各评一次。微调第 2500 步的三种裁剪合计 Top-1 为 53.99%，Top-128 为 79.95%。只看原位时，v6 的 Top-1 和 Top-128 为 54.63% 和 79.22%，该检查点为 58.08% 和 82.12%。偏移 2 像素时，Top-128 从 76.86% 变为 76.32%。这些指标用于选模型，整行解码另行评测。
+表中指标来自 v6 开发集的 138 行、1,102 个字。每个字按原位、偏移 1 像素和偏移 2 像素各评一次。微调第 2500 步的三种裁剪合计 Top-1 为 53.99%，Top-128 为 79.95%。只看原位时，v6 的 Top-1 和 Top-128 为 54.63% 和 79.22%，该检查点为 58.08% 和 82.12%。偏移 2 像素时，Top-128 从 76.86% 变为 76.32%。这些指标用于选模型，整行解码另行评测。
 
-以下主训练和对照训练使用相同种子，各自按总步数调整学习率。
+依次执行主训练和微调即可生成 `run_ft/stage_0002500.onnx`。5,000 步对照训练仅用于比较训练时长，可跳过。`$py` 的设置见 [环境与依赖](#环境与依赖)。
 
 ```powershell
-D:/unmosaic-lab/v6/.venv/Scripts/python.exe training/train.py --run-dir D:/unmosaic-lab/v7/run --steps 14000 --batch-size 512 --export-every 1000 --ckpt-every 200 --seed 20270101
-D:/unmosaic-lab/v6/.venv/Scripts/python.exe training/train.py --run-dir D:/unmosaic-lab/v7/run_5k --steps 5000 --batch-size 512 --export-every 1000 --ckpt-every 200 --seed 20270101
-D:/unmosaic-lab/v6/.venv/Scripts/python.exe training/train.py --run-dir D:/unmosaic-lab/v7/run_ft --steps 5500 --batch-size 512 --export-every 500 --ckpt-every 200 --seed 20270102 --native-sizes 24,28,32,36,40,44 --legacy-share 0.25 --init-from D:/unmosaic-lab/v7/run/ckpt_last.pt --lr 4e-4 --warmup 100 --min-lr-ratio 0.05
+$v7 = "../unmosaic-lab/v7"
+& $py training/train.py --run-dir "$v7/run" --steps 14000 --batch-size 512 --export-every 1000 --ckpt-every 200 --seed 20270101
+& $py training/train.py --run-dir "$v7/run_ft" --steps 5500 --batch-size 512 --export-every 500 --ckpt-every 200 --seed 20270102 --native-sizes "24,28,32,36,40,44" --legacy-share 0.25 --init-from "$v7/run/ckpt_last.pt" --lr 4e-4 --warmup 100 --min-lr-ratio 0.05
+
+# 可选的独立对照实验
+& $py training/train.py --run-dir "$v7/run_5k" --steps 5000 --batch-size 512 --export-every 1000 --ckpt-every 200 --seed 20270101
 ```
 
 `--init-from` 只读取检查点里的权重，不继承优化器状态，学习率与预热按新参数重新设定。检查点现在只记录纯量、字符串和字典，可用 `weights_only=True` 加载；早期检查点在 `args` 里存过 `Path`，加载时会走一个仅放行 `pathlib.WindowsPath` 与 `pathlib.PosixPath` 的允许清单，其他对象仍被拒绝。
@@ -88,8 +93,12 @@ D:/unmosaic-lab/v6/.venv/Scripts/python.exe training/train.py --run-dir D:/unmos
 ## 实测复现
 
 ```powershell
-D:/unmosaic-lab/v6/.venv/Scripts/python.exe training/evaluate.py --freeze
-D:/unmosaic-lab/v6/.venv/Scripts/python.exe training/evaluate.py --measure
+& $py training/evaluate.py --freeze
+
+# 任选已训练的模型。下面默认使用 v7 微调检查点，常规训练可改用 ../unmosaic-lab/v6/run/cjk.onnx
+$model = $env:UNMOSAIC_MODEL
+if (-not $model) { $model = "../unmosaic-lab/v7/run_ft/stage_0002500.onnx" }
+& $py training/evaluate.py --measure --model $model
 ```
 
 `--freeze` 用固定种子生成合成裁剪图，覆盖三档模糊强度、三种填充方式与三个字号，写 `manifest.json` 与 `SHA256SUMS.txt`。再次运行会先校验哈希，输入被改动时需要 `--force` 重建。
@@ -105,13 +114,18 @@ D:/unmosaic-lab/v6/.venv/Scripts/python.exe training/evaluate.py --measure
 v7 使用 14,000 步主训练之后的第 2,500 步微调检查点。该 ONNX 文件约 7.16 MB，SHA-256 为 `329012aff7e2a8060162b373645e0290d58c8a45a721e5827b7e7e83143129fa`。复训时请用新的输出目录。训练种子和评测输入可固定，不同设备与软件版本生成的权重可有差异。
 
 ```python
+import os
 from pathlib import Path
 from unmosaic.pipeline import solve
+
+model = Path(os.environ.get("UNMOSAIC_MODEL") or "../unmosaic-lab/v7/run_ft/stage_0002500.onnx")
+if not model.is_file():
+    raise FileNotFoundError(model)
 
 report = solve(
     [Path("line.png")], lang="zh", mode="stochastic_point",
     block=6, size=32, count=8,
-    cjk_onnx=Path("D:/unmosaic-lab/v7/run_ft/stage_0002500.onnx"),
+    cjk_onnx=model,
 )
 ```
 

@@ -31,6 +31,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from unmosaic.paths import FONTS_DIR  # noqa: E402
+
 LAB_ROOT = REPO_ROOT.parent / "unmosaic-lab" / "v6"
 SEED = 20270101
 K_VALUES = (1, 32, 64, 128, 256)
@@ -41,7 +43,7 @@ SPLIT_MOD = 5
 SPLIT_HOLDOUT_TAKE = 3
 FILLS = ("mean", "point", "mixed")
 STRENGTHS = {"light": (0.07, 0.10), "medium": (0.15, 0.19), "heavy": (0.24, 0.29)}
-FONT_DIRS = (REPO_ROOT / "fonts", Path("C:/Windows/Fonts"))
+FONT_DIRS = (REPO_ROOT / "fonts", FONTS_DIR)
 ROLE_FONTS = {
     "seen": ("NotoSansCJKsc-Regular.otf", "msyh.ttc"),
     "heldout_pingfang": ("PingFangSC-Regular.otf",),
@@ -461,7 +463,7 @@ def main(argv: list[str] | None = None) -> int:
         "--font-dir",
         action="append",
         default=None,
-        help="font search directory, repeatable, defaults to <repo>/fonts and C:/Windows/Fonts",
+        help="font search directory, repeatable, defaults to <repo>/fonts and the Windows font directory",
     )
     parser.add_argument("--split", default="holdout", choices=("holdout", "tune", "all"), help="split to report")
     parser.add_argument("--report", default=None, help="report path, defaults to <eval-root>/report.json")

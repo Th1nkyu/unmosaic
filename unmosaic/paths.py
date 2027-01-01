@@ -19,9 +19,20 @@ UNPIXEL_BIN = BIN_DIR / "unpixel.exe"
 UNPIXEL_MCP_BIN = BIN_DIR / "unpixel-mcp.exe"
 VENV_PYTHON = ROOT / ".venv" / "Scripts" / "python.exe"
 
-FONTS_DIR = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
 LOCAL_FONTS_DIR = ROOT / "fonts"
 USER_FONTS_DIR = Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "Windows" / "Fonts"
+
+
+def _windows_fonts_dir() -> Path | None:
+    """Locate the Windows font directory from the environment, not a fixed drive."""
+    windows_dir = os.environ.get("WINDIR") or os.environ.get("SystemRoot")
+    if not windows_dir:
+        system_drive = os.environ.get("SystemDrive", "").rstrip(":\\/")
+        windows_dir = f"{system_drive}:{os.sep}Windows" if system_drive else ""
+    return Path(windows_dir) / "Fonts" if windows_dir else None
+
+
+FONTS_DIR = _windows_fonts_dir() or LOCAL_FONTS_DIR
 
 SYSTEM_COMMON_FONTS: tuple[str, ...] = (
     # CJK / East Asian

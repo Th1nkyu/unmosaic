@@ -28,7 +28,7 @@
 中文点采样会保留没有命中笔画的空白格，搜索字距、起点和基线。已知单一字体、字号、字数与块宽时，若有多张**同一位置、同一尺寸、网格相位不同**的截图，可使用多帧联合解码。各帧应裁出相同的单行区域。以下示例只指定字数和图像参数，位置及网格相位自动检测。
 
 ~~~powershell
-unmosaic solve line1.png --frame line2.png --frame line3.png --mode point_sample --lang zh --font "C:/Windows/Fonts/simsun.ttc" --size 37 --count 6 --block 19 --format json
+unmosaic solve line1.png --frame line2.png --frame line3.png --mode point_sample --lang zh --font SimSun --size 37 --count 6 --block 19 --format json
 ~~~
 
 多帧成功匹配时，`raw_engine_meta.point_phases` 列出不同的采样相位。重复同一张截图不会提供新信息。若确认多帧相位不同但无法得到逐帧都成立的精确读法，只返回首帧假设，整句标为不确定，诊断中记录 `first_frame_only=true`。对同分字符请核对 `honest_text` 中的 □ 与 `positions[].credible_set_95`。高频词可改变首选读法，仍有多种等价字形时需要保留不确定性。
@@ -43,7 +43,7 @@ unmosaic solve "英文行.png" --lang en --mode auto --charset "abcdefghijklmnop
 unmosaic solve "高斯.png" --lang zh --mode gaussian_blur --sigma 2.5
 unmosaic solve "均值.png" --lang zh --mode box_blur --box-radius 2 --box-passes 3
 unmosaic solve "磨砂.png" --lang zh --mode frosted_glass --sigma 2 --scatter 2
-unmosaic verify "均值.png" --mode box_blur --box-radius 2 --box-passes 3 --font "C:\Windows\Fonts\msyh.ttc" --size 24 --x 10 --baseline 30 --compare "明早出发" --compare "明早到达"
+unmosaic verify "均值.png" --mode box_blur --box-radius 2 --box-passes 3 --font "Microsoft YaHei" --size 24 --x 10 --baseline 30 --compare "明早出发" --compare "明早到达"
 ```
 
 | 模式 | 图像模型 | 参数 |
@@ -85,11 +85,15 @@ unmosaic verify "均值.png" --mode box_blur --box-radius 2 --box-passes 3 --fon
 
 ### 单帧中文 ONNX 粗筛与联合解码（可选）
 
-用 `--cjk-onnx` 指定 32×32 单字分类模型，推理在本机 CPU 上完成。安装 `pip install ".[onnx]"` 后即可使用，无需安装训练用的 PyTorch。权重单独存放。下例使用 [v7 训练说明](./training/README.md) 中的第 2500 步微调检查点。更新源码后，运行 `python scripts/build_native.py` 以启用 Rust 逐块评分，旧版 DLL 会回退到较慢的 NumPy 实现。
+先按 [安装与构建](#安装与构建) 准备 `engines/` 下的字表和繁简映射，并编译 Rust 内核。在仓库根目录运行 `python -m pip install -e ".[onnx]"` 安装推理依赖。模型使用本机 CPU，无需安装训练用的 PyTorch。旧版 DLL 会回退到较慢的 NumPy 逐块评分。
+
+仓库不含模型权重。已有兼容的 ONNX 文件时，设置环境变量 `UNMOSAIC_MODEL` 指向该文件即可使用下例。否则请先按 [v7 训练说明](./training/README.md#v7-实验记录) 生成第 2500 步微调检查点。以下命令在仓库根目录运行。
 
 ```powershell
-$model = "D:/unmosaic-lab/v7/run_ft/stage_0002500.onnx"
-unmosaic solve "行.png" --lang zh --mode stochastic_point --block 6 --size 32 --count 8 --cjk-onnx $model --format json
+$model = $env:UNMOSAIC_MODEL
+if (-not $model) { $model = "../unmosaic-lab/v7/run_ft/stage_0002500.onnx" }
+if (-not (Test-Path -LiteralPath $model -PathType Leaf)) { throw "找不到模型 $model，请检查 UNMOSAIC_MODEL 或先训练模型。" }
+python -m unmosaic.cli solve "行.png" --lang zh --mode stochastic_point --block 6 --size 32 --count 8 --cjk-onnx $model --format json
 ```
 
 按实际图片填写块宽、字号和字数。未知时可以省略这些提示。`mean_srgb`、`mean_linear` 和 `point_sample` 仅使用模型粗筛。单帧中文 `stochastic_point` 还会尝试联合解码。显式指定字数时，请保留默认字表，不加坐标、字距或前后缀等限制。未指定模型时沿用原解码流程。

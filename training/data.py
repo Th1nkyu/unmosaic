@@ -34,11 +34,13 @@ PHASE_Y_ALIGNED_SHARE = 0.75
 
 
 def _font_candidates(root: Path) -> list[Path]:
+    from unmosaic.paths import FONTS_DIR
+
     fonts = root / "fonts"
     preferred = [
         fonts / "NotoSansCJKsc-Regular.otf",
-        Path("C:/Windows/Fonts/msyh.ttc"),
-        Path("C:/Windows/Fonts/msyhbd.ttc"),
+        FONTS_DIR / "msyh.ttc",
+        FONTS_DIR / "msyhbd.ttc",
         fonts / "HarmonyOS_Sans_Regular.ttf",
         fonts / "AlibabaPuHuiTi-3-55-Regular.ttf",
         fonts / "OPPOSans-Regular.ttf",

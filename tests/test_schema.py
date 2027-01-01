@@ -24,7 +24,7 @@ from unmosaic.schema import (
 
 
 def test_paths_point_to_workspace():
-    assert ROOT == Path("D:/unmosaic")
+    assert ROOT == Path(__file__).resolve().parents[1]
     assert BIN_DIR == ROOT / "bin"
     assert ENGINES_DIR == ROOT / "engines"
 
