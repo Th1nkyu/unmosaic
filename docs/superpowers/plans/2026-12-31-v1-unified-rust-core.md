@@ -139,6 +139,6 @@
 
 - [ ] **Step 1:** Run all **53** existing tests + all new v1.0 tests under BOTH native Rust core and `UNMOSAIC_NO_NATIVE=1`.
 - [ ] **Step 2:** Benchmark both uploaded screenshots:
-  - `media_1798638208517_59d3bd6f.png` (blind, zero flags): target `< 25s` (down from `156.5s`).
-  - `media_1798559220323_04dffa12.png` (`--charset 0123456789abcdef --subseq 01f4 --not-substr 01f4`): target `< 20s` (down from `79–108s`), `joined_constraint=ok`.
+  - `<blind-2bubble-fixture.png>` (blind, zero flags): target `< 25s` (down from `156.5s`).
+  - `<constrained-hex-fixture.png>` (`--charset 0123456789abcdef --subseq 01f4 --not-substr 01f4`): target `< 20s` (down from `79–108s`), `joined_constraint=ok`.
 - [ ] **Step 3:** Commit v1.0 release and verify clean `git status --short`.

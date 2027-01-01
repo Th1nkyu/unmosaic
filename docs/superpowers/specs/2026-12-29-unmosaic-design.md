@@ -1,7 +1,7 @@
-# `D:\unmosaic` Design Spec (v2): Unified Probabilistic Text De-Redaction Operator
+# unmosaic Design Spec (v2): Unified Probabilistic Text De-Redaction Operator
 
 ## 1. Intent & Why
-Unify three complementary open-source text de-redaction tools at `D:\unmosaic` without rewriting their core decoders:
+Unify three complementary open-source text de-redaction tools in one repository without rewriting their core decoders:
 - `oioio-space/unpixel` (Go, GPL-3.0): EN/Latin/code/secrets, block-mean & Gaussian blur, multi-frame, perspective (`--rectify`), 13 decoders + ensemble + MCP server.
 - `huhuowo/mosaic-lens` (Python/HTML, MIT): CJK 20,992 Hanzi + Unihan SCTC variants, point-sampling (top-left/center) & mean, strict `tied_best` / `runner_up_gap` / `□` tie honesty.
 - `enoughnow/wechat-mosaic` (Python/Node/HTML, unlicensed): Windows DirectWrite rendering, multi-region bubble/card discovery, multiline, rectangular/scaled grids, mixed CJK/Latin.
@@ -42,10 +42,10 @@ Every `RegionResult` exposes three distinct views:
 ## 5. Non-Goals & License Boundary
 - Zero-mutual-information redactions (solid opaque fill, independent pure noise), thick oil-paint overwrites, faces, and generic video.
 - Custom Web GUI or custom unified MCP server in v1 (upstream HTML tools and `bin/unpixel-mcp.exe` remain directly usable).
-- Public redistribution of combined code (local personal workspace only due to mixed GPL-3.0 / MIT / unlicensed upstream terms).
+- Bundling or redistributing upstream code under `engines/` (gitignored; this repository's own code is MIT-NC).
 
 ## 6. Default Parameters & Thresholds
-- Workspace: `D:\unmosaic`.
+- Workspace: repository root.
 - Windows font fallbacks: ZH `msyh.ttc → simhei.ttf → simsun.ttc`; EN `consola.ttf`.
 - Tie tolerance: `margin = 0.0`, noise-adaptive `effective_margin = max(margin, 0.05 * best_slot_rmse, 1e-6)`, local slot `min_gap = 0.5` on BT.601 `[0, 255]` grayscale.
 - 100% offline local computation; UTF-8 enforced on all Windows subprocesses (`PYTHONUTF8=1`).

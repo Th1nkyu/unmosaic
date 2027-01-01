@@ -2,7 +2,7 @@
 
 - **Date:** 2026-12-31
 - **Status:** Ready for user approval (Builder Check resolved)
-- **Workspace:** `D:\unmosaic` (upstream clones untouched under `engines/`; proprietary fonts gitignored under `fonts/`)
+- **Workspace:** repository root (upstream clones untouched under `engines/`; proprietary fonts gitignored under `fonts/`)
 
 ---
 
@@ -27,7 +27,7 @@ As a result, blind 2-bubble solving takes `~156s` in pure Python, CJK and ASCII/
 ### Goals
 - **Modular consolidation:** Split `stochastic.py` into focused modules (`grid.py`, `native.py`, `lattice.py`, `rescorer.py`) and slim `pipeline.py` (~550 lines), retaining `stochastic.py` as a backward-compatible facade.
 - **Zero-dependency Rust native core (`cdylib`):** Compile `native/unmosaic_core` offline in ~2s via `rustc 1.100.1` (`x86_64-pc-windows-msvc`) into `bin/unmosaic_core.dll` using `std::thread::scope` for 12-core CPU parallelism. Zero external crates. Keep a transparent pure-NumPy fallback with numerical parity tests (`<= 1e-4` abs error).
-- **10–50× hot-loop speedup:** Bring blind 2-bubble solve (`media_1798638208517_59d3bd6f.png`) from `156.5s` to **`< 25s`**, and 68-font constrained hex solve (`media_1798559220323_04dffa12.png`) to **`< 20s`**.
+- **10–50× hot-loop speedup:** Bring blind 2-bubble solve (`<blind-2bubble-fixture.png>`) from `156.5s` to **`< 25s`**, and 68-font constrained hex solve (`<constrained-hex-fixture.png>`) to **`< 20s`**.
 - **Sharper forward physics:** Recover alternating non-uniform native grids (`(B_lo, B_hi, scale)`), support `directwrite` + FreeType continuous `(embolden, gamma, subpixel_dx, subpixel_dy)` refinement, share global parameters across bubbles in the same screenshot, and add continuous anisotropic gradient-covariance PSF likelihood.
 - **One unified variable-width lattice DP:** Jointly decode CJK full-width + ASCII/digit/punctuation variable-width glyphs (plus arbitrary `--charset` and DFA constraints) via quantized pen-position DP and A\* / backward-Dijkstra K-best DAG extraction.
 - **Default offline LM + pluggable sentence LM:** Ship zero-download local n-gram rescoring (49k WeChat bigrams + unigrams + word lists) by default, plus a clean `SentenceRescorer` protocol and built-in stdlib-HTTP `OpenAICompatibleRescorer` for optional local/external sentence-level reranking.
@@ -138,7 +138,7 @@ As a result, blind 2-bubble solving takes `~156s` in pure Python, CJK and ASCII/
 
 #### Crate & Build Layout
 - `native/unmosaic_core/Cargo.toml`: `crate-type = ["cdylib"]`, edition `2021`, **zero dependencies**.
-- Compiled artifact: `D:\unmosaic\bin\unmosaic_core.dll` via `scripts/build_native.py` (`cargo build --release --manifest-path native/unmosaic_core/Cargo.toml`, staging copy with Windows lock-safe rename fallback).
+- Compiled artifact: `bin/unmosaic_core.dll` via `scripts/build_native.py` (`cargo build --release --manifest-path native/unmosaic_core/Cargo.toml`, staging copy with Windows lock-safe rename fallback).
 - Loaded lazily by `unmosaic/native.py` using `ctypes.CDLL`; exposes `has_native_core() -> bool` and `native_core_version() -> int | None`. Passing `--no-native` or `UNMOSAIC_NO_NATIVE=1` forces the pure-NumPy fallback (used for parity testing and diagnostics).
 
 #### Minimal C ABI Surface (all arrays contiguous `f32`/`i32`/`u8`, caller-allocated outputs)
@@ -229,14 +229,14 @@ As a result, blind 2-bubble solving takes `~156s` in pure Python, CJK and ASCII/
 1. **M1 — Rust Native Core + Parity Harness:** Create `native/unmosaic_core`, `scripts/build_native.py`, `unmosaic/native.py`, update `unmosaic check`, and pass `tests/test_native_parity.py` (Rust vs NumPy `<= 1e-4`).
 2. **M2 — Native Grid + Continuous Render/PSF Layer:** Create `unmosaic/grid.py`, add `RenderParams` + `directwrite` sprite bank + `grad2` in `raster.py`, add `continuous_psf` in `kernel.py`, verify unit tests.
 3. **M3 — Unified Variable-Width Lattice + Pluggable Rescorer:** Create `unmosaic/rescorer.py` and `unmosaic/lattice.py` (including hard physical gate, K-best A\* extraction, mixed CJK+ASCII+punct DP, and mock-HTTP test for `OpenAICompatibleRescorer`).
-4. **M4 — Pipeline Consolidation, Facade Cutover & Live Benchmarks:** Slim `pipeline.py` and `stochastic.py`, wire CLI flags, verify all **53 existing + new v1.0 tests pass**, run live benchmarks on both uploaded screenshots (`media_1798559220323_04dffa12.png` and `media_1798638208517_59d3bd6f.png`), confirm speedup and parity targets, commit v1.0.
+4. **M4 — Pipeline Consolidation, Facade Cutover & Live Benchmarks:** Slim `pipeline.py` and `stochastic.py`, wire CLI flags, verify all **53 existing + new v1.0 tests pass**, run live benchmarks on both uploaded screenshots (`<constrained-hex-fixture.png>` and `<blind-2bubble-fixture.png>`), confirm speedup and parity targets, commit v1.0.
 
 ### Verification Criteria
 - All **53** existing tests pass with zero regression under BOTH native Rust core and `UNMOSAIC_NO_NATIVE=1`.
 - New tests pass: `test_native_parity.py`, `test_v1_grid_and_psf.py`, `test_v1_mixed_lattice_and_rescorer.py`.
 - Live benchmarks (uploaded test fixtures outside git repo):
-  - `C:/Users/Administrator/.gemini/antigravity/brain/f57a28f4-5d44-41e3-b792-839b9232d504/.user_uploaded/media_1798638208517_59d3bd6f.png` (blind, zero flags): `< 25s` (down from `156.5s`), both bubbles detected as `point_sample`, `NativeGrid` edge residual `<= 0.65 px`, cross-bubble parameters shared, `honest_text` reflects physical ties honestly (zero out-of-gate hallucinations).
-  - `C:/Users/Administrator/.gemini/antigravity/brain/f57a28f4-5d44-41e3-b792-839b9232d504/.user_uploaded/media_1798559220323_04dffa12.png` (`--charset 0123456789abcdef --subseq 01f4 --not-substr 01f4`): `< 20s` (down from `79–108s`), `joined_constraint=ok`, per-position `honest_text` populated (not all `□`).
+  - `<blind-2bubble-fixture.png>` (blind, zero flags): `< 25s` (down from `156.5s`), both bubbles detected as `point_sample`, `NativeGrid` edge residual `<= 0.65 px`, cross-bubble parameters shared, `honest_text` reflects physical ties honestly (zero out-of-gate hallucinations).
+  - `<constrained-hex-fixture.png>` (`--charset 0123456789abcdef --subseq 01f4 --not-substr 01f4`): `< 20s` (down from `79–108s`), `joined_constraint=ok`, per-position `honest_text` populated (not all `□`).
   - (Synthetic M4 verification inside pytest covers ground-truth exact recovery: alternating `8:9` / `16:18` `NativeGrid` `r=0` lock with `alpha_rmse < 0.005`, `M=1/M=3` micro-jitter accuracy gain, and mixed CJK+ASCII `"明天3点"` recovery.)
 
 ---

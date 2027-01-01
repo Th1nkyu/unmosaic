@@ -7,6 +7,7 @@ name = "unmosaic"
 version = "0.1.0"
 description = "Unified probabilistic text de-redaction operator combining unpixel, mosaic-lens, and wechat-mosaic."
 requires-python = ">=3.10"
+license = {file = "LICENSE"}
 dependencies = [
     "Pillow>=10.3",
     "numpy>=1.24",

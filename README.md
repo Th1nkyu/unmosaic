@@ -1,4 +1,4 @@
-# D:\unmosaic — Unified Probabilistic Text De-Redaction Operator
+# unmosaic — Unified Probabilistic Text De-Redaction Operator
 
 本工作区在不重写底层解码器的前提下，原样统合三个互补开源项目，并新增**统一参数化确定性 + 概率边缘化前向算子** $\mathcal{P}_\theta(Y \mid X)$：
 
@@ -8,36 +8,49 @@
 - **`unmosaic` 统一算子新增突破**：
   1. **随机扰动马赛克边缘似然解码器**（`stochastic_point` / `jittered_mean` + 噪点 / `pixel_scatter` 磨砂玻璃 / 多帧联合对数似然累加 + 95% 贝叶斯可信集）；
   2. **中文单行高斯模糊两阶段解码器**（`cjk_blur.py`，整行精确重模糊 + 线性叠加全字表同分复核）；
-  3. **四阶段编排与防退化融合**（`Detect → Decode → Verify → Calibrate`）：`best_text`（No-Regression）+ `phys_only_text`（零 LM 纯物理）+ `honest_text`（`□` 诚实标定）；
-  4. **六象限反自测基准**（`unmosaic bench`）。
+  3. **零依赖 Rust 原生内核与词级 Trie**：`native/unmosaic_core` 编译为 `bin/unmosaic_core.dll`，统一承载 `box_mean`/模糊/随机扰动变宽晶格 DP，并内置 5000 词英文 Trie Beam 搜索与 Zipfian rescorer；
+  4. **四阶段编排与防退化融合**（`Detect → Decode → Verify → Calibrate`）：`best_text`（No-Regression）+ `phys_only_text`（零 LM 纯物理）+ `honest_text`（`□` 诚实标定）；
+  5. **六象限反自测基准**（`unmosaic bench`）。
+
+## 安装与构建
+
+```powershell
+# 拉取可选上游引擎、安装 Python 依赖并构建 bin/unpixel*.exe
+powershell -ExecutionPolicy Bypass -File .\setup.ps1
+
+# 编译零依赖 Rust 原生核心（bin/unmosaic_core.dll）
+python scripts/build_native.py
+```
 
 ## 快速开始
 
 ```powershell
 # 一键检查环境与上游引擎
-D:\unmosaic\.venv\Scripts\unmosaic.exe check
+unmosaic check
 
 # 自动探测区域与退化模式
-D:\unmosaic\.venv\Scripts\unmosaic.exe detect "截图.png" --format json
+unmosaic detect "截图.png" --format json
 
 # 统一解码（支持确定性马赛克 / 高斯模糊 / 随机扰动 / 多帧）
-D:\unmosaic\.venv\Scripts\unmosaic.exe solve "截图.png" --lang auto --mode auto --format json
-D:\unmosaic\.venv\Scripts\unmosaic.exe solve "hex气泡.png" --charset 0123456789abcdef --format json
-D:\unmosaic\.venv\Scripts\unmosaic.exe solve "hex气泡.png" --charset 0123456789abcdef --subseq 01f4 --not-substr 01f4 --format text
-D:\unmosaic\.venv\Scripts\unmosaic.exe solve frame1.png --frame frame2.png --frame frame3.png --mode stochastic_point --lang zh
+unmosaic solve "截图.png" --lang auto --mode auto --format json
+unmosaic solve "hex气泡.png" --charset 0123456789abcdef --format json
+unmosaic solve "hex气泡.png" --charset 0123456789abcdef --subseq 01f4 --not-substr 01f4 --format text
+unmosaic solve frame1.png --frame frame2.png --frame frame3.png --mode stochastic_point --lang zh
 
 # 物理重打码核对竞争读法并导出红框差异图
-D:\unmosaic\.venv\Scripts\unmosaic.exe verify "模糊图.png" --compare "明天去公园" --compare "昨天去医院" --mode blur --diff diff.png
+unmosaic verify "模糊图.png" --compare "明天去公园" --compare "昨天去医院" --mode blur --diff diff.png
 
 # 运行六象限基准对比（对比三家独立引擎 vs 统一算子）
-D:\unmosaic\.venv\Scripts\unmosaic.exe bench --out D:\unmosaic\bench_out\latest.json
+unmosaic bench --out bench_out/latest.json
 ```
 
 ## 直接复用上游交互工具（不重复造轮子）
 
-- **Go MCP Server**：`D:\unmosaic\bin\unpixel-mcp.exe`
-- **中文离线网页实验台**：`D:\unmosaic\engines\wechat-mosaic\docs\index.html`、`D:\unmosaic\engines\mosaic-lens\` Releases HTML
+- **Go MCP Server**：`bin/unpixel-mcp.exe`
+- **中文离线网页实验台**：`engines/wechat-mosaic/docs/index.html`、`engines/mosaic-lens/` Releases HTML
 
 ## 许可与边界说明
 
-由于三家上游协议分别为 GPL-3.0、`MIT` 和未声明 LICENSE，本工作区严格保持三家在 `engines\` 下原样隔离，**仅限个人本机离线研究使用，请勿合并对外分发**。仅分析自己有权处理的图片；对于零互信息遮挡（纯色覆盖、独立纯噪声覆盖）和厚涂油画笔，任何算法均无法无中生有。
+- 本仓库原创代码（`unmosaic/`、`native/unmosaic_core/`、`scripts/`、`tests/`）采用 **MIT-NC（MIT Non-Commercial License）** 协议发布，详见 [`LICENSE`](./LICENSE)，仅限非商业个人学习与学术研究使用，未经授权禁止商业用途。
+- 可选上游引擎（`engines/unpixel` GPL-3.0、`engines/mosaic-lens` MIT、`engines/wechat-mosaic` 未声明 LICENSE）及本地字体（`fonts/`）均在 `.gitignore` 中排除、**不包含在本仓库分发内容内**；如需通过 `setup.ps1` 拉取并在本机联动使用，请自行遵守各上游项目许可条款。
+- 仅分析自己有权处理的图片；对于零互信息遮挡（纯色覆盖、独立纯噪声覆盖）和厚涂油画笔，任何算法均无法无中生有。
