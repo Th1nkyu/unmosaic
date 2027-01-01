@@ -185,6 +185,7 @@ def solve(
     lm_model: str | None = None,
     phys_gate: float | None = None,
     backend: str = "freetype",
+    cjk_onnx: Path | None = None,
 ) -> UnmosaicReport:
     """Run the unified in-process Rust-backed de-redaction pipeline (zero upstream subprocesses)."""
     if not image_paths:
@@ -265,12 +266,14 @@ def solve(
             rgb_crops, sp_z, font_paths=z_fonts, size=size, lm_weight=z_lm,
             margin=margin, calibration=cal_z, allow_mixed=allow_mixed,
             likelihood_model=init_m, rescorer=rescorer, phys_gate=phys_gate,
+            cjk_onnx=cjk_onnx,
         )
         if not en_lock and mode == "auto" and sp_z.kind in ("point_sample", "mean_srgb", "mean_linear") and init_m == MODEL_EXACT and (z_reg.metrics.rmse / 255.0) > 0.015:
             z_psf, psf_m = solve_cjk_or_mixed_lattice(
                 rgb_crops, sp_z, font_paths=[Path(z_meta["font_path"])], size=size, lm_weight=z_lm,
                 margin=margin, allow_mixed=allow_mixed, likelihood_model=MODEL_CONTINUOUS_PSF,
                 rescorer=rescorer, phys_gate=phys_gate, native_grid=z_meta.get("native_grid"),
+                cjk_onnx=cjk_onnx,
             )
             ex = psf_m.get("excess_nll_per_active")
             if ex is not None and ex > 2.2:
@@ -278,7 +281,7 @@ def solve(
                     rgb_crops, sp_z, font_paths=[Path(z_meta["font_path"])], size=size, pert_r=1,
                     lm_weight=z_lm, margin=margin, allow_mixed=allow_mixed,
                     likelihood_model=MODEL_GMM_EXACT, rescorer=rescorer, phys_gate=phys_gate,
-                    native_grid=z_meta.get("native_grid"),
+                    native_grid=z_meta.get("native_grid"), cjk_onnx=cjk_onnx,
                 )
                 z_gmm.escalated_to_stochastic = True
                 z_gmm.notes.append("auto_escalated=cjk_jitter_r1")
@@ -388,7 +391,7 @@ def solve(
             fonts = [resolve_font("zh", explicit=font)] if font else None
             reg, _ = solve_cjk_or_mixed_lattice(rgb_crops, spec, font_paths=fonts, size=size, count=count,
                                                 lm_weight=use_lm_w, margin=margin, rescorer=rescorer,
-                                                phys_gate=phys_gate)
+                                                phys_gate=phys_gate, cjk_onnx=cjk_onnx)
             reg.region_id, reg.box = rid, box
             results_by_orig[oi] = reg
             continue

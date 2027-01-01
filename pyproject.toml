@@ -19,6 +19,9 @@ dependencies = [
 dev = [
     "pytest>=8.0",
 ]
+onnx = [
+    "onnxruntime>=1.17",
+]
 
 [project.scripts]
 unmosaic = "unmosaic.cli:main"

@@ -110,6 +110,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--min-gap", type=float, default=0.5)
     ps.add_argument("--lm-weight", type=float, default=None)
     ps.add_argument("--phys-gate", type=float, default=None)
+    ps.add_argument("--cjk-onnx", type=Path, default=None, help="Coarse CJK ONNX model used to screen the S1 charset budget.")
     ps.add_argument("--scan-all", action="store_true")
     pv = sub.add_parser("verify", help="Re-render and re-degrade candidate strings.")
     _add_common_opts(pv, ("auto", "mosaic", "blur", *BLUR_KINDS, "mean_srgb", "mean_linear", "point_sample", "stochastic_point", "jittered_mean", "pixel_scatter"))
@@ -152,7 +153,7 @@ def main(argv: list[str] | None = None) -> int:
         print(rep.to_json(), end="") if args.format == "json" else _print_report_text(rep)
         return 0
     if args.command == "solve":
-        rep = solve([args.image, *args.frame], lang=args.lang, mode=args.mode, font=args.font, size=args.size, block=args.block, sigma=args.sigma, box_radius=args.box_radius, box_passes=args.box_passes, jitter=args.jitter, scatter=args.scatter, noise_std=args.noise_std, rect=_parse_rect(args.rect), count=args.count, x=args.x, baseline=args.baseline, advance=args.advance, alphabet=args.alphabet, extra_chars=args.extra, prefix=args.prefix, suffix=args.suffix, charset=args.charset, subseq=args.subseq, not_substr=args.not_substr, rectify=args.rectify, compare=args.compare or None, margin=args.margin, min_gap=args.min_gap, diff_out=args.diff, scan_all=args.scan_all, lm_weight=args.lm_weight, lm_url=args.lm_url, lm_model=args.lm_model, phys_gate=args.phys_gate, backend=args.backend)
+        rep = solve([args.image, *args.frame], lang=args.lang, mode=args.mode, font=args.font, size=args.size, block=args.block, sigma=args.sigma, box_radius=args.box_radius, box_passes=args.box_passes, jitter=args.jitter, scatter=args.scatter, noise_std=args.noise_std, rect=_parse_rect(args.rect), count=args.count, x=args.x, baseline=args.baseline, advance=args.advance, alphabet=args.alphabet, extra_chars=args.extra, prefix=args.prefix, suffix=args.suffix, charset=args.charset, subseq=args.subseq, not_substr=args.not_substr, rectify=args.rectify, compare=args.compare or None, margin=args.margin, min_gap=args.min_gap, diff_out=args.diff, scan_all=args.scan_all, lm_weight=args.lm_weight, lm_url=args.lm_url, lm_model=args.lm_model, phys_gate=args.phys_gate, backend=args.backend, cjk_onnx=args.cjk_onnx)
         print(rep.to_json(), end="") if args.format == "json" else _print_report_text(rep)
         return 0
     if args.command == "bench":

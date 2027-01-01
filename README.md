@@ -83,6 +83,21 @@ unmosaic verify "均值.png" --mode box_blur --box-radius 2 --box-passes 3 --fon
 | [`docs/invariants.md`](./docs/invariants.md) | `I1`–`I12` 隐式不变量、证明提纲、反例修复与校准约束 |
 | `tests/` | 回归测试（含独立穷举 oracle、属性测试、扰动与双语回归） |
 
+### 中文粗筛模型（可选）
+
+`--cjk-onnx` 指向一个单字 32×32 粗分类 ONNX 模型，用于在 S1 阶段替换部分高频字预算。默认关闭，不传该参数时行为与之前一致。推理只在本机 CPU 上进行，不发起外部请求。运行期只额外需要 onnxruntime，可用 `pip install ".[onnx]"` 安装。模型自带有序字符表元数据，推理字体只需覆盖当前筛选出的字集。
+
+```powershell
+$model = "D:/unmosaic-lab/v6/run/cjk.onnx"   # 训练默认输出，或换成自己的权重路径
+unmosaic solve "行.png" --lang zh --mode mean_srgb --block 2 --size 24 --cjk-onnx $model --format json
+```
+
+Python API 使用同一参数名，`unmosaic.pipeline.solve([Path("行.png")], ..., cjk_onnx=Path("D:/unmosaic-lab/v6/run/cjk.onnx"))` 即可传入。
+
+生效范围限于单帧中文的 `mean_srgb`、`mean_linear`、`point_sample` 与 `stochastic_point`。已知字数时的 `stochastic_point` 会走另一条解码路径，示例因此不传 `--count`。每个字位覆盖的块数不超过 4 时整行跳过，4 到 8 块之间模型可替换的比例线性上升，超过 8 块后保持一半。高频字头始终保留，最终候选仍经过全量精排。诊断写入 `raw_engine_meta.cjk_onnx`，`status`、`reason`、`blocks`、`share`、`recommended` 可用于核对是否真正生效。另外，显式开启且模型可用时，单帧 `stochastic_point` 的中文 lattice 在估计字数与精排字数一致时，原本未被标不确定且模型可识别、却不在该位置非空 Top-128 内的字会在 `honest_text` 标成 `□`，冲突位置见 `raw_engine_meta.cjk_onnx.conflicts`，`best_text` 与物理分数不变。
+
+模型、权重与评测图都放在仓库之外，默认根目录为 `D:/unmosaic-lab/v6`，与仓库同在 D 盘的不同目录。训练环境、字体与字符表要求、复现命令见 [`training/README.md`](./training/README.md)。
+
 ## 安装与构建
 
 需要 Python `>= 3.10` 和 Rust 工具链（`cargo`）。

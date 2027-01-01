@@ -296,12 +296,13 @@ def build_col_shortlist(
                        if pert_r > 0 else ((sp_y[:, :, xi] - o_col[None, :]) ** 2).sum(axis=1))
                 best_err = np.minimum(best_err, err)
         picks: list[int] = []
+        # Equal costs keep charset order so ties resolve the same way on every NumPy build.
         if kc > 0:
             ce = best_err[cjk_idx]
-            picks.extend(int(v) for v in cjk_idx[np.argpartition(ce, min(kc - 1, ce.size - 1))[:kc]])
+            picks.extend(int(v) for v in cjk_idx[np.argsort(ce, kind="stable")[:kc]])
         if ka > 0:
             ae = best_err[asc_idx]
-            picks.extend(int(v) for v in asc_idx[np.argpartition(ae, min(ka - 1, ae.size - 1))[:ka]])
+            picks.extend(int(v) for v in asc_idx[np.argsort(ae, kind="stable")[:ka]])
         if picks:
             out[k, : len(picks)] = np.asarray(picks, dtype=np.int32)
     return out
@@ -2244,6 +2245,7 @@ def solve_cjk_or_mixed_lattice(
     calibration: dict[str, Any] | None = None, allow_mixed: bool = False,
     likelihood_model: str | int | None = None, rescorer: SentenceRescorer | None = None,
     phys_gate: float | None = None, native_grid: NativeGrid | None = None,
+    cjk_onnx: Path | str | None = None,
 ) -> tuple[RegionResult, dict[str, Any]]:
     """Unified CJK slot / mixed CJK+ASCII+punct lattice decoder backed by Rust cjk_slot_batch."""
     if not targets:
@@ -2334,7 +2336,26 @@ def solve_cjk_or_mixed_lattice(
         return (max(1, int(round(float(spec.block_y) if abs(step_n - bx) <= 1e-4 else step_n))), max(1, int(round(step_n))))
 
     cand_fonts = [Path(calibration["font_path"])] if calibration is not None else ([fp for fp in _cjk_point_fonts(font_paths) if float(render_sprite_bank(fp, 24.0, "中", no_hint=False)[0].max()) > 0.1] or _cjk_point_fonts(None)[:1])
-    s1_chars = charset[: min(500 if model == MODEL_EXACT else 250, len(charset))]
+    s1_budget = min(500 if model == MODEL_EXACT else 250, len(charset))
+    s1_chars = charset[:s1_budget]
+    onnx_info: dict[str, Any] | None = None
+    onnx_evidence: dict[str, Any] = {}
+    if cjk_onnx is not None:
+        if len(targets) != 1 or spec.kind not in ("mean_srgb", "mean_linear", "point_sample", "stochastic_point"):
+            onnx_info = {"status": "skipped", "reason": "unsupported_input"}
+        else:
+            from unmosaic.cjk_topk import screen_charset
+            screened, onnx_info = screen_charset(cjk_onnx, norm_targets[0], charset=charset, budget=s1_budget,
+                                                size=size, count=count, spec=spec, evidence=onnx_evidence)
+            if screened is not None and onnx_info.get("status") == "ok":
+                s1_chars = screened
+    # A single explicit font at a known size on one grid must reach the same
+    # full-scope sprite bank in S2. Render it once here so the S1 subset is a
+    # plain index instead of a second render of overlapping characters.
+    reuse_full_bank = (len(cand_fonts) == 1 and len(cand_grids) == 1
+                       and (size is not None or calibration is not None)
+                       and s1_chars != charset[:s1_budget])
+    s1_cmap = {ch: i for i, ch in enumerate(charset)} if reuse_full_bank else {}
     s1_ranked: list[tuple[float, Path, int, float, NativeGrid, int, int, int]] = []
     s1_top3: list[float] = []
     for g_cur in cand_grids:
@@ -2365,7 +2386,14 @@ def solve_cjk_or_mixed_lattice(
             rp_s1 = calibration.get("render_params", RenderParams()) if (calibration and calibration.get("render_params")) else RenderParams()
             bk_s1 = str(calibration.get("backend", "freetype")) if calibration else "freetype"
             for sz in cand_sizes:
-                sp_s, adv_s, g2_s, hg_s, wg_s, by_s, xp_s = render_sprite_bank(fp, float(sz), s1_chars, no_hint=nh_s1, backend=bk_s1, params=rp_s1, box_mean=bm_s1, compute_grad2=use_grad2)
+                if reuse_full_bank:
+                    full = render_sprite_bank(fp, float(sz), charset, no_hint=nh_s1, backend=bk_s1, params=rp_s1, box_mean=bm_s1, compute_grad2=use_grad2)
+                    ids = np.array([s1_cmap[ch] for ch in s1_chars], dtype=np.int64)
+                    sp_s, adv_s = full[0][ids], full[1][ids]
+                    g2_s = None if full[2] is None else full[2][ids]
+                    hg_s, wg_s, by_s, xp_s = full[3], full[4], full[5], full[6]
+                else:
+                    sp_s, adv_s, g2_s, hg_s, wg_s, by_s, xp_s = render_sprite_bank(fp, float(sz), s1_chars, no_hint=nh_s1, backend=bk_s1, params=rp_s1, box_mean=bm_s1, compute_grad2=use_grad2)
                 adv = float(point_spacing or np.median(adv_s[: min(50, len(adv_s))]))
                 c_est = max(1, int(round(active_span / max(1.0, adv))))
                 n_list = [int(count)] if count is not None else sorted({max(1, c_est - 1), c_est, c_est + 1})
@@ -2533,6 +2561,11 @@ def solve_cjk_or_mixed_lattice(
     ]
     if win_bm is not None:
         notes.append(f"box_mean={win_bm[1]}x{win_bm[0]}")
+    if onnx_info is not None:
+        onnx_note = f"cjk_onnx={onnx_info.get('status')} s1={len(s1_chars)}/{len(charset)}"
+        if onnx_info.get("reason"):
+            onnx_note += f" reason={onnx_info['reason']}"
+        notes.append(onnx_note)
     if sparse_point:
         notes.append(f"point_advance={win_adv:g}")
         if layouts:
@@ -2636,13 +2669,55 @@ def solve_cjk_or_mixed_lattice(
         meta["advance"] = win_adv
     if proposal is not None and not used_mixed:
         meta.update(mean_fit=proposal.fit, font_candidates=search.alternatives())
+    if (onnx_info is not None and onnx_info.get("status") == "ok" and not used_mixed
+            and len(targets) == 1 and spec.kind == "stochastic_point"):
+        conflicts = _cjk_onnx_conflicts(best_text, positions, onnx_evidence)
+        if conflicts is None:
+            onnx_info["conflict_calibration"] = "skipped:evidence_shape"
+        else:
+            onnx_info["conflicts"] = conflicts
+            if conflicts:
+                honest_text = "".join(pos.display_char for pos in positions)
+                notes.append(f"cjk_onnx_conflicts={len(conflicts)}")
+    raw_meta: dict[str, Any] = {}
+    if "font_candidates" in meta:
+        raw_meta["font_candidates"] = meta["font_candidates"]
+    if onnx_info is not None:
+        raw_meta["cjk_onnx"] = onnx_info
     return (
         RegionResult(region_id=1, box=RegionBox(x=0, y=0, w=w, h=h), spec=spec, engine=engine,
                      best_text=best_text, phys_only_text=phys_only_text, honest_text=honest_text,
                      metrics=metrics, positions=positions, candidates=cands, variants=get_variants(best_text), notes=notes,
-                     raw_engine_meta={"font_candidates": meta["font_candidates"]} if "font_candidates" in meta else {}),
+                     raw_engine_meta=raw_meta),
         meta,
     )
+
+
+def _cjk_onnx_conflicts(best_text: str, positions: list[Any], evidence: dict[str, Any]) -> list[dict[str, Any]] | None:
+    """Mark slots whose decided glyph is absent from the coarse model's Top-K.
+
+    Only used for single-frame stochastic point lines. A position already
+    flagged uncertain, a blank model slot, or a glyph outside the model
+    alphabet carries no evidence, so those are left untouched. ``best_text``,
+    physical costs, credible sets and ordering are never modified here.
+    """
+    slots = evidence.get("slots")
+    model_cs = evidence.get("charset")
+    if not isinstance(slots, list) or not isinstance(model_cs, str) or not model_cs:
+        return None
+    if len(slots) != len(positions) or len(best_text) != len(positions):
+        return None
+    alphabet = set(model_cs)
+    conflicts: list[dict[str, Any]] = []
+    for index, pos in enumerate(positions):
+        if pos.is_uncertain:
+            continue
+        top, char = slots[index], best_text[index]
+        if not isinstance(top, str) or not top or char not in alphabet or char in top:
+            continue
+        pos.is_uncertain, pos.display_char = True, "□"
+        conflicts.append({"index": index, "top5": top[:5]})
+    return conflicts
 
 
 def rerank_and_join_lines(

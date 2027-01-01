@@ -1,0 +1,11 @@
+# Training environment for the CJK glyph coarse classifier.
+# The CUDA build of torch comes from the local wheel cache or PyTorch's cu126 index:
+#   uv pip install --index-url https://download.pytorch.org/whl/cu126 torch
+torch>=2.4
+numpy>=1.24
+pillow>=10.3
+freetype-py>=2.5
+fonttools>=4.40
+onnx>=1.15
+onnxruntime>=1.17
+pytest>=8.0
