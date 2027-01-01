@@ -95,21 +95,47 @@ def estimate_neutral_ink_rgb(rgb_samples: np.ndarray, *, dark_on_light: bool | N
     return bg_rgb, best_ch, fg_est, bool(dark_on_light)
 
 
+def _sample_indices(centers: np.ndarray, step: float, fraction: float, kind: str) -> np.ndarray:
+    """Map grid centers to source pixels in both absolute and relative coordinates."""
+    if kind in ("mean_srgb", "mean_linear", "jittered_mean"):
+        return np.floor(centers + 1e-6).astype(np.int32)
+    if kind in ("point_sample", "stochastic_point"):
+        if abs(step - round(step)) < 1e-6:
+            # Rounding successive half-integers would alternate b-1/b+1 strides.
+            left = np.floor(centers - step / 2 + 1e-6)
+            return (left + math.floor(round(step) * fraction)).astype(np.int32)
+        # A floating pitch can come from a rescaled screenshot. Keep its
+        # continuous phase until the final nearest-pixel lookup.
+        centers = centers + (fraction - 0.5) * step
+    return np.rint(centers).astype(np.int32)
+
+
 def _sample_active_alpha_at_centers(arrs: list[np.ndarray], spec: DegradationSpec, xs_c: np.ndarray, ys_c: np.ndarray) -> tuple[list[np.ndarray], int, int, int, int]:
     a0 = np.asarray(arrs[0], dtype=np.float32)
     h, w = a0.shape[:2]
     is_rgb = a0.ndim == 3 and a0.shape[2] >= 3
     if xs_c.size == 0 or ys_c.size == 0:
         return [np.zeros((1, 1), dtype=np.float32) for _ in arrs], 0, 1, 0, 1
-    half = 0 if spec.kind == "pixel_scatter" else (1 if min(float(spec.block_x), float(spec.block_y)) < 9.0 else 2)
+    step = min(float(spec.block_x), float(spec.block_y))
+    half = 0 if spec.kind == "pixel_scatter" or step < 3 else (1 if step < 9 else 2)
+
+    def patch_centers(axis: np.ndarray, pitch: float) -> np.ndarray:
+        # Keep a 3x3 median window inside an odd-sized block. For rescaled
+        # point samples, read the nearest observed pixel at the fitted center.
+        if spec.kind in ("point_sample", "stochastic_point") and abs(pitch - round(pitch)) >= 1e-6:
+            return np.rint(axis).astype(np.int32)
+        return np.floor(axis + 1e-6).astype(np.int32)
+
+    sample_x = patch_centers(xs_c, spec.block_x)
+    sample_y = patch_centers(ys_c, spec.block_y)
     sampled = []
     for raw_a in arrs:
         arr = np.asarray(raw_a, dtype=np.float32)
         out = np.zeros((ys_c.size, xs_c.size, 3) if is_rgb else (ys_c.size, xs_c.size), dtype=np.float32)
-        for ri, yc in enumerate(ys_c):
-            y0, y1 = max(0, int(round(float(yc))) - half), min(h, int(round(float(yc))) + half + 1)
-            for ki, xc in enumerate(xs_c):
-                x0, x1 = max(0, int(round(float(xc))) - half), min(w, int(round(float(xc))) + half + 1)
+        for ri, cy in enumerate(sample_y):
+            y0, y1 = max(0, cy - half), min(h, cy + half + 1)
+            for ki, cx in enumerate(sample_x):
+                x0, x1 = max(0, cx - half), min(w, cx + half + 1)
                 patch = arr[y0:y1, x0:x1, :3] if is_rgb else arr[y0:y1, x0:x1]
                 out[ri, ki] = np.median(patch, axis=(0, 1)) if is_rgb else float(np.median(patch))
         sampled.append(out)
@@ -178,9 +204,8 @@ def extract_active_alpha_grids(targets: list[np.ndarray], spec: DegradationSpec)
         alphas, xs_crop = [np.pad(a, ((0, 0), (1, 0)), mode="constant") for a in alphas], np.concatenate([[xs_crop[0] - bx], xs_crop])
     if any(float(a[0, :].max()) > thr for a in alphas if a.size):
         alphas, ys_crop = [np.pad(a, ((1, 0), (0, 0)), mode="constant") for a in alphas], np.concatenate([[ys_crop[0] - by], ys_crop])
-    is_mean_grid = spec.kind in ("mean_srgb", "mean_linear", "jittered_mean")
-    xs_i = (np.floor(xs_crop + 1e-6) if is_mean_grid else np.round(xs_crop)).astype(np.int32)
-    ys_i = (np.floor(ys_crop + 1e-6) if is_mean_grid else np.round(ys_crop)).astype(np.int32)
+    xs_i = _sample_indices(xs_crop, bx, spec.sample_dx, spec.kind)
+    ys_i = _sample_indices(ys_crop, by, spec.sample_dy, spec.kind)
     return alphas, xs_i - int(xs_i[min(1, xs_crop.size - 1)]), ys_i - int(ys_i[min(1, ys_crop.size - 1)]), xs_crop, ys_crop
 
 
@@ -243,7 +268,9 @@ def fit_native_grid(targets: list[np.ndarray], spec: DegradationSpec, *, max_can
     bx, by, ox, oy = float(spec.block_x), float(spec.block_y), float(spec.offset_x) % float(spec.block_x), float(spec.offset_y) % float(spec.block_y)
     is_m = spec.kind in ("mean_srgb", "mean_linear", "jittered_mean")
     b_round = max(1, int(round(bx)))
-    baseline = NativeGrid(alphas, xr, yr, (np.floor(xc + 1e-6) if is_m else np.round(xc)).astype(np.int32), (np.floor(yc + 1e-6) if is_m else np.round(yc)).astype(np.int32), 1.0, 1.0, b_round, b_round, False, 999.0, f"obs({bx:.2f}x{by:.2f})")
+    baseline = NativeGrid(alphas, xr, yr, _sample_indices(xc, bx, spec.sample_dx, spec.kind),
+                          _sample_indices(yc, by, spec.sample_dy, spec.kind),
+                          1.0, 1.0, b_round, b_round, False, 999.0, f"obs({bx:.2f}x{by:.2f})")
     if spec.kind == "pixel_scatter" or h < 6 or w < 6:
         return [baseline]
     ex, kx = _align_peaks(measure_peak_centroids(_axis_profile(targets, 1)), bx, ox)

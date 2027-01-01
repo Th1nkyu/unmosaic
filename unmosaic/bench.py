@@ -27,6 +27,63 @@ def _char_acc(pred: str, truth: str) -> float:
     return sum(1 for i in range(min(len(pred), len(truth))) if pred[i] == truth[i]) / len(truth)
 
 
+def _edit_distance(pred: str, truth: str) -> int:
+    row = list(range(len(truth) + 1))
+    for i, ch in enumerate(pred, 1):
+        prev, row = row, [i]
+        for j, ref in enumerate(truth, 1):
+            row.append(min(prev[j] + 1, row[-1] + 1, prev[j - 1] + (ch != ref)))
+    return row[-1]
+
+
+def run_perturbation_benchmark(quick: bool = False, out_path: Path | None = None) -> dict[str, Any]:
+    """Reproducible English lattice benchmark with unknown font and size."""
+    from unmosaic.lattice import solve_proportional_lattice
+
+    cs = "abcdefghijklmnopqrstuvwxyz0123456789 "
+    fonts = [resolve_font("en", family_hint=f) for f in ("arial", "segoe ui", "segoe ui variable")]
+    lines = [("the quick brown fox", 15, 8), ("this is a test example", 16, 9), ("hello world", 17, 8)]
+    conditions = [
+        # name, foreground, horizontal and vertical shift, noise per block
+        ("clean", 0, 0.0, 0.0, 0.0), ("gray", 15, 0.0, 0.0, 0.0),
+        ("subpixel", 0, -0.32, 0.37, 0.0), ("combined", 18, 0.35, -0.28, 0.8),
+    ]
+    rng = np.random.default_rng(728)
+    cases = []
+    for (truth, size, block), fp in zip(lines[:1] if quick else lines, fonts):
+        spec = DegradationSpec(kind="mean_srgb", block_x=block, block_y=block)
+        for name, ink, dx, dy, noise in conditions:
+            clean = render_line(truth, fp, size, 32 * block, 6 * block, x=16, baseline=26, fg=ink)
+            for axis, delta in enumerate((dy, dx)):
+                clean = (1 - abs(delta)) * clean + abs(delta) * np.roll(clean, int(np.sign(delta)), axis=axis)
+            cells = apply_forward(clean, spec)[::block, ::block]
+            cells = np.rint(cells + rng.normal(0, noise, cells.shape)).clip(0, 255)
+            obs = cells.repeat(block, axis=0).repeat(block, axis=1)
+            start = time.perf_counter()
+            reg, cal = solve_proportional_lattice([obs], spec, charset=cs, font_paths=fonts, lang="auto", lm_weight=0.2)
+            elapsed = time.perf_counter() - start
+            pred = reg.best_text.strip()
+            cases.append(dict(condition=name, truth=truth, predicted=pred, honest=reg.honest_text,
+                              font=fp.name, size=size, block=block, ink=ink, dx=dx, dy=dy, noise=noise,
+                              selected_font=Path(cal["font_path"]).name, selected_size=cal["size"],
+                              edits=_edit_distance(pred, truth), rmse=reg.metrics.rmse,
+                              seconds=round(elapsed, 3), notes=reg.notes))
+
+    summary = {}
+    for name in [c[0] for c in conditions] + ["all"]:
+        group = [c for c in cases if name == "all" or c["condition"] == name]
+        hits = sum(c["edits"] == 0 for c in group)
+        cer = sum(c["edits"] for c in group) / sum(len(c["truth"]) for c in group)
+        seconds = sum(c["seconds"] for c in group)
+        summary[name] = dict(hits=hits, count=len(group), char_error_rate=round(cer, 5), seconds=round(seconds, 3))
+        print(f"{name:<12} {hits}/{len(group)} exact   CER {cer:6.2%}   {seconds:.2f}s")
+    result = dict(seed=728, quick=quick, summary=summary, cases=cases)
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    return result
+
+
 def _save_gray(arr: np.ndarray, path: Path, jpeg_quality: int | None = None) -> Path:
     im = Image.fromarray(np.clip(arr, 0.0, 255.0).astype(np.uint8))
     if jpeg_quality is not None:

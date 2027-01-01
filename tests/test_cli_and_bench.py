@@ -32,6 +32,22 @@ def test_cli_detect_json():
     assert "regions" in data and len(data["regions"]) >= 1
 
 
+def test_perturbations_bench_reports_each_condition(tmp_path: Path):
+    out = tmp_path / "perturbations.json"
+    proc = _run_cli("bench", "--perturbations", "--quick", "--out", str(out))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    report = json.loads(out.read_text(encoding="utf-8"))
+    cases = report["cases"]
+    assert {c["condition"] for c in cases} == {"clean", "gray", "subpixel", "combined"}
+    assert report["summary"]["all"]["count"] == len(cases) == 4
+    assert report["summary"]["clean"]["hits"] == 1
+    assert report["summary"]["combined"]["hits"] == 1
+    assert report["summary"]["all"]["hits"] == sum(c["predicted"] == c["truth"] for c in cases)
+    assert report["summary"]["all"]["char_error_rate"] == round(
+        sum(c["edits"] for c in cases) / sum(len(c["truth"]) for c in cases), 5
+    )
+
+
 def test_bench_quick_proves_6_quadrant_superset_and_stochastic_breakthrough(tmp_path: Path):
     out_json = tmp_path / "bench.json"
     summary = run_benchmark(quick=True, out_path=out_json)

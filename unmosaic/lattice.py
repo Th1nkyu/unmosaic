@@ -5,16 +5,17 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, NamedTuple
 
 import numpy as np
 
 from unmosaic.grid import NativeGrid, extract_active_alpha_grids, fit_native_grid
 from unmosaic.kernel import build_block_distributions, default_psf_sigmas, score_marginal_log_likelihood, to_luma
 from unmosaic.lm import LanguageModel, build_en_word_trie, en_word_nll
+from unmosaic.mean_fit import MeanFit, fit_mean_line
 from unmosaic.native import (
     INF_COST, MODEL_CONTINUOUS_PSF, MODEL_EXACT, MODEL_GMM_EXACT,
-    cjk_slot_batch, dp_batch_score, dp_trie_batch_score, dp_trie_variable_width, dp_variable_width, has_native_core,
+    cjk_slot_batch, dp_batch_score, dp_trie_batch_score, dp_trie_variable_width, dp_variable_width, has_native_core, prep_sprites,
 )
 from unmosaic.paths import FONTS_DIR, LOCAL_FONTS_DIR, WECHAT_MOSAIC_DIR, _resolve_path, list_proportional_fonts, resolve_font
 from unmosaic.raster import RenderParams, directwrite_family_exact, get_alphabet, get_variants, render_sprite_bank
@@ -493,9 +494,16 @@ def _cand_sizes_for_bo(
         h_ink = max(bx * (1.2 if act_rows <= 2 else 2.0), (act_rows - 0.25) * by)
         if is_diluted:
             lo_sz = max(10, int(round(h_ink * 0.60)))
-            hi_sz = max(lo_sz + 2, int(round(h_ink * 1.38)))
-            base_sizes = (tuple(list(range(lo_sz, min(hi_sz, 20) + 1)) + list(range(22, hi_sz + 1, 2))) if lo_sz <= 18
-                          else tuple(sorted({max(10.0, float(int(round(h_ink * m)))) for m in (0.75, 0.85, 0.95, 1.05, 1.18, 1.30)})))
+            # A lowercase line can fill both active rows. Using a reduced
+            # ink height for the upper bound then excludes the real size.
+            if lo_sz > 18:
+                base_sizes = tuple(sorted({max(10.0, float(round(h_ink * m))) for m in (0.75, 0.85, 0.95, 1.05, 1.18, 1.30)}))
+            elif act_rows == 2:
+                upper = max(lo_sz + 2, round(max(h_ink, act_rows * by) * 1.38))
+                base_sizes = tuple(range(lo_sz, upper + 1))
+            else:
+                hi_sz = max(lo_sz + 2, round(h_ink * 1.38))
+                base_sizes = (*range(lo_sz, min(hi_sz, 20) + 1), *range(22, hi_sz + 1, 2))
         elif h_ink <= 18.0:
             lo_sz, hi_sz = max(10, round(h_ink * 0.75)), max(12, round(h_ink * 1.48))
             base_sizes = tuple(float(s) for s in range(lo_sz, hi_sz + 1) if s <= 20 or s % 2 == 0)
@@ -631,6 +639,7 @@ def _audit_variable_width_positions(
     *, model: int, pert_r: int, sigma_obs: float, sigma_pos: float,
     subseq: str = "", not_substr: str = "", full_prefix: str = "", full_suffix: str = "",
     fit_alpha_rmse: float = 0.0, excess_nll: float | None = None, additive: bool = False,
+    posterior_sigma: float | None = None,
 ) -> tuple[list[PositionInfo], str]:
     """Fixed-context width-compatible single-position posterior audit to catch K-best prefix collapse."""
     if not best_text:
@@ -643,6 +652,8 @@ def _audit_variable_width_positions(
     var0 = max(1e-6, float(sigma_obs) ** 2)
     sp2, sig2 = float(sigma_pos) ** 2, max(1e-6, 2.0 * var0)
     temp_slot = _slot_temp(model, sigma_obs, fit_alpha_rmse, excess_nll)
+    if model == MODEL_EXACT and posterior_sigma is not None:
+        temp_slot = 2.0 * posterior_sigma ** 2
     n_c = len(charset)
     pred_raw = np.zeros((n_rows, n_cols), dtype=np.float32) if additive else None
     g2_raw = np.zeros((n_rows, n_cols), dtype=np.float32) if (additive and model == MODEL_CONTINUOUS_PSF and grad2 is not None) else None
@@ -739,6 +750,140 @@ def _audit_variable_width_positions(
     return out, "".join(honest)
 
 
+_SpriteBank = tuple[np.ndarray, np.ndarray, np.ndarray | None, int, int, int, int]
+_Paths = list[tuple[float, float, list[int], int]]
+_MEAN_SEARCH_SIGMA = 0.008
+_MEAN_ACCEPT_RATIO = 0.85
+
+
+class _MeanCandidate(NamedTuple):
+    config: dict[str, Any]
+    bank: _SpriteBank
+    fit: MeanFit
+    sx: int
+    br: int
+    sse: float
+
+
+def _refine_mean_trie(
+    configs: list[dict[str, Any]], get_sprites: Callable[..., _SpriteBank], obs: np.ndarray, trie: dict[str, Any],
+    charset: str, initial_sse: float, initial_paths: _Paths, prefix: list[int], suffix: list[int], max_len: int,
+    top_k: int, model: int, sigma_obs: float, sigma_pos: float, lm_weight: float, spec: DegradationSpec,
+    rescreen: Callable[[MeanFit], list[dict[str, Any]]],
+) -> tuple[dict[str, Any], _SpriteBank, _Paths, float, float] | None:
+    """Propose whole-line transforms, then verify the winning one with a fresh beam."""
+    scale = 2.0 * _MEAN_SEARCH_SIGMA ** 2 * lm_weight
+    cutoff = _MEAN_ACCEPT_RATIO * initial_sse
+    best: _MeanCandidate | None = None
+    best_cost = INF_COST
+    limits = dict(prefix_ids=prefix, suffix_ids=suffix, max_len=max_len)
+    rp, backend = configs[0]["render_params"], configs[0]["backend"]
+
+    def candidates():
+        yield from configs[:2]
+        # If the integer-grid shortlist still fits poorly, screen the original
+        # sizes at the complementary half-pixel phase before pruning them.
+        for phase in (MeanFit(0.94, 0.5, 0.5), MeanFit(0.94)):
+            if (best.sse if best is not None else initial_sse) > obs.size * 0.0035 ** 2:
+                yield from rescreen(phase)[:3]
+
+    for index, cfg in enumerate(candidates()):
+        grid, bw = cfg["native_grid"], max(1, round(cfg["b_orig"]))
+        bank = get_sprites(Path(cfg["font_path"]), cfg["size"], cfg["no_hint"], cfg["b_orig"], rp, backend)
+        sp, adv, _, _, _, by, xp = bank
+        sx0, br0 = round(cfg["sx0"]), round(cfg["base_rel"])
+        pairs = [(x, y) for x in range(sx0 - 2, sx0 + 3) for y in range(br0 - 1, br0 + 2)]
+        xs, ys = np.asarray(pairs, dtype=np.int32).T
+        inputs = (obs, grid.xs_rel, grid.ys_rel)
+        # A translation halfway between two pixel centers is independent of
+        # direction up to an integer shift. Cover both axes with four phases.
+        seeds = (MeanFit(), MeanFit(0.94), MeanFit(0.94, 0.5, 0.5),
+                 MeanFit(0.94, 0.5, 0.0), MeanFit(0.94, 0.0, 0.5))
+        fitted = set()
+
+        def proposals_by_origin():
+            # A narrow search can lose the original spelling when the first
+            # word differs in width. Always fit the original wide beam first.
+            if index == 0:
+                yield sx0, br0, initial_paths[:5]
+            for seed in seeds:
+                trial = seed.transform(sp) if seed != MeanFit() else sp
+                scores = dp_trie_batch_score(
+                    *inputs, trial, adv, by, xp, xs, ys, trie, model=MODEL_EXACT,
+                    box_mean_w=bw, lm_scale=scale, beam_k=32,
+                )
+                idx = int(np.argmin(scores))
+                if scores[idx] >= INF_COST * 0.5:
+                    continue
+                x, y = pairs[idx]
+                paths = dp_trie_variable_width(
+                    *inputs, trial, adv, by, xp, x, y, trie, model=MODEL_EXACT,
+                    box_mean_w=bw, lm_scale=scale, beam_k=80, top_k=5, **limits,
+                )
+                yield x, y, paths
+
+        for sx, br, proposals in proposals_by_origin():
+            for _, _, ids, _ in proposals:
+                # Different search seeds often yield the same path. Fitting
+                # always starts from the original bank, so do it only once.
+                key = (sx, br, tuple(ids))
+                if key in fitted:
+                    continue
+                fitted.add(key)
+                fit, sse, robust = fit_mean_line(obs, ids, sp, adv, grid.xs_rel + xp + sx, grid.ys_rel + by - br)
+                if sse >= cutoff:
+                    continue
+                text = "".join(charset[i] for i in ids)
+                cost = robust + scale * en_word_nll(text)
+                if cost < best_cost:
+                    best_cost = cost
+                    best = _MeanCandidate(cfg, bank, fit, sx, br, sse)
+            if best is not None and best.sse <= obs.size * 0.0015 ** 2:
+                break
+        if best is not None and best.sse <= obs.size * 0.0025 ** 2:
+            break
+
+    if best is None:
+        return None
+    cfg, bank, fit, sx, br, sse = best
+    grid, bw = cfg["native_grid"], max(1, round(cfg["b_orig"]))
+    sp, adv, g2, hg, wg, by, xp = bank
+    sp = fit.transform(sp)
+    if model == MODEL_CONTINUOUS_PSF:
+        sp, g2 = prep_sprites(sp, compute_grad2=True)
+        # A clean, well aligned grid can have much less noise than the PSF
+        # screening floor. Retain any explicitly requested noise and jitter.
+        measured = math.sqrt(sse / obs.size)
+        declared = (spec.noise_std + 0.6 * spec.dither_bound) / 255.0
+        sigma_obs = min(sigma_obs, max(1 / 255, declared, 1.5 * measured))
+        if not spec.jitter_radius:
+            sigma_pos = min(sigma_pos, max(0.05, 10.0 * measured))
+    paths = dp_trie_variable_width(
+        obs, grid.xs_rel, grid.ys_rel, sp, adv, by, xp, sx, br, trie, grad2=g2,
+        model=model, sigma_obs=sigma_obs, sigma_pos=sigma_pos, box_mean_w=bw,
+        lm_scale=scale if model == MODEL_EXACT else lm_weight, beam_k=160, top_k=top_k, **limits,
+    )
+    if model == MODEL_EXACT:
+        paths = [p for p in paths if p[1] < cutoff]
+    else:
+        # PSF returns NLL. Check every path's SSE before the sentence scorer
+        # can promote an alternative to first place.
+        verified = []
+        for path in paths:
+            text = "".join(charset[i] for i in path[2])
+            _, pred = _render_full_line_alpha(text, obs[0], sp, adv, hg, wg, by, xp, charset,
+                                               sx, br, grid.xs_rel, grid.ys_rel, additive=True)
+            if float(np.sum((obs - pred) ** 2)) < cutoff:
+                verified.append(path)
+        paths = verified
+    if not paths:
+        return None
+    calibrated = dict(cfg, sx0=float(sx), base_rel=float(br), mean_fit=fit,
+                      render_params=rp, backend=backend,
+                      score=_metric_from_cost(paths[0][1], model, obs.size))
+    return calibrated, (sp, adv, g2, hg, wg, by, xp), paths, sigma_obs, sigma_pos
+
+
 def solve_proportional_lattice(
     targets: list[np.ndarray], spec: DegradationSpec, *, charset: str,
     font_paths: list[Path] | None = None, size: float | None = None, sizes: list[int] | None = None,
@@ -803,7 +948,7 @@ def solve_proportional_lattice(
 
     obs_alpha = obs_alphas[0]
     obs_stack = np.stack(obs_alphas, axis=0).astype(np.float32)
-    n_pix = max(1, int(obs_alpha.size))
+    n_pix = max(1, int(obs_stack.size))
     h_blk, obs_bits, n_active = _empirical_bit_budget(obs_alpha)
     use_grad2, native_ok = (model == MODEL_CONTINUOUS_PSF), has_native_core()
     cmap = {ch: i for i, ch in enumerate(charset)}
@@ -1033,11 +1178,11 @@ def solve_proportional_lattice(
     sx_lo_r = (c_sx - 4) if is_blur else (-(bm_w_win // 2) if use_box_mean else 0)
     sx_lim = (c_sx + 5) if is_blur else ((bm_w_win - (bm_w_win // 2) + 2) if use_box_mean else max(int(round(win_bo)) + 4, c_sx + 4))
     r_pairs = _local_rp(c_sx, c_br, win_bo)
+    pass1_best: list[tuple[float, dict[str, Any]]] = []
 
     if r_pairs:
         ref_q = 2 if (use_linear_conv or en_trie is not None) else 4
         if en_trie is not None:
-            pass1_best: list[tuple[float, dict[str, Any]]] = []
             for rc_d in (_trie_shortlist(stage2_cfgs) or [best_cfg]):
                 rp_local = _local_rp(int(round(float(rc_d["sx0"]))), int(round(float(rc_d["base_rel"]))), float(rc_d["b_orig"]))
                 if not rp_local:
@@ -1110,6 +1255,59 @@ def solve_proportional_lattice(
         if en_trie is not None else
         dp_variable_width(obs_stack, win_g.xs_rel, win_g.ys_rel, dp_sp, dp_adv, dp_by, dp_xp, dp_sx, dp_br, grad2=dp_g2, model=model, pert_r=pert_r, sigma_obs=sigma_obs, sigma_pos=sigma_pos, q=dp_q, k_keep=4, subseq_ids=subseq_ids, kmp_table=kmp_np, prefix_ids=prefix_ids, suffix_ids=suffix_ids, accept_any_subseq=accept_partial_subseq, char_unigram=uni_arr, lm_weight=in_dp_lm_w, box_mean_w=bm_w_win, beam_k=dp_beam_k, top_k=top_k, max_len=max_len_d)
     )
+
+    def _rescreen_mean(phase: MeanFit) -> list[dict[str, Any]]:
+        screened = []
+        bound = INF_COST
+        for fp, sz, nh, grid, sx_grid, br_grid in cfg_specs:
+            bo = _grid_step(grid, bx)
+            sp, adv, _, hg, wg, by_g, xp_g = _get_sprites(fp, sz, nh, bo, win_rp, win_backend)
+            trial = phase.transform(sp)
+            shifts = list(range(min(sx_grid), max(sx_grid) + 1)) if calibration is None else sx_grid
+            ep = _build_pairs(obs_alpha, grid, trial, adv, hg, wg, by_g, xp_g, sz, shifts, br_grid, 160)
+            if not ep:
+                continue
+            xs, ys = np.asarray(ep, dtype=np.int32).T
+            scores = dp_trie_batch_score(
+                obs_stack, grid.xs_rel, grid.ys_rel, trial, adv, by_g, xp_g, xs, ys, en_trie,
+                model=MODEL_EXACT, q=2, lm_scale=2.0 * _MEAN_SEARCH_SIGMA ** 2 * lm_weight,
+                box_mean_w=max(1, round(bo)), beam_k=24, best_bound=bound,
+            )
+            idx = int(np.argmin(scores))
+            cost = float(scores[idx])
+            if cost < INF_COST * 0.5:
+                bound = min(bound, cost * 1.2 + 0.002)
+                screened.append(dict(font_path=str(fp), size=int(sz) if float(sz).is_integer() else sz,
+                                     no_hint=nh, native_grid=grid, b_orig=bo, sx0=float(xs[idx]),
+                                     base_rel=float(ys[idx]), score=cost))
+        return _trie_shortlist(screened)
+
+    if (en_trie is not None and use_box_mean and raw_paths and n_active >= 8
+            and spec.kind in ("mean_srgb", "mean_linear")):
+        # Recheck nearby origins and fonts before committing to a spelling.
+        # A one-pixel width change can compensate for a small contrast error.
+        if model == MODEL_EXACT:
+            initial_sse = min(p[1] for p in raw_paths)
+        else:
+            initial_text = "".join(charset[i] for i in raw_paths[0][2])
+            _, initial_pred = _render_full_line_alpha(
+                initial_text, obs_alpha, dp_sp, dp_adv, dp_hg, dp_wg, dp_by, dp_xp,
+                charset, dp_sx, dp_br, win_g.xs_rel, win_g.ys_rel, additive=True,
+            )
+            initial_sse = float(np.sum((obs_stack - initial_pred) ** 2))
+        if obs_stack.size * 0.0015 ** 2 < initial_sse < obs_stack.size * 0.035 ** 2:
+            shortlist = _trie_shortlist([cfg for _, cfg in pass1_best], first=best_cfg)
+            result = _refine_mean_trie(
+                shortlist, _get_sprites, obs_stack, en_trie, charset, initial_sse, raw_paths,
+                prefix_ids, suffix_ids, max_len_d, top_k, model, sigma_obs, sigma_pos, lm_weight, spec, _rescreen_mean,
+            )
+            if result is not None:
+                best_cfg, bank, raw_paths, sigma_obs, sigma_pos = result
+                dp_sp, dp_adv, dp_g2, dp_hg, dp_wg, dp_by, dp_xp = bank
+                win_fp, win_bo, win_g = Path(best_cfg["font_path"]), best_cfg["b_orig"], best_cfg["native_grid"]
+                win_rp, win_backend = best_cfg["render_params"], best_cfg["backend"]
+                dp_sx, dp_br = int(best_cfg["sx0"]), int(best_cfg["base_rel"])
+
     state_pools: dict[int, list[tuple[float, str]]] = {}
     pool_items: list[tuple[float, float, str]] = []
     for tot, phys, ids, ss in raw_paths:
@@ -1219,8 +1417,8 @@ def solve_proportional_lattice(
     elif model == MODEL_EXACT and use_linear_conv and pool_items:
         rescored = []
         for tot_p, _ph_p, txt_p in pool_items[:32]:
-            r_true, _ = _render_full_line_alpha(txt_p, obs_alpha, dp_sp, dp_adv, dp_hg, dp_wg, dp_by, dp_xp, charset, float(dp_sx), float(dp_br), win_g.xs_rel, win_g.ys_rel, additive=True)
-            phys_true = r_true * r_true * n_pix
+            _, pred = _render_full_line_alpha(txt_p, obs_alpha, dp_sp, dp_adv, dp_hg, dp_wg, dp_by, dp_xp, charset, float(dp_sx), float(dp_br), win_g.xs_rel, win_g.ys_rel, additive=True)
+            phys_true = float(np.sum((obs_stack - pred) ** 2, dtype=np.float64))
             rescored.append(((phys_true + trie_lm_scale * en_word_nll(txt_p)) if en_trie is not None else tot_p, phys_true, txt_p))
         rescored.sort(key=lambda t: t[0] if en_trie is not None else t[1])
         pool_items = rescored + pool_items[32:]
@@ -1238,6 +1436,11 @@ def solve_proportional_lattice(
         notes.append(f"en_word_trie={(en_trie or en_trie_cand)['n_words']}")
     if use_box_mean:
         notes.append(f"box_mean={max(1, int(round(win_bo)))}x{max(1, int(round(win_bo if abs(win_bo - bx) > 1e-4 else by)))}")
+    if "mean_fit" in best_cfg:
+        fit = best_cfg["mean_fit"]
+        notes.append(f"mean_fit=gain:{fit.gain:.5f},dx:{fit.dx:.3f},dy:{fit.dy:.3f}")
+        if model == MODEL_CONTINUOUS_PSF:
+            notes.append(f"psf_sigma=obs:{sigma_obs:.5f},pos:{sigma_pos:.3f}")
     if win_rp != RenderParams():
         notes.append(f"render_params=emb:{win_rp.embolden:.2f},gam:{win_rp.gamma:.2f},dx:{win_rp.subpixel_dx:.2f},dy:{win_rp.subpixel_dy:.2f}")
     if model == MODEL_CONTINUOUS_PSF and pool_items:
@@ -1245,11 +1448,20 @@ def solve_proportional_lattice(
         best_cfg["excess_nll_per_active"] = float(ex_per)
         notes.append(f"excess_nll={ex_per:.3f}/blk")
 
+    posterior_sigma = None
     if lm_weight > 0.0 and not isinstance(use_rescorer, NullRescorer) and pool_items:
         in_cands = [{"text": txt, "phys_cost": phys, **({"alpha_rmse": _metric_from_cost(phys, MODEL_EXACT, n_pix)} if model == MODEL_EXACT else {})} for _, phys, txt in pool_items]
         min_rmse_p = _metric_from_cost(min(t[1] for t in pool_items), MODEL_EXACT, n_pix) if model == MODEL_EXACT else 0.0
         eff_pg = phys_gate if phys_gate is not None else (max(0.008, 0.50 * min_rmse_p) if (model == MODEL_EXACT and (en_trie is not None or used_post_trie)) else (max(0.003, 0.35 * min_rmse_p) if (model == MODEL_EXACT and use_box_mean) else None))
-        ranked, honest_text, _ = rescore_with_physical_gate(in_cands, model=model, n_active_blocks=max(1, n_active), lm_weight=lm_weight, rescorer=use_rescorer, lang=lang, phys_gate=eff_pg, notes=notes)
+        if model == MODEL_EXACT and use_box_mean and en_trie is not None and n_active >= 8:
+            active_rmse = min_rmse_p * math.sqrt(obs_alpha.size / n_active)
+            declared = (spec.noise_std + 0.6 * spec.dither_bound) / 255.0
+            posterior_sigma = max(0.010, 2.5 * active_rmse, declared)
+            notes.append(f"posterior_sigma={posterior_sigma:.5f}")
+        ranked, honest_text, _ = rescore_with_physical_gate(
+            in_cands, model=model, n_active_blocks=max(1, n_active), lm_weight=lm_weight,
+            rescorer=use_rescorer, lang=lang, phys_gate=eff_pg, notes=notes, posterior_sigma=posterior_sigma,
+        )
         best_text = ranked[0]["text"] if ranked else phys_only_text
         positions = _positions_from_ranked(ranked, best_text, phys_only_text)
         best_phys = float(ranked[0]["phys_cost"]) if ranked else pool_items[0][1]
@@ -1265,6 +1477,7 @@ def solve_proportional_lattice(
             model=model, pert_r=pert_r, sigma_obs=sigma_obs, sigma_pos=sigma_pos, subseq=subseq, not_substr=not_substr,
             full_prefix=prefix, full_suffix=suffix, fit_alpha_rmse=(_metric_from_cost(best_phys, MODEL_EXACT, n_pix) if model == MODEL_EXACT else 0.0),
             excess_nll=best_cfg.get("excess_nll_per_active"), additive=use_linear_conv,
+            posterior_sigma=posterior_sigma,
         )
 
     if model == MODEL_EXACT:

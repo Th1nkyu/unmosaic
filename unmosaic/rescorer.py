@@ -189,6 +189,7 @@ def compute_honest_text(ranked: list[dict[str, Any]], *, cred_mass: float = 0.95
 def rescore_with_physical_gate(
     candidates: list[dict[str, Any]], *, model: str | int, n_active_blocks: int, lm_weight: float,
     rescorer: SentenceRescorer, lang: str = "auto", phys_gate: float | None = None, notes: list[str] | None = None,
+    posterior_sigma: float | None = None,
 ) -> tuple[list[dict[str, Any]], str, float]:
     """Enforce hard raw-physical gate before LM rescoring and return (ranked, honest_text, gate_used)."""
     if not candidates:
@@ -201,6 +202,10 @@ def rescore_with_physical_gate(
         gated = [c for c in enriched if float(c["alpha_rmse"]) <= best_m + gate_used + 1e-9]
         sig_eq = max(0.005, best_m)
         eff_lm_w, temp = float(lm_weight) * (2.0 * sig_eq * sig_eq) / float(n_act), 0.0072
+        if posterior_sigma is not None:
+            # Scores here use mean squared error. Temperature only changes
+            # posterior mass, never the physical gate or the ordering.
+            temp = 2.0 * max(1e-6, posterior_sigma) ** 2 / n_act
     else:
         best_m = min(float(c["phys_cost"]) for c in enriched)
         gate_used = float(phys_gate) if phys_gate is not None else min(12.0, max(2.0, 0.35 * n_act))
