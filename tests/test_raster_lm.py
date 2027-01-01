@@ -44,6 +44,15 @@ def test_render_line_all_three_backends():
         assert float(img.min()) < 100.0
 
 
+def test_subpixel_calibration_does_not_shift_subsequent_lines():
+    from unmosaic.raster import RenderParams, render_sprite_bank
+
+    fp = resolve_font("en", explicit="arial")
+    original = render_line("text", fp, 15, 80, 36, x=13, baseline=18)
+    render_sprite_bank(fp, 15, "text", params=RenderParams(subpixel_dx=0.35))
+    np.testing.assert_array_equal(render_line("text", fp, 15, 80, 36, x=13, baseline=18), original)
+
+
 def test_build_glyph_bank_caches_locally():
     zh_font = resolve_font("zh")
     chars = "明天去公园你好世界"
@@ -85,7 +94,7 @@ def test_en_corpus_bigrams_trigrams_and_rescorer():
 
 
 def test_en_word_trie_vocab_and_weight_pushing():
-    from unmosaic.lm import build_en_word_trie
+    from unmosaic.lm import build_en_word_trie, en_word_nll
 
     cs = "abcdefghijklmnopqrstuvwxyz0123456789 "
     trie = build_en_word_trie(cs, max_words=5000)
@@ -117,8 +126,12 @@ def test_en_word_trie_vocab_and_weight_pushing():
     assert _lookup("example") >= 0.0
     assert _lookup("a") >= 0.0
     assert _lookup("i") >= 0.0
-    for bad in ("l", "s", "t"):
-        assert _lookup(bad) < 0.0, f"bogus 1-char word {bad!r} should be excluded"
+    rank = LanguageModel("en")._en_word_rank
+    for word in ("is", "it", "to", "cos", "a"):
+        assert word in rank
+        assert abs(_lookup(word) - en_word_nll(word)) < 1e-5
+    for bad in ("l", "s", "t", "lt", "lf", "ll"):
+        assert _lookup(bad) < 0.0 and bad not in rank
 
     for u in range(trie["n_nodes"]):
         if float(w_cost[u]) >= 0.0:

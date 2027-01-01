@@ -56,6 +56,17 @@ def test_local_ngram_mixed_scoring():
     assert r.score_text("hello world", lang="en") > r.score_text("xqzjk wprld", lang="en") + 10.0
 
 
+def test_en_word_order_breaks_close_mosaic_ties():
+    from unmosaic.lm import en_word_nll
+
+    scorer = LocalNGramRescorer()
+    # A permutation keeps every unigram cost identical.
+    for good, bad in (("it is a test", "it a is test"), ("this is the time", "this the is time"),
+                      ("text it is a example words", "test it i cos always sounds")):
+        assert en_word_nll(good) < en_word_nll(bad)
+        assert scorer.score_text(good, lang="auto") > scorer.score_text(bad, lang="auto")
+
+
 def test_hard_physical_gate_blocks_fluent_hallucination_sse_and_nll():
     rescorer = LocalNGramRescorer()
     # SSE mode: fluent "明天去公园" has bad alpha_rmse=0.12 (gate is max(0.02, 0.08*0.01) = 0.02 -> cutoff 0.03)

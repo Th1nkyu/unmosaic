@@ -5,6 +5,7 @@ from __future__ import annotations
 import gzip
 import json
 import math
+import re
 import struct
 from functools import lru_cache
 from pathlib import Path
@@ -17,6 +18,64 @@ _EN_NGRAM_CACHE: tuple[dict[str, float], set[str], dict[str, int], float, dict[s
 _EN_TRIE_CACHE: dict[tuple[str, int], dict[str, Any] | None] = {}
 _GREEN_TPL_CACHE: dict[str, Any] | None = None
 _GREEN_EXTRA = "+＋－／＝％·＆＃＄＊"
+_VALID_EN_2 = frozenset("am an as at be by do go he hi if in is it me my no of oh ok on or so to up us we tv mr ms dr id pc ai pm ad ex ox ax".split())
+_EN_SLANG_PEN = frozenset("cos ain til uh um nah yep gonna wanna gotta".split())
+_EN_DET = frozenset("a an the this that these those my your his her our their its some any no every each".split())
+_EN_SUBJ = frozenset("i you he she it we they".split())
+_EN_AUX = frozenset("is are was were be been being am do does did have has had can could will would shall should may might must".split())
+_EN_PREP = frozenset("in on at to of for with from by about into over after before under between out up down off".split())
+_EN_CONJ = frozenset("and or but nor yet so".split())
+_EN_NEG_ADV = frozenset("not never always also just very really too only".split())
+_EN_FUNC = _EN_DET | _EN_SUBJ | _EN_AUX | _EN_PREP | _EN_CONJ | _EN_NEG_ADV
+_VALID_PREP_PREP = frozenset({("out", "of"), ("up", "to")})
+
+
+@lru_cache(maxsize=1)
+def _load_en_corpus_bigrams() -> frozenset[tuple[str, str]]:
+    p = UNPIXEL_DIR / "internal" / "lang" / "corpus.txt"
+    if not p.is_file():
+        return frozenset()
+    # Overlapping matches, without joining words across punctuation or lines.
+    corpus = p.read_text(encoding="utf-8", errors="ignore").lower()
+    return frozenset(re.findall(r"(?=\b([a-z]+)[ \t]+([a-z]+)\b)", corpus))
+
+
+def en_word_cost(word: str, rank: int, log_z: float) -> float:
+    """Unigram cost shared by Trie weight pushing and sentence rescoring."""
+    penalty = 1.8 if len(word) == 1 else 2.5 if word in _EN_SLANG_PEN else 0.0
+    return math.log(rank + 10.0) + log_z + penalty
+
+
+def en_word_bigram_bonus(prev_w: str, curr_w: str, *, vocab: set[str] | dict[str, int] | None = None) -> float:
+    """Closed-class English syntax + corpus bigram score delta (higher = more fluent)."""
+    b = 0.0
+    if (prev_w in _EN_SUBJ or prev_w in ("this", "that", "there")) and curr_w in _EN_AUX:
+        b += 2.4
+    if prev_w in _EN_AUX and curr_w in _EN_DET:
+        b += 2.2
+    if prev_w in _EN_AUX and curr_w in ("not", "never", "been", "being"):
+        b += 2.0
+    if prev_w in _EN_PREP and curr_w in _EN_DET:
+        b += 2.0
+    if prev_w in _EN_DET and len(curr_w) >= 3 and curr_w not in _EN_FUNC and (vocab is None or curr_w in vocab):
+        b += 1.2
+    if prev_w == "to" and len(curr_w) >= 2 and curr_w not in (_EN_DET | _EN_PREP):
+        b += 1.4
+    if (prev_w, curr_w) in _load_en_corpus_bigrams():
+        b += 1.0
+    if prev_w in _EN_SUBJ and curr_w in _EN_SUBJ:
+        b -= 4.0
+    if prev_w in _EN_DET and curr_w in _EN_DET:
+        b -= 3.5
+    if prev_w in _EN_DET and prev_w not in ("this", "that", "these", "those") and curr_w in (_EN_AUX | _EN_PREP):
+        b -= 3.0
+    if prev_w in _EN_PREP and curr_w in _EN_PREP and (prev_w, curr_w) not in _VALID_PREP_PREP:
+        b -= 2.5
+    if prev_w == "i" and curr_w not in (_EN_AUX | _EN_NEG_ADV) and len(curr_w) <= 3:
+        b -= 2.0
+    if prev_w == curr_w or (len(prev_w) == 1 and len(curr_w) == 1):
+        b -= 3.0
+    return b
 
 _ZH_COMMON_BIGRAMS = {
     "明天", "今天", "昨天", "公园", "去公", "吃饭", "我们", "你们", "他们", "一起",
@@ -78,22 +137,14 @@ class LanguageModel:
     def _load_en(self) -> None:
         global _EN_NGRAM_CACHE
         if _EN_NGRAM_CACHE is None:
-            freq_file: Path = UNPIXEL_DIR / "internal" / "lang" / "freq_en.txt"
-            if not freq_file.is_file():
+            vocab, word_rank, _ = _load_en_vocab_cached(10000)
+            if not vocab:
                 return
             uni_c: dict[str, float] = {}
             bi_c: dict[str, float] = {}
             tri_c: dict[str, float] = {}
-            words: set[str] = set()
-            word_rank: dict[str, int] = {}
-            rank_i = 0
-            for raw_ln in freq_file.read_text(encoding="utf-8", errors="ignore").splitlines()[:10000]:
-                word = raw_ln.strip().lower()
-                if not word or not (word.isalpha() and word.isascii()) or (len(word) == 1 and word not in ("a", "i")) or word in words:
-                    continue
-                rank_i += 1
-                words.add(word)
-                word_rank[word] = rank_i
+            words = set(vocab)
+            for word, rank_i in word_rank.items():
                 w, padded = 1.0 / (rank_i + 5.0), f" {word} "
                 for ch in word:
                     uni_c[ch] = uni_c.get(ch, 0.0) + w
@@ -160,9 +211,12 @@ def _load_en_vocab_cached(max_words: int = 5000) -> tuple[tuple[str, ...], dict[
         if len(words) >= max_words:
             break
         w = ln.strip().lower()
-        if w and w.isalpha() and w.isascii() and not (len(w) == 1 and w not in ("a", "i")) and w not in seen:
-            seen.add(w)
-            words.append(w)
+        if not (w.isalpha() and w.isascii()) or w in seen:
+            continue
+        if (len(w) == 1 and w not in ("a", "i")) or (len(w) == 2 and w not in _VALID_EN_2):
+            continue
+        seen.add(w)
+        words.append(w)
     rank = {w: r for r, w in enumerate(words, start=1)}
     log_z = math.log(sum(1.0 / (r + 10.0) for r in range(1, len(words) + 1))) if words else 0.0
     return tuple(words), rank, log_z
@@ -192,7 +246,7 @@ def build_en_word_trie(charset: str, max_words: int = 5000) -> dict[str, Any] | 
                 children.append({})
                 word_cost_l.append(-1.0)
             u = v
-        word_cost_l[u] = math.log(r + 10.0) + log_z + (1.8 if len(w) == 1 else 0.0)
+        word_cost_l[u] = en_word_cost(w, r, log_z)
     n_nodes = len(children)
     min_cost_l = [math.inf] * n_nodes
     for u in range(n_nodes - 1, -1, -1):
@@ -231,9 +285,9 @@ def en_word_nll(text: str, max_words: int = 5000) -> float:
     total, prev_tok = 0.0, ""
     for tok in text.lower().split():
         r = rank.get(tok)
-        total += (math.log(r + 10.0) + log_z + (1.8 if len(tok) == 1 else 0.0)) if r is not None else oov
-        if prev_tok and (tok == prev_tok or (len(tok) == 1 and len(prev_tok) == 1)):
-            total += 3.0
+        total += en_word_cost(tok, r, log_z) if r is not None else oov
+        if prev_tok:
+            total -= en_word_bigram_bonus(prev_tok, tok, vocab=rank)
         prev_tok = tok
     return float(total)
 

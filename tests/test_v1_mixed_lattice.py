@@ -467,6 +467,63 @@ def test_en_seguivar_14_16px_box_mean_recovers_sentence():
         assert reg.best_text.strip() == "this is a test example", f"sz={sz}: got {reg.best_text!r} font={cal['font_path']} size={cal['size']} rmse={reg.metrics.rmse/255:.4f}"
 
 
+def test_auto_blind_small_english_bubble_recovers_sentence(tmp_path: Path):
+    truth = "text it is a example words"
+    fp = resolve_font("en", family_hint="segoe ui variable")
+    clean = render_line(truth, fp, size=15, width=234, height=36, x=13, baseline=18)
+    spec = DegradationSpec(kind="mean_srgb", block_x=9, block_y=9)
+    alpha = (1.0 - apply_forward(clean, spec) / 255.0)[..., None]
+    canvas = np.full((76, 274, 3), 248, dtype=np.uint8)
+    canvas[20:56, 20:254] = (1.0 - alpha) * [157, 242, 159] + alpha * 22
+    path = tmp_path / "blind.png"
+    Image.fromarray(canvas).save(path)
+
+    reg, = solve([path], lang="auto", mode="auto").regions
+    assert reg.best_text.strip() == truth
+    assert {"font=SegUIVar.ttf", "size=15", "box_mean=9x9", "en_word_trie=5000"} <= set(reg.notes)
+    assert reg.metrics.rmse < 1.0
+
+
+def test_en_trie_reranks_point_sample_sizes_and_obeys_physical_gate():
+    from unmosaic.lattice import solve_proportional_lattice
+
+    truth = "the quick brown fox"
+    fp = resolve_font("en", family_hint="segoe ui variable")
+    clean = render_line(truth, fp, size=15, width=240, height=36, x=15, baseline=19, fg=12)
+    spec = DegradationSpec(kind="point_sample", block_x=6, block_y=6)
+    obs = apply_forward(clean, spec)
+    kwargs = dict(charset="abcdefghijklmnopqrstuvwxyz0123456789 ",
+                  font_paths=[resolve_font("en", family_hint="segoe ui"), fp], lang="en")
+    raw, raw_cal = solve_proportional_lattice([obs], spec, lm_weight=0.0, **kwargs)
+    reg, cal = solve_proportional_lattice([obs], spec, lm_weight=0.2, **kwargs)
+    assert raw_cal["size"] != 15 and "en_word_trie=5000" not in raw.notes
+    assert raw.metrics.rmse < reg.metrics.rmse < 3.0
+    assert reg.best_text.strip() == truth
+    assert Path(cal["font_path"]) == fp and cal["size"] == 15
+    assert any(txt == reg.best_text for _, txt in cal["state_pools"][0])
+    assert any(Path(c["font_path"]) == fp and c["size"] == 15 for c in cal["top_cals"])
+
+    gated, _ = solve_proportional_lattice([obs], spec, lm_weight=0.2, phys_gate=0.0, **kwargs)
+    assert gated.metrics.rmse == raw.metrics.rmse and "en_word_trie=5000" not in gated.notes
+
+
+def test_en_psf_mean_compares_negative_costs_across_fonts():
+    from unmosaic.lattice import solve_proportional_lattice
+
+    truth = "text it is a example words"
+    fp = resolve_font("en", family_hint="segoe ui variable")
+    clean = render_line(truth, fp, size=15, width=230, height=36, x=13, baseline=18)
+    spec = DegradationSpec(kind="mean_srgb", block_x=6, block_y=6)
+    reg, cal = solve_proportional_lattice(
+        [apply_forward(clean, spec)], spec, charset="abcdefghijklmnopqrstuvwxyz0123456789 ",
+        font_paths=[resolve_font("en", explicit="arial"), fp], size=15,
+        lang="en", lm_weight=0.2, likelihood_model="continuous_psf",
+    )
+    assert cal["score"] < 0 and Path(cal["font_path"]) == fp
+    assert reg.best_text.strip() == truth
+    assert reg.metrics.rmse < 0.01 and "en_word_trie=5000" in reg.notes
+
+
 def test_en_arial_14px_b9_trie_recovers_hello_world():
     from unmosaic.lattice import solve_proportional_lattice
 

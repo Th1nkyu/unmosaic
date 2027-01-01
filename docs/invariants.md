@@ -17,6 +17,14 @@ This document records every implicit invariant across the `unmosaic` Rust/Python
 | `I11` | `MODEL_GMM_EXACT` trailing-column parity + dense `10..20px` small-font & `br_lo` coverage | Proved & fixed | [`lib.rs`](file:///D:/unmosaic/native/unmosaic_core/src/lib.rs), [`lattice.py`](file:///D:/unmosaic/unmosaic/lattice.py) | `test_i11_gmm_trailing_parity_and_small_font_br_lo` |
 | `I12` | FreeType 1-bit MONO bitmap safety, Trie trailing blanks `1..6`, and `solve_wechat_green_inproc` `b >= 12` guard | Counterexample found & fixed | [`raster.py`](file:///D:/unmosaic/unmosaic/raster.py), [`lm.py`](file:///D:/unmosaic/unmosaic/lm.py) | `test_i12_mono_bitmap_trailing_blanks_and_green_min_block` |
 
+## English calibration checks
+
+English and automatic decoding can use a 5,000-word Trie when the language weight is positive. The Trie and local sentence scorer share a vocabulary filter, frequency ranks and word penalties. Each normalizes over its own vocabulary.
+
+- **I2** — The negative log-likelihood (NLL) of a continuous PSF fit can fall below zero. The calibration bound adds slack based on the difference between the current NLL and the noise floor. Multiplying a negative NLL by a factor greater than one would prune some better fits. See `test_en_psf_mean_compares_negative_costs_across_fonts`.
+- **I4** — Only unigram costs enter the Trie. The sentence scorer applies bigram bonuses after decoding, preserving nonnegative edge costs during search. See `test_en_word_order_breaks_close_mosaic_ties`.
+- **I10** — Point-sample calibration reranks up to eight configurations, with up to two sizes per font and grid. The word pass filters paths against the character fit before comparing priors. A zero physical gate precludes any increase in residual. See `test_en_trie_reranks_point_sample_sizes_and_obeys_physical_gate`.
+
 ## Details (Proof Sketches & Counterexamples)
 
 - **`I1` (Admissible `open_col_lb`):** *Counterexample:* earlier `k0_init` / `new_ko` added `+ half_r + 1` on already box-meaned sprites, double-counting the kernel radius (`seq=[0]: 2.3198 vs 1.3734`), and the `under` term in `open_col_lb` could exceed true remaining residual with overlapping dense non-negative sprites. *Fix:* `k0_init = searchsorted(xs_int, g_min_l)`, `new_ko = searchsorted(xs_int, np_int + g_min_l)`, and pure `over^2` lower bound (since adding future non-negative ink can only increase `vc`, never reduce `max(0, vc - obs)^2`).

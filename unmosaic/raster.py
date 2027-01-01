@@ -56,7 +56,10 @@ def _get_ft_face(fp_str: str, index: int = 0) -> Any:
     key = f"{fp_str}#{index}"
     if key not in _FT_FACE_CACHE:
         _FT_FACE_CACHE[key] = ft.Face(fp_str, index=index)
-    return _FT_FACE_CACHE[key]
+    face = _FT_FACE_CACHE[key]
+    # A cached face retains the last calibration's subpixel transform across size changes.
+    ft.FT_Set_Transform(face._FT_Face, None, None)
+    return face
 
 
 def _ft_bitmap_to_u8(glyph: Any) -> np.ndarray | None:
@@ -129,10 +132,12 @@ def render_sprite_bank(font_path: Path | str, size: float, charset: str, *, no_h
                 im = Image.new("L", (w_g, h_g), 0); ImageDraw.Draw(im).text((float(x_pad), float(base_y)), ch, fill=255, font=font, anchor="ls")
                 sprites[idx], advances[idx] = _U8_F32[np.asarray(im, dtype=np.uint8)], max(1.0, float(font.getlength(ch)))
         elif backend == "freetype":
-            from freetype.raw import FT_Outline_Embolden, FT_Set_Transform
+            from freetype.raw import FT_Outline_Embolden
             face = _get_ft_face(rp_str)
             face.set_char_size(0, int(round(sz_f * 64.0)), 72, 72) if (no_hint or not sz_f.is_integer()) else face.set_pixel_sizes(0, int(sz_f))
-            FT_Set_Transform(face._FT_Face, None, ctypes.byref(ft.Vector(int(round(p.subpixel_dx * 64.0)), int(round(-p.subpixel_dy * 64.0))))) if (p.subpixel_dx or p.subpixel_dy) else FT_Set_Transform(face._FT_Face, None, None)
+            if p.subpixel_dx or p.subpixel_dy:
+                shift = ft.Vector(round(p.subpixel_dx * 64.0), round(-p.subpixel_dy * 64.0))
+                ft.FT_Set_Transform(face._FT_Face, None, ctypes.byref(shift))
             flags, emb = (ft.FT_LOAD_NO_HINTING if no_hint else ft.FT_LOAD_TARGET_NORMAL) | ft.FT_LOAD_NO_BITMAP, p.embolden > 1e-6
             emb_s = int(round(float(p.embolden) * 64.0))
             for idx in range(start_idx, n):

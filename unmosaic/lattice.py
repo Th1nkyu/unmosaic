@@ -496,6 +496,9 @@ def _cand_sizes_for_bo(
             hi_sz = max(lo_sz + 2, int(round(h_ink * 1.38)))
             base_sizes = (tuple(list(range(lo_sz, min(hi_sz, 20) + 1)) + list(range(22, hi_sz + 1, 2))) if lo_sz <= 18
                           else tuple(sorted({max(10.0, float(int(round(h_ink * m)))) for m in (0.75, 0.85, 0.95, 1.05, 1.18, 1.30)})))
+        elif h_ink <= 18.0:
+            lo_sz, hi_sz = max(10, round(h_ink * 0.75)), max(12, round(h_ink * 1.48))
+            base_sizes = tuple(float(s) for s in range(lo_sz, hi_sz + 1) if s <= 20 or s % 2 == 0)
         else:
             sz_mults = (0.75, 0.92, 1.1, 1.28, 1.5) if act_rows <= 2 else (0.75, 0.92, 1.1, 1.28)
             base_sizes = tuple(sorted({max(10.0, float(int(round(h_ink * m)))) for m in sz_mults}))
@@ -504,6 +507,25 @@ def _cand_sizes_for_bo(
 
 def _metric_from_cost(cost: float, model: int, n_pix: int) -> float:
     return math.sqrt(max(0.0, cost) / max(1, n_pix)) if model == MODEL_EXACT else float(cost)
+
+
+def _trie_shortlist(configs: list[dict[str, Any]], first: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Keep two distinct sizes per font/grid, including the refined winner if supplied."""
+    ranked = sorted(configs, key=lambda cfg: cfg["score"])
+    if first is not None:
+        ranked.insert(0, first)
+    sizes: dict[tuple[Path, float], set[float]] = {}
+    shortlist = []
+    for cfg in ranked:
+        key = (_resolve_path(cfg["font_path"]), cfg["b_orig"])
+        seen = sizes.setdefault(key, set())
+        if cfg["size"] in seen or len(seen) >= 2:
+            continue
+        seen.add(cfg["size"])
+        shortlist.append(cfg)
+        if len(shortlist) == 8:
+            break
+    return shortlist
 
 
 def _compute_positions_0lm(pool: list[tuple[float, float, str]], model: int, n_pix: int, margin: float) -> tuple[list[PositionInfo], str]:
@@ -792,13 +814,26 @@ def solve_proportional_lattice(
     use_rescorer = rescorer if rescorer is not None else build_rescorer(lm_weight=lm_weight, charset=charset)
     en_trie_cand = (
         build_en_word_trie(charset, max_words=5000)
-        if (_allow_trie and model == MODEL_EXACT and lang in ("en", "auto") and lm_weight > 0.0
+        if (_allow_trie and model in (MODEL_EXACT, MODEL_CONTINUOUS_PSF) and lang in ("en", "auto") and lm_weight > 0.0
             and not isinstance(use_rescorer, NullRescorer) and not subseq and not not_substr
             and not is_full_block_stoch and not accept_partial_subseq)
         else None
     )
+    # Convolution needs the overlapping-sprite Trie from the start. Point samples
+    # use the cheaper character DP for screening and rerank the shortlist below.
     en_trie = en_trie_cand if use_linear_conv else None
-    trie_lm_scale = float(lm_weight) * 2.0 * ((0.015 if use_box_mean else 0.010) ** 2) if en_trie is not None else 0.0
+    trie_lm_scale = float(lm_weight) * 2.0 * (0.015 if use_box_mean else 0.010) ** 2 if model == MODEL_EXACT else float(lm_weight)
+
+    def _calibration_bound(cost: float) -> float:
+        if is_full_block_stoch or cost >= INF_COST * 0.5:
+            return INF_COST
+        if model == MODEL_CONTINUOUS_PSF:
+            # Absolute NLL can be negative. Apply relative slack only to excess NLL.
+            return cost + 3.0 + 0.35 * max(0.0, cost - _excess_psf_floor(obs_stack, sigma_obs))
+        if en_trie is not None:
+            return cost * 1.15 + 0.005
+        return cost * 1.35 + (0.015 * n_pix if model == MODEL_EXACT else 3.0)
+
     uni_arr, in_dp_lm_w = None, 0.0
     if en_trie is None and lm_weight > 0.0 and not isinstance(use_rescorer, NullRescorer) and model != MODEL_EXACT:
         lm_u = LanguageModel(lang if lang in ("zh", "en", "mixed", "auto") else "en")
@@ -919,7 +954,8 @@ def solve_proportional_lattice(
         s1_rank: list[tuple[float, int, tuple[Path, bool, str]]] = []
         for key_fg, grp in by_fg.items():
             best_g, best_sx = INF_COST, 0
-            for fp_s, sz_s, nh_s, g_s, sx_g_s, br_g_s in ([grp[0], grp[1], grp[-1]] if len(grp) >= 4 else grp):
+            samples = grp if len(grp) <= 4 else [grp[0], grp[len(grp) // 3], grp[2 * len(grp) // 3], grp[-1]]
+            for fp_s, sz_s, nh_s, g_s, sx_g_s, br_g_s in samples:
                 bo_s = _grid_step(g_s, bx)
                 sp_s, adv_s, g2_s, hg_s, wg_s, by_s, xp_s = _get_sprites(fp_s, sz_s, nh_s, bo_s)
                 sc_xr = g_s.xs_rel[:screen_cols]
@@ -944,7 +980,7 @@ def solve_proportional_lattice(
 
     coarse_q = 2 if (use_linear_conv or en_trie is not None) else (4 if obs_alpha.shape[1] > 16 else 2)
     s2_cap = 48 if (en_trie is not None and not use_box_mean) else (256 if (native_ok and len(cfg_specs) <= 16 and model == MODEL_EXACT) else (160 if (native_ok and use_box_mean) else (64 if native_ok else 20)))
-    best_cost, best_by_font, stoch_top_pairs = INF_COST, {}, []
+    best_cost, best_by_font, stage2_cfgs, stoch_top_pairs = INF_COST, {}, [], []
     fp0, sz0, nh0, g0, sx0_l, _ = cfg_specs[0]
     best_cfg: dict[str, Any] = {"font_path": str(fp0), "size": int(sz0) if float(sz0).is_integer() else sz0, "no_hint": nh0, "b_orig": _grid_step(g0, bx), "native_grid": g0, "sx0": float(sx0_l[0]), "base_rel": float(round(sz0 * 0.72))}
     for fp, sz, nh, g_cur, sx_g, br_g in cfg_specs:
@@ -954,9 +990,7 @@ def solve_proportional_lattice(
         if not ep:
             continue
         sx_a, br_a = np.array([p[0] for p in ep], dtype=np.int32), np.array([p[1] for p in ep], dtype=np.int32)
-        bb_s2 = INF_COST
-        if not is_full_block_stoch and best_cost < INF_COST * 0.5:
-            bb_s2 = (best_cost * 1.15 + 0.005) if en_trie is not None else (best_cost * 1.35 + (0.015 * n_pix if model == MODEL_EXACT else 3.0))
+        bb_s2 = _calibration_bound(best_cost)
         bm_w_c = blur_bm_w if is_blur else (max(1, int(round(bo))) if use_box_mean else 0)
         scores = _score_batch(obs_stack, g_cur.xs_rel, g_cur.ys_rel, sp, adv, g2, by_g, xp_g, sx_a, br_a, q=coarse_q, bm_w=bm_w_c, beam_k=24 if en_trie is not None else (10 if use_linear_conv else 16), best_bound=bb_s2)
         bi = int(np.argmin(scores))
@@ -966,10 +1000,12 @@ def solve_proportional_lattice(
         metric_val = _metric_from_cost(sc_val, model, n_pix)
         cfg_d = {"font_path": str(fp), "size": int(sz) if float(sz).is_integer() else sz, "no_hint": nh, "b_orig": float(bo), "native_grid": g_cur, "sx0": float(sx_a[bi]), "base_rel": float(br_a[bi]), "score": float(metric_val)}
         fk = (str(_resolve_path(str(fp))), float(bo))
+        if en_trie_cand is not None:
+            stage2_cfgs.append(cfg_d)
         if fk not in best_by_font or metric_val < best_by_font[fk][0]:
             best_by_font[fk] = (metric_val, cfg_d)
         if sc_val < best_cost - 1e-6 or (abs(sc_val - best_cost) <= 1e-6 and abs(float(sx_a[bi])) < abs(float(best_cfg["sx0"]))):
-            best_cost, best_cfg = sc_val, cfg_d
+            best_cost, best_cfg = sc_val, dict(cfg_d)
             if is_full_block_stoch:
                 ord_s = np.argsort(scores)
                 picked: list[tuple[int, int]] = []
@@ -997,18 +1033,19 @@ def solve_proportional_lattice(
     sx_lo_r = (c_sx - 4) if is_blur else (-(bm_w_win // 2) if use_box_mean else 0)
     sx_lim = (c_sx + 5) if is_blur else ((bm_w_win - (bm_w_win // 2) + 2) if use_box_mean else max(int(round(win_bo)) + 4, c_sx + 4))
     r_pairs = _local_rp(c_sx, c_br, win_bo)
+
     if r_pairs:
         ref_q = 2 if (use_linear_conv or en_trie is not None) else 4
         if en_trie is not None:
             pass1_best: list[tuple[float, dict[str, Any]]] = []
-            for rc_d in ([v[1] for v in sorted(best_by_font.values(), key=lambda t: t[0])[:5]] or [best_cfg]):
+            for rc_d in (_trie_shortlist(stage2_cfgs) or [best_cfg]):
                 rp_local = _local_rp(int(round(float(rc_d["sx0"]))), int(round(float(rc_d["base_rel"]))), float(rc_d["b_orig"]))
                 if not rp_local:
                     continue
                 r_fp, r_sz0, r_nh, r_g, r_bo = Path(rc_d["font_path"]), float(rc_d["size"]), bool(rc_d["no_hint"]), rc_d["native_grid"], float(rc_d["b_orig"])
                 rsx_u, rbr_u = np.array([p[0] for p in rp_local], dtype=np.int32), np.array([p[1] for p in rp_local], dtype=np.int32)
                 sp_r, adv_r, g2_r, _, _, by_r, xp_r = _get_sprites(r_fp, r_sz0, r_nh, r_bo)
-                sc_r = _score_batch(obs_stack, r_g.xs_rel, r_g.ys_rel, sp_r, adv_r, g2_r, by_r, xp_r, rsx_u, rbr_u, q=ref_q, bm_w=blur_bm_w if is_blur else (max(1, int(round(r_bo))) if use_box_mean else 0), beam_k=64)
+                sc_r = _score_batch(obs_stack, r_g.xs_rel, r_g.ys_rel, sp_r, adv_r, g2_r, by_r, xp_r, rsx_u, rbr_u, q=ref_q, bm_w=blur_bm_w if is_blur else (max(1, int(round(r_bo))) if use_box_mean else 0), beam_k=64, best_bound=_calibration_bound(best_cost))
                 bi = int(np.argmin(sc_r))
                 sc_ri = float(sc_r[bi])
                 upd_d = {**rc_d, "size": int(r_sz0) if float(r_sz0).is_integer() else float(r_sz0), "sx0": float(rsx_u[bi]), "base_rel": float(rbr_u[bi]), "score": float(_metric_from_cost(sc_ri, model, n_pix))}
@@ -1064,11 +1101,6 @@ def solve_proportional_lattice(
                 best_cfg["sx0"], best_cfg["base_rel"], best_cfg["score"], best_cost = float(r_sx), float(r_br), float(r_rmse), r_rmse * r_rmse * n_pix
 
     best_cfg["render_params"], best_cfg["backend"] = win_rp, win_backend
-    win_key, win_metric = (str(_resolve_path(str(win_fp))), float(win_bo)), _metric_from_cost(best_cost, model, n_pix)
-    if win_key not in best_by_font or win_metric < best_by_font[win_key][0]:
-        best_by_font[win_key] = (win_metric, dict(best_cfg))
-    best_cfg["top_cals"] = [v[1] for v in sorted(best_by_font.values(), key=lambda t: t[0])[:6]]
-    best_cfg["n_cols"], best_cfg["n_active"] = int(obs_alpha.shape[1]), int(n_active)
 
     dp_sp, dp_adv, dp_g2, dp_hg, dp_wg, dp_by, dp_xp = _get_sprites(win_fp, float(best_cfg["size"]), bool(best_cfg["no_hint"]), win_bo, win_rp, win_backend)
     dp_sx, dp_br = int(round(float(best_cfg["sx0"]))), int(round(float(best_cfg["base_rel"])))
@@ -1091,24 +1123,77 @@ def solve_proportional_lattice(
                 for _t, phys, ids, _ss in dp_variable_width(obs_stack, win_g.xs_rel, win_g.ys_rel, dp_sp, dp_adv, dp_by, dp_xp, dp_sx, dp_br, grad2=dp_g2, model=model, pert_r=pert_r, sigma_obs=sigma_obs, sigma_pos=sigma_pos, q=dp_q, k_keep=4, subseq_ids=subseq_ids[:ss_req], kmp_table=kmp_np, prefix_ids=prefix_ids, suffix_ids=suffix_ids, accept_any_subseq=False, char_unigram=uni_arr, lm_weight=in_dp_lm_w, box_mean_w=bm_w_win, beam_k=dp_beam_k, top_k=16, max_len=max_len_d):
                     state_pools.setdefault(ss_req, []).append((_metric_from_cost(phys, model, n_pix), "".join(charset[i] for i in ids)))
 
+    pool_items.sort(key=lambda t: t[1])
+    used_post_trie = False
+    if en_trie is None and en_trie_cand is not None and pool_items and n_active:
+        # The character optimum can be a poor fit for every dictionary path.
+        # Compare the same word-level objective across fonts before decoding.
+        best_word_cost = INF_COST
+        word_cfg = None
+        for cfg in _trie_shortlist(stage2_cfgs, first=best_cfg):
+            bo, grid = cfg["b_orig"], cfg["native_grid"]
+            offsets = _local_rp(round(cfg["sx0"]), round(cfg["base_rel"]), bo)
+            if not offsets:
+                continue
+            sx_arr, br_arr = np.asarray(offsets, dtype=np.int32).T
+            bank = _get_sprites(Path(cfg["font_path"]), cfg["size"], cfg["no_hint"], bo,
+                                cfg.get("render_params", RenderParams()), cfg.get("backend", "freetype"))
+            sp, adv, g2, _, _, by_g, xp_g = bank
+            scores = dp_trie_batch_score(
+                obs_stack, grid.xs_rel, grid.ys_rel, sp, adv, by_g, xp_g, sx_arr, br_arr, en_trie_cand,
+                grad2=g2, model=model, sigma_obs=sigma_obs, sigma_pos=sigma_pos, q=dp_q,
+                lm_scale=trie_lm_scale, beam_k=48, best_bound=best_word_cost,
+            )
+            bi = int(np.argmin(scores))
+            if float(scores[bi]) < min(best_word_cost, INF_COST * 0.5):
+                best_word_cost = float(scores[bi])
+                word_cfg = cfg, bank, offsets[bi]
+
+        if word_cfg is not None:
+            cfg, bank, (sx, br) = word_cfg
+            grid = cfg["native_grid"]
+            sp, adv, g2, _, _, by_g, xp_g = bank
+            paths = dp_trie_variable_width(
+                obs_stack, grid.xs_rel, grid.ys_rel, sp, adv, by_g, xp_g, sx, br, en_trie_cand,
+                grad2=g2, model=model, sigma_obs=sigma_obs, sigma_pos=sigma_pos, q=dp_q,
+                prefix_ids=prefix_ids, suffix_ids=suffix_ids, lm_scale=trie_lm_scale,
+                beam_k=128, top_k=top_k, max_len=max_len_d,
+            )
+            if paths:
+                _, char_phys, char_text = pool_items[0]
+                # Match the final rescorer's per-active-block normalization. Blank
+                # margins belong to the SSE grid but supply no word evidence.
+                prior_scale = trie_lm_scale
+                if model == MODEL_EXACT:
+                    char_rmse = _metric_from_cost(char_phys, model, n_pix)
+                    prior_scale *= n_pix / n_active
+                    gate = phys_gate if phys_gate is not None else max(0.008, 0.50 * char_rmse)
+                    max_phys = n_pix * (char_rmse + gate) ** 2
+                else:
+                    max_phys = char_phys + (phys_gate if phys_gate is not None else min(12.0, max(2.0, 0.35 * n_active)))
+                char_cost = char_phys + prior_scale * len(char_text) * math.log(max(2, len(charset)))
+                words = [(tot, ph, "".join(charset[i] for i in ids)) for tot, ph, ids, _ in paths if ph <= max_phys]
+                word_cost, word_phys = min(((ph + prior_scale * en_word_nll(txt), ph) for _, ph, txt in words),
+                                           default=(INF_COST, INF_COST))
+                if word_cost < char_cost:
+                    win_fp, win_bo, win_g = Path(cfg["font_path"]), cfg["b_orig"], grid
+                    win_rp, win_backend = cfg.get("render_params", RenderParams()), cfg.get("backend", "freetype")
+                    dp_sp, dp_adv, dp_g2, dp_hg, dp_wg, dp_by, dp_xp = bank
+                    dp_sx, dp_br = sx, br
+                    best_cfg.update(cfg, sx0=float(sx), base_rel=float(br), render_params=win_rp, backend=win_backend,
+                                    score=_metric_from_cost(word_phys, model, n_pix))
+                    pool_items, used_post_trie = words, True
+                    state_pools = {0: [(_metric_from_cost(ph, model, n_pix), txt) for _, ph, txt in words]}
+
+    # Snapshot only the final calibration. Never mutate a saved runner-up when
+    # the word pass selects a different font, size or rasterization.
+    win_key = (str(_resolve_path(str(win_fp))), float(win_bo))
+    best_by_font[win_key] = (best_cfg.get("score", INF_COST), dict(best_cfg))
+    best_cfg["top_cals"] = [v[1] for v in sorted(best_by_font.values(), key=lambda t: t[0])[:6]]
+    best_cfg["n_cols"], best_cfg["n_active"] = int(obs_alpha.shape[1]), int(n_active)
     best_cfg["state_pools"], best_cfg["model"], best_cfg["is_mean"] = state_pools, model, bool(use_box_mean)
     if model != MODEL_EXACT:
         best_cfg["pert_r"], best_cfg["sigma_alpha"], best_cfg["sigma_pos"] = int(pert_r), float(sigma_obs), float(sigma_pos)
-
-    pool_items.sort(key=lambda t: t[1])
-    used_post_trie = False
-    if en_trie is None and en_trie_cand is not None and pool_items:
-        char_rmse_pt = _metric_from_cost(pool_items[0][1], MODEL_EXACT, n_pix)
-        if char_rmse_pt <= 0.015:
-            t_paths = dp_trie_variable_width(obs_stack, win_g.xs_rel, win_g.ys_rel, dp_sp, dp_adv, dp_by, dp_xp, dp_sx, dp_br, en_trie_cand, grad2=dp_g2, model=MODEL_EXACT, pert_r=0, sigma_obs=sigma_obs, sigma_pos=sigma_pos, q=dp_q, prefix_ids=prefix_ids, suffix_ids=suffix_ids, lm_scale=float(lm_weight) * 2.0 * (0.010 ** 2), box_mean_w=0, beam_k=128, top_k=top_k, max_len=max_len_d)
-            if t_paths:
-                t_items = [(tot_t, ph_t, "".join(charset[i] for i in ids_t)) for tot_t, ph_t, ids_t, _ in t_paths]
-                t_rmse = _metric_from_cost(t_items[0][1], MODEL_EXACT, n_pix)
-                if t_rmse <= max(0.015, 2.0 * char_rmse_pt):
-                    nll_t = n_pix * (t_rmse ** 2) / (2.0 * 0.010 ** 2) + float(lm_weight) * en_word_nll(t_items[0][2])
-                    nll_c = n_pix * (char_rmse_pt ** 2) / (2.0 * 0.010 ** 2) + float(lm_weight) * len(pool_items[0][2]) * math.log(max(2, len(charset)))
-                    if nll_t < nll_c:
-                        pool_items, used_post_trie = t_items, True
 
     if is_full_block_stoch and pool_items:
         cand_pairs_s = list(dict.fromkeys([(dp_sx, dp_br)] + stoch_top_pairs))[:8]

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json, math, os, re, urllib.error, urllib.request
 from typing import Any, Protocol
 
-from unmosaic.lm import LanguageModel
+from unmosaic.lm import LanguageModel, en_word_bigram_bonus, en_word_cost
 from unmosaic.paths import WECHAT_MOSAIC_DIR
 
 _EN_TRANSITION_UNIGRAM, _DIGIT_UNIGRAM, _PUNCT_UNIGRAM = -3.8, -3.2, -3.5
@@ -66,9 +66,9 @@ class LocalNGramRescorer:
             if seg[0].isalnum():
                 low = seg.lower()
                 if use_en and low in lm._en_word_rank:
-                    score -= math.log(float(lm._en_word_rank[low]) + 10.0) + _EN_WORD_LOG_Z + (1.8 if len(low) == 1 else 0.0)
-                    if prev_en and (low == prev_en or (len(low) == 1 and len(prev_en) == 1)):
-                        score -= 3.0
+                    score -= en_word_cost(low, lm._en_word_rank[low], _EN_WORD_LOG_Z)
+                    if prev_en:
+                        score += en_word_bigram_bonus(prev_en, low, vocab=lm._en_word_rank)
                     prev_en = low
                     continue
                 p2 = p1 = ""
