@@ -415,7 +415,8 @@ def test_proportional_en_gaussian_blur_fast():
     )
     dt = time.perf_counter() - t0
     assert dt < 2.0, f"EN blur too slow: {dt:.2f}s"
-    assert reg.best_text.strip() == "hello world", f"got {reg.best_text!r}"
+    assert any(n.startswith("en_word_trie=") for n in reg.notes), f"expected Trie blur decode, notes={reg.notes}"
+    assert reg.best_text == "hello world", f"got {reg.best_text!r}"
     assert reg.metrics.rmse / 255.0 < 0.01
 
 
@@ -459,6 +460,21 @@ def test_en_seguivar_15px_br5_box_mean_recovers_sentence():
     assert int(round(float(cal_sp["size"]))) == 15, f"subpix size={cal_sp['size']} font={cal_sp['font_path']} best={reg_sp.best_text!r}"
     assert int(round(float(cal_sp["base_rel"]))) == 5, f"subpix br={cal_sp['base_rel']} best={reg_sp.best_text!r}"
     assert reg_sp.best_text.strip() == "this is a test example", f"subpix got {reg_sp.best_text!r} rmse={reg_sp.metrics.rmse/255:.4f}"
+
+
+def test_en_seguivar_14_16px_box_mean_recovers_sentence():
+    from unmosaic.lattice import solve_proportional_lattice
+    from unmosaic.pipeline import _en_ui_fonts
+
+    cs = "abcdefghijklmnopqrstuvwxyz0123456789 "
+    fonts = _en_ui_fonts(cs, None)
+    seg_font = resolve_font("en", family_hint="segoe ui variable")
+    spec = DegradationSpec(kind="mean_srgb", block_x=9.0, block_y=9.0, fg=0, bg=255)
+    for sz in (14, 16):
+        clean = render_line("this is a test example", seg_font, size=sz, width=200, height=34, x=13.0, baseline=18.0, fg=0, bg=255, backend="freetype")
+        obs = apply_forward(clean, spec)
+        reg, cal = solve_proportional_lattice([obs], spec, charset=cs, font_paths=fonts, size=None, lang="en", lm_weight=0.2)
+        assert reg.best_text.strip() == "this is a test example", f"sz={sz}: got {reg.best_text!r} font={cal['font_path']} size={cal['size']} rmse={reg.metrics.rmse/255:.4f}"
 
 
 def test_en_arial_14px_b9_trie_recovers_hello_world():

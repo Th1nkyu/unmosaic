@@ -2486,6 +2486,7 @@ struct TrieBoxEntry {
     carry_off: usize,
     trie_u: usize,
     lead_sp: u8,
+    depth: u16,
     node: i32,
 }
 
@@ -2497,7 +2498,22 @@ struct TriePtEntry {
     prev_p: i32,
     trie_u: usize,
     lead_sp: u8,
+    depth: u16,
     node: i32,
+}
+
+#[inline]
+fn find_last_active_col(obs: &ObsView, thr: f32) -> usize {
+    for k in (0..obs.n_cols).rev() {
+        for m in 0..obs.m_frames {
+            for r in 0..obs.n_rows {
+                if obs.get(m, r, k) > thr {
+                    return k;
+                }
+            }
+        }
+    }
+    obs.n_cols.saturating_sub(2)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2545,10 +2561,11 @@ fn solve_dp_trie_box_mean(
     }
     let last_x = *xs_int.last().unwrap_or(&0);
     let max_x = if open_right { (last_x + 1).max(1) } else { (last_x + half_l + 1).max(1) };
+    let last_act_k = find_last_active_col(obs, 0.04);
     let min_end = if open_right {
         (last_x as f64) + 0.5
     } else if c_u >= 2 {
-        1.0f64.max((xs_int[c_u - 2] - half_l - 1) as f64)
+        1.0f64.max((xs_int[last_act_k] - half_l - 1) as f64)
     } else {
         1.0
     };
@@ -2574,6 +2591,7 @@ fn solve_dp_trie_box_mean(
         carry_off: 0,
         trie_u: 0,
         lead_sp: 0,
+        depth: 0,
         node: -1,
     });
     let mut node_cnt: Vec<u16> = vec![0u16; trie.n_nodes];
@@ -2628,11 +2646,12 @@ fn solve_dp_trie_box_mean(
             }
             let u = ent.trie_u;
             let p_int = round_even_i32(ent.pen);
-            let cur_depth = if need_arena && ent.node >= 0 { arena[ent.node as usize].depth as usize } else { 0 };
+            let cur_depth = ent.depth as usize;
             cur_carry.copy_from_slice(&carry_pool[ent.carry_off..ent.carry_off + c_stride]);
             let old_carry = &cur_carry[..];
             let is_word_end = u > 0 && trie.word_cost[u] >= 0.0;
             if is_word_end
+                && ent.lead_sp != 5
                 && ent.pen >= min_end
                 && cur_depth >= pref_s.len()
                 && (suff_s.is_empty() || matches_suffix(&arena, ent.node, suff_s))
@@ -2648,14 +2667,14 @@ fn solve_dp_trie_box_mean(
                     term_paths.push((t_tot, t_phys, ent.node));
                 }
             }
-            if p_int >= max_x || (need_arena && cur_depth >= max_len) {
+            if p_int >= max_x || cur_depth >= max_len {
                 continue;
             }
 
             let e0 = trie.edge_off[u] as usize;
             let e1 = trie.edge_off[u + 1] as usize;
-            let allow_sp_word = is_word_end && trie.space_id >= 0 && (trie.space_id as usize) < sp.n_c;
-            let allow_sp_lead = u == 0 && ent.lead_sp < 1 && cur_depth == 0 && trie.space_id >= 0 && (trie.space_id as usize) < sp.n_c;
+            let allow_sp_word = is_word_end && ent.lead_sp != 5 && trie.space_id >= 0 && (trie.space_id as usize) < sp.n_c;
+            let allow_sp_lead = u == 0 && ent.lead_sp == 0 && cur_depth == 0 && trie.space_id >= 0 && (trie.space_id as usize) < sp.n_c;
             let n_extra = (allow_sp_word as usize) + (allow_sp_lead as usize);
             let n_trans = (e1 - e0) + n_extra;
             for ti in 0..n_trans {
@@ -2671,10 +2690,12 @@ fn solve_dp_trie_box_mean(
                     } else {
                         (trie.min_cost[vu] - trie.min_cost[u]).max(0.0)
                     };
-                    (ch_i as usize, vu, lm_scale * d, 2)
+                    let nl = if u == 0 { if ent.lead_sp == 4 { 5 } else { 3 } } else { 2 };
+                    (ch_i as usize, vu, lm_scale * d, nl)
                 } else if allow_sp_word && ti == (e1 - e0) {
                     let d = (trie.word_cost[u] - trie.min_cost[u]).max(0.0);
-                    (trie.space_id as usize, 0, lm_scale * d, 2)
+                    let nl = if ent.lead_sp == 3 { 4 } else { 2 };
+                    (trie.space_id as usize, 0, lm_scale * d, nl)
                 } else {
                     (trie.space_id as usize, 0, lm_scale * 1.0, 1)
                 };
@@ -2763,6 +2784,7 @@ fn solve_dp_trie_box_mean(
                         carry_off: c_off,
                         trie_u: v,
                         lead_sp: n_lead,
+                        depth: ent.depth.saturating_add(1),
                         node: new_node,
                     };
                 } else {
@@ -2784,6 +2806,7 @@ fn solve_dp_trie_box_mean(
                         carry_off: c_off,
                         trie_u: v,
                         lead_sp: n_lead,
+                        depth: ent.depth.saturating_add(1),
                         node: new_node,
                     });
                 }
@@ -2822,9 +2845,15 @@ fn solve_dp_trie_point(
     max_len: usize,
     record_paths: bool,
 ) -> (f32, Vec<(f32, f32, Vec<i32>)>) {
-    let Some(gc) = build_grid_context(obs, xr, yr, adv_s, sp.base_y, sx0, br, mp, open_right) else {
+    let Some(mut gc) = build_grid_context(obs, xr, yr, adv_s, sp.base_y, sx0, br, mp, open_right) else {
         return (INF_COST, Vec::new());
     };
+    if !open_right && obs.n_cols >= 2 {
+        let last_act_k = find_last_active_col(obs, 0.04);
+        let end_pad = if mp.model == MODEL_GMM_EXACT { mp.pert_r.max(2) } else { 2 };
+        let mean_adv: f64 = adv_s.iter().map(|&a| (a as f64).max(1.0)).sum::<f64>() / (adv_s.len().max(1) as f64);
+        gc.min_end = (0.5 * mean_adv).max((gc.xs_int[last_act_k] - end_pad) as f64);
+    }
     let q = q.max(1);
     let c_u = obs.n_cols;
     let r_u = obs.n_rows;
@@ -2868,6 +2897,7 @@ fn solve_dp_trie_point(
         prev_p: 0,
         trie_u: 0,
         lead_sp: 0,
+        depth: 0,
         node: -1,
     });
     let mut node_cnt: Vec<u16> = vec![0u16; trie.n_nodes];
@@ -2921,9 +2951,10 @@ fn solve_dp_trie_point(
             let p_int = round_even_i32(ent.pen);
             let p_u = p_int.max(0) as usize;
             let ke = gc.k_of_x[p_u.min(gc.k_of_x.len() - 1)];
-            let cur_depth = if need_arena && ent.node >= 0 { arena[ent.node as usize].depth as usize } else { 0 };
+            let cur_depth = ent.depth as usize;
             let is_word_end = u > 0 && trie.word_cost[u] >= 0.0;
             if is_word_end
+                && ent.lead_sp != 5
                 && ent.pen >= gc.min_end
                 && cur_depth >= pref_s.len()
                 && (suff_s.is_empty() || matches_suffix(&arena, ent.node, suff_s))
@@ -2952,13 +2983,13 @@ fn solve_dp_trie_point(
                     term_paths.push((t_tot, t_phys, ent.node));
                 }
             }
-            if p_int >= gc.max_x || p_u > max_x_u || (need_arena && cur_depth >= max_len) {
+            if p_int >= gc.max_x || p_u > max_x_u || cur_depth >= max_len {
                 continue;
             }
             let e0 = trie.edge_off[u] as usize;
             let e1 = trie.edge_off[u + 1] as usize;
-            let allow_sp_word = is_word_end && trie.space_id >= 0 && (trie.space_id as usize) < nc_u;
-            let allow_sp_lead = u == 0 && ent.lead_sp < 1 && cur_depth == 0 && trie.space_id >= 0 && (trie.space_id as usize) < nc_u;
+            let allow_sp_word = is_word_end && ent.lead_sp != 5 && trie.space_id >= 0 && (trie.space_id as usize) < nc_u;
+            let allow_sp_lead = u == 0 && ent.lead_sp == 0 && cur_depth == 0 && trie.space_id >= 0 && (trie.space_id as usize) < nc_u;
             let n_extra = (allow_sp_word as usize) + (allow_sp_lead as usize);
             let n_trans = (e1 - e0) + n_extra;
             for ti in 0..n_trans {
@@ -2974,10 +3005,12 @@ fn solve_dp_trie_point(
                     } else {
                         (trie.min_cost[vu] - trie.min_cost[u]).max(0.0)
                     };
-                    (ch_i as usize, vu, lm_scale * d, 2)
+                    let nl = if u == 0 { if ent.lead_sp == 4 { 5 } else { 3 } } else { 2 };
+                    (ch_i as usize, vu, lm_scale * d, nl)
                 } else if allow_sp_word && ti == (e1 - e0) {
                     let d = (trie.word_cost[u] - trie.min_cost[u]).max(0.0);
-                    (trie.space_id as usize, 0, lm_scale * d, 2)
+                    let nl = if ent.lead_sp == 3 { 4 } else { 2 };
+                    (trie.space_id as usize, 0, lm_scale * d, nl)
                 } else {
                     (trie.space_id as usize, 0, lm_scale * 1.0, 1)
                 };
@@ -3024,6 +3057,7 @@ fn solve_dp_trie_point(
                         prev_p: p_int,
                         trie_u: v,
                         lead_sp: n_lead,
+                        depth: ent.depth.saturating_add(1),
                         node: new_node,
                     };
                 } else {
@@ -3041,6 +3075,7 @@ fn solve_dp_trie_point(
                         prev_p: p_int,
                         trie_u: v,
                         lead_sp: n_lead,
+                        depth: ent.depth.saturating_add(1),
                         node: new_node,
                     });
                 }

@@ -1436,7 +1436,9 @@ def _py_dp_trie_box_mean(
     init_cost = float(cum_bg[k0_init])
     last_x = int(xs_int[-1])
     max_x = max(1, last_x + 1) if open_right else max(1, last_x + half_l + 1)
-    min_end = float(last_x) + 0.5 if open_right else (max(1.0, float(int(xs_int[-2]) - half_l - 1)) if n_cols >= 2 else 1.0)
+    act_cols = np.where(np.max(obs, axis=(0, 1)) > 0.04)[0]
+    last_act_k = int(act_cols[-1]) if act_cols.size else max(0, n_cols - 2)
+    min_end = float(last_x) + 0.5 if open_right else (max(1.0, float(int(xs_int[last_act_k]) - half_l - 1)) if n_cols >= 2 else 1.0)
     q = max(1, int(q))
     max_adv = float(np.max(np.maximum(advances, 1.0)))
     max_b = int(math.ceil(max_x * q)) + max(12, int(math.ceil(max_adv * q))) + 8
@@ -1486,7 +1488,7 @@ def _py_dp_trie_box_mean(
                 continue
             p_int = _round_even(pen)
             is_word_end = u > 0 and float(w_cost[u]) >= 0.0
-            if is_word_end and pen >= min_end and len(seq) >= len(pref_t) and (not suff_t or seq[-len(suff_t) :] == suff_t):
+            if is_word_end and lead_sp != 5 and pen >= min_end and len(seq) >= len(pref_t) and (not suff_t or seq[-len(suff_t) :] == suff_t):
                 if open_right:
                     tail = 0.0
                     if model == MODEL_EXACT:
@@ -1519,11 +1521,13 @@ def _py_dp_trie_box_mean(
                 if 0 <= ci < n_c:
                     vu = int(e_to[ei])
                     d = float(m_cost[vu]) if u == 0 else max(0.0, float(m_cost[vu]) - float(m_cost[u]))
-                    trans.append((ci, vu, float(lm_scale) * d, 2))
-            if is_word_end and 0 <= sp_id < n_c:
+                    nl = (5 if lead_sp == 4 else 3) if u == 0 else 2
+                    trans.append((ci, vu, float(lm_scale) * d, nl))
+            if is_word_end and lead_sp != 5 and 0 <= sp_id < n_c:
                 d = max(0.0, float(w_cost[u]) - float(m_cost[u]))
-                trans.append((sp_id, 0, float(lm_scale) * d, 2))
-            if u == 0 and lead_sp < 1 and len(seq) == 0 and 0 <= sp_id < n_c:
+                nl = 4 if lead_sp == 3 else 2
+                trans.append((sp_id, 0, float(lm_scale) * d, nl))
+            if u == 0 and lead_sp == 0 and len(seq) == 0 and 0 <= sp_id < n_c:
                 trans.append((sp_id, 0, float(lm_scale) * 1.0, 1))
             for ci, v, dlm, n_lead in trans:
                 if len(seq) < len(pref_t) and ci != pref_t[len(seq)]:
@@ -1624,6 +1628,12 @@ def _py_dp_trie_point(
     init_cost = gc["init_cost"]
     max_x = gc["max_x"]
     min_end = gc["min_end"]
+    if (not open_right) and obs.shape[2] >= 2:
+        act_cols = np.where(np.max(obs, axis=(0, 1)) > 0.04)[0]
+        last_act_k = int(act_cols[-1]) if act_cols.size else max(0, obs.shape[2] - 2)
+        end_pad = max(2, int(pert_r)) if model == MODEL_GMM_EXACT else 2
+        mean_adv = float(np.mean(gc["adv_f"]))
+        min_end = max(0.5 * mean_adv, float(int(xs_int[last_act_k]) - end_pad))
     adv_i = gc["adv_i"]
     k_of_x = gc["k_of_x"]
     _, n_rows, n_cols = obs.shape
@@ -1674,7 +1684,7 @@ def _py_dp_trie_point(
             p_u = max(0, p_int)
             ke = int(k_of_x[min(p_u, len(k_of_x) - 1)])
             is_word_end = u > 0 and float(w_cost[u]) >= 0.0
-            if is_word_end and pen >= min_end and len(seq) >= len(pref_t) and (not suff_t or seq[-len(suff_t) :] == suff_t):
+            if is_word_end and lead_sp != 5 and pen >= min_end and len(seq) >= len(pref_t) and (not suff_t or seq[-len(suff_t) :] == suff_t):
                 if model == MODEL_GMM_EXACT and pert_r > 0 and seq:
                     last_ci = seq[-1]
                     ke_bg = min(n_cols, max(ke, int(np.searchsorted(xs_int, p_int + pert_r + 1))))
@@ -1700,11 +1710,13 @@ def _py_dp_trie_point(
                 if 0 <= ci < n_c:
                     vu = int(e_to[ei])
                     d = float(m_cost[vu]) if u == 0 else max(0.0, float(m_cost[vu]) - float(m_cost[u]))
-                    trans.append((ci, vu, float(lm_scale) * d, 2))
-            if is_word_end and 0 <= sp_id < n_c:
+                    nl = (5 if lead_sp == 4 else 3) if u == 0 else 2
+                    trans.append((ci, vu, float(lm_scale) * d, nl))
+            if is_word_end and lead_sp != 5 and 0 <= sp_id < n_c:
                 d = max(0.0, float(w_cost[u]) - float(m_cost[u]))
-                trans.append((sp_id, 0, float(lm_scale) * d, 2))
-            if u == 0 and lead_sp < 1 and len(seq) == 0 and 0 <= sp_id < n_c:
+                nl = 4 if lead_sp == 3 else 2
+                trans.append((sp_id, 0, float(lm_scale) * d, nl))
+            if u == 0 and lead_sp == 0 and len(seq) == 0 and 0 <= sp_id < n_c:
                 trans.append((sp_id, 0, float(lm_scale) * 1.0, 1))
             for ci, v, dlm, n_lead in trans:
                 if len(seq) < len(pref_t) and ci != pref_t[len(seq)]:

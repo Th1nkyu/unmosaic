@@ -26,6 +26,7 @@ from unmosaic.kernel import (
     to_luma,
 )
 from unmosaic.lattice import rerank_and_join_lines, solve_cjk_or_mixed_lattice, solve_proportional_lattice
+from unmosaic.lm import en_word_nll
 from unmosaic.native import MODEL_CONTINUOUS_PSF, MODEL_EXACT, MODEL_GMM_EXACT, reset_native_loader
 from unmosaic.paths import _font_covers_charset, list_proportional_fonts, resolve_font
 from unmosaic.raster import get_variants, render_line
@@ -44,8 +45,8 @@ from unmosaic.stochastic import estimate_stochastic_spec, solve_stochastic_line
 
 
 def cross_script_score(local_rmse: float, alphabet_size: int, blocks_per_char: float) -> float:
-    """BIC-like complexity-penalized score preventing large CJK sets from hijacking short Latin."""
-    return float(local_rmse) + 1.8 * math.log2(max(2, alphabet_size)) / max(1.0, float(blocks_per_char))
+    """BIC-like complexity-penalized score preventing large CJK sets or packed gibberish from winning."""
+    return float(local_rmse) + 1.8 * math.log2(max(2, alphabet_size)) / max(0.25, float(blocks_per_char))
 
 
 def _load_luma(path: Path) -> np.ndarray:
@@ -524,17 +525,25 @@ def _solve_impl(
                     elif en_reg.metrics.log_likelihood is not None and zh_reg.metrics.log_likelihood is not None:
                         en_ex = en_cal.get("excess_nll_per_active")
                         zh_ex = zh_meta.get("excess_nll_per_active")
+                        en_is_trie = any(n.startswith("en_word_trie=") for n in en_reg.notes)
+                        en_prior = en_word_nll(en_reg.best_text) if en_is_trie else max(1, len(en_reg.best_text)) * math.log(len(en_cs))
+                        zh_prior = max(1, len(zh_reg.best_text)) * math.log(2000)
                         if en_ex is not None and zh_ex is not None:
-                            en_bic = float(en_ex) + 0.5 * max(1, len(en_reg.best_text)) * math.log(len(en_cs)) / max(1.0, float(en_cal.get("n_active", 1)))
-                            zh_bic = float(zh_ex) + 0.5 * max(1, len(zh_reg.best_text)) * math.log(2000) / max(1.0, float(zh_meta.get("n_active", 1)))
+                            en_bic = float(en_ex) + 0.5 * en_prior / max(1.0, float(en_cal.get("n_active", 1)))
+                            zh_bic = float(zh_ex) + 0.5 * zh_prior / max(1.0, float(zh_meta.get("n_active", 1)))
                         else:
-                            en_bic = -float(en_reg.metrics.log_likelihood) + 0.5 * max(1, len(en_reg.best_text)) * math.log(len(en_cs))
-                            zh_bic = -float(zh_reg.metrics.log_likelihood) + 0.5 * max(1, len(zh_reg.best_text)) * math.log(2000)
+                            en_bic = -float(en_reg.metrics.log_likelihood) + 0.5 * en_prior
+                            zh_bic = -float(zh_reg.metrics.log_likelihood) + 0.5 * zh_prior
                         zh_wins = zh_bic < en_bic
                     else:
-                        en_bpc = max(1.0, (box.w / max(1.0, float(spec.block_x))) / max(1, len(en_reg.best_text)))
-                        zh_bpc = max(1.0, (box.w / max(1.0, float(spec.block_x))) / max(1, len(zh_reg.best_text)))
-                        zh_wins = cross_script_score(zh_reg.metrics.rmse, 2000, zh_bpc) < cross_script_score(en_reg.metrics.rmse, len(en_cs), en_bpc)
+                        n_blks = box.w / max(1.0, float(spec.block_x))
+                        en_is_trie = any(n.startswith("en_word_trie=") for n in en_reg.notes)
+                        if en_is_trie:
+                            en_sc = cross_script_score(en_reg.metrics.rmse, 5000, max(0.25, n_blks / max(1, len(en_reg.best_text.split()))))
+                        else:
+                            en_sc = cross_script_score(en_reg.metrics.rmse, len(en_cs), max(0.25, n_blks / max(1, len(en_reg.best_text))))
+                        zh_bpc = max(0.25, n_blks / max(1, len(zh_reg.best_text)))
+                        zh_wins = cross_script_score(zh_reg.metrics.rmse, 2000, zh_bpc) < en_sc
 
                     winner, loser = (zh_reg, en_reg) if zh_wins else (en_reg, zh_reg)
                     loser_ll = loser.metrics.log_likelihood is not None
@@ -689,7 +698,9 @@ def _solve_impl(
                 tmp_path.unlink(missing_ok=True)
         else:
             up = run_unpixel(primary, redaction="mosaic", font=font, font_size=size, block_size=use_bs, charset=charset, prefix=prefix or None, frames=extra_frames or None, auto=(block is None and spec.block_x < 2), timeout=25.0)
-        if not up.get("ok") or not str(up.get("best_guess", "")).strip():
+        up_text = str(up.get("best_guess", "")).strip()
+        up_untrusted_bad = (not bool(up.get("trustworthy", False))) and float(up.get("best_score", 1.0)) > 0.04
+        if (not up.get("ok")) or (not up_text) or up_untrusted_bad:
             rgb_crop_frames = [rgb[box.y : box.y + box.h, box.x : box.x + box.w] for rgb in all_rgb]
             if charset or lang == "en":
                 use_cs = charset or "abcdefghijklmnopqrstuvwxyz0123456789 "
@@ -707,19 +718,33 @@ def _solve_impl(
                     lang="en", lm_weight=use_lm_weight, margin=margin, min_gap=min_gap,
                     rescorer=rescorer, phys_gate=phys_gate,
                 )
-                use_zh_fonts = [resolve_font("zh", explicit=font)] if (font is not None and _font_covers_charset(resolve_font("zh", explicit=font), "中")) else None
-                zh_reg_fb, _ = _solve_zh_with_ladder(
-                    rgb_crop_frames, spec, use_zh_fonts, 0.25 if lm_weight is None else float(lm_weight),
-                    allow_mixed=(lang == "mixed"),
-                    en_det_lock=((not en_reg_fb.escalated_to_stochastic) and (en_reg_fb.metrics.rmse / 255.0) <= 0.015),
-                )
-                en_bpc = max(1.0, (box.w / max(1.0, float(spec.block_x))) / max(1, len(en_reg_fb.best_text)))
-                zh_bpc = max(1.0, (box.w / max(1.0, float(spec.block_x))) / max(1, len(zh_reg_fb.best_text)))
-                fb_reg = zh_reg_fb if cross_script_score(zh_reg_fb.metrics.rmse, 2000, zh_bpc) < cross_script_score(en_reg_fb.metrics.rmse, len(en_cs), en_bpc) else en_reg_fb
-            fb_reg.region_id, fb_reg.box = rid, box
-            fb_reg.notes.append("unpixel_fallback=box_mean_lattice")
-            results_by_orig[orig_idx] = fb_reg
-            continue
+                en_is_clean_trie = any(n.startswith("en_word_trie=") for n in en_reg_fb.notes) and (en_reg_fb.metrics.rmse / 255.0) <= 0.010
+                if en_is_clean_trie:
+                    fb_reg = en_reg_fb
+                else:
+                    use_zh_fonts = [resolve_font("zh", explicit=font)] if (font is not None and _font_covers_charset(resolve_font("zh", explicit=font), "中")) else None
+                    zh_reg_fb, _ = _solve_zh_with_ladder(
+                        rgb_crop_frames, spec, use_zh_fonts, 0.25 if lm_weight is None else float(lm_weight),
+                        allow_mixed=(lang == "mixed"),
+                        en_det_lock=((not en_reg_fb.escalated_to_stochastic) and (en_reg_fb.metrics.rmse / 255.0) <= 0.015),
+                    )
+                    n_blks = box.w / max(1.0, float(spec.block_x))
+                    en_is_trie = any(n.startswith("en_word_trie=") for n in en_reg_fb.notes)
+                    en_sc = (
+                        cross_script_score(en_reg_fb.metrics.rmse, 5000, max(0.25, n_blks / max(1, len(en_reg_fb.best_text.split()))))
+                        if en_is_trie
+                        else cross_script_score(en_reg_fb.metrics.rmse, len(en_cs), max(0.25, n_blks / max(1, len(en_reg_fb.best_text))))
+                    )
+                    zh_bpc = max(0.25, n_blks / max(1, len(zh_reg_fb.best_text)))
+                    fb_reg = zh_reg_fb if cross_script_score(zh_reg_fb.metrics.rmse, 2000, zh_bpc) < en_sc else en_reg_fb
+            keep_fb = (not up.get("ok")) or (not up_text) or (
+                bool(fb_reg.best_text.strip()) and fb_reg.metrics.rmse <= float(up.get("best_score", 1.0)) * 255.0 + 1.0
+            )
+            if keep_fb:
+                fb_reg.region_id, fb_reg.box = rid, box
+                fb_reg.notes.append("unpixel_fallback=box_mean_lattice")
+                results_by_orig[orig_idx] = fb_reg
+                continue
         en_reg = _region_from_unpixel(box, spec, up, engine_label="unpixel.mosaic")
         en_reg.region_id = rid
         results_by_orig[orig_idx] = en_reg

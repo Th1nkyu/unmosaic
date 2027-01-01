@@ -49,8 +49,12 @@ def _load_local_ascii_terms() -> set[str]:
     return terms
 
 
+_EN_WORD_LOG_Z = math.log(sum(1.0 / (j + 10.0) for j in range(1, 10001)))
+_TOKEN_RUN_RE = re.compile(r"[\u0080-\uffff]|[A-Za-z0-9]+| +|[^A-Za-z0-9 \u0080-\uffff]+")
+
+
 class LocalNGramRescorer:
-    """Offline lightweight unigram + 49k WeChat bigram + English word-list scorer."""
+    """Offline lightweight unigram + 49k WeChat bigram + Zipfian English word-NLL scorer."""
 
     name = "local_ngram"
 
@@ -62,44 +66,59 @@ class LocalNGramRescorer:
         if not text:
             return 0.0
         lm = self._lm
+        use_en_words = lang in ("en", "ascii", "mixed", "auto") and bool(lm._en_word_rank)
         score = 0.0
-        prev2 = ""
-        prev = ""
-        for ch in text:
-            is_cjk = ord(ch) > 127
-            if is_cjk:
-                score += lm._zh_unigram.get(ch, lm._zh_floor)
-            elif ch.isdigit():
-                score += _DIGIT_UNIGRAM
-            elif ch.isalpha():
-                score += lm._en_unigram.get(ch.lower(), _EN_TRANSITION_UNIGRAM)
-            else:
-                score += _PUNCT_UNIGRAM
-            if prev:
-                prev_cjk = ord(prev) > 127
-                if prev_cjk and is_cjk:
-                    score += lm.bigram_logp(prev, ch)
-                elif (not prev_cjk) and (not is_cjk):
-                    score += lm.bigram_logp(prev, ch)
-                    if prev2 and ord(prev2) <= 127:
-                        score += 0.6 * lm.trigram_logp(prev2, prev, ch)
-                # Cross-script transitions (e.g. "明"->"3", "3"->"点", "ok"->"好") stay neutral (0.0).
-            prev2, prev = prev, ch
-
-        if lang in ("en", "ascii", "mixed", "auto") and (lm._en_words or self._local_terms):
-            log_denom = math.log(10001.0)
-            for tok in re.findall(r"[A-Za-z0-9]+", text.lower()):
-                r = lm._en_word_rank.get(tok)
-                if r is not None:
-                    w_z = max(0.0, (log_denom - math.log(float(r))) / log_denom)
-                    if len(tok) >= 3:
-                        score += 1.5 + 2.0 * w_z
-                    elif len(tok) == 2:
-                        score += 1.0 + 1.2 * w_z
-                    elif tok in ("a", "i"):
-                        score += 1.0
-                elif tok in self._local_terms:
-                    score += 1.2
+        prev_cjk = ""
+        prev_en_tok = ""
+        tokens = list(_TOKEN_RUN_RE.finditer(text))
+        for ti, m in enumerate(tokens):
+            seg = m.group(0)
+            if ord(seg[0]) > 127:
+                score += lm._zh_unigram.get(seg, lm._zh_floor)
+                if prev_cjk:
+                    score += lm.bigram_logp(prev_cjk, seg)
+                prev_cjk = seg
+                prev_en_tok = ""
+                continue
+            prev_cjk = ""
+            if seg[0] == " ":
+                if ti == 0 or ti == len(tokens) - 1:
+                    score += -2.0 * len(seg)
+                elif len(seg) > 1:
+                    score += -2.0 * (len(seg) - 1)
+                continue
+            if seg[0].isalnum():
+                low = seg.lower()
+                if use_en_words and low in lm._en_word_rank:
+                    r = lm._en_word_rank[low]
+                    score -= math.log(float(r) + 10.0) + _EN_WORD_LOG_Z
+                    if len(low) == 1:
+                        score -= 1.8
+                    if prev_en_tok and (low == prev_en_tok or (len(low) == 1 and len(prev_en_tok) == 1)):
+                        score -= 3.0
+                    prev_en_tok = low
+                    continue
+                # OOV ASCII token: char n-grams + penalty (digits stay light for mixed chat like "明天3点").
+                p2 = ""
+                p1 = ""
+                for ch in seg:
+                    if ch.isdigit():
+                        score += _DIGIT_UNIGRAM
+                    elif ch.isalpha():
+                        score += lm._en_unigram.get(ch.lower(), _EN_TRANSITION_UNIGRAM)
+                    else:
+                        score += _PUNCT_UNIGRAM
+                    if p1:
+                        score += lm.bigram_logp(p1, ch)
+                        if p2:
+                            score += 0.6 * lm.trigram_logp(p2, p1, ch)
+                    p2, p1 = p1, ch
+                if use_en_words and not low.isdigit():
+                    score += -7.5 if low in self._local_terms else -11.5
+                prev_en_tok = ""
+                continue
+            score += _PUNCT_UNIGRAM * len(seg)
+            prev_en_tok = ""
         return float(score)
 
     def score_candidates(self, candidates: list[str], *, lang: str) -> list[float]:

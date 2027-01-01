@@ -272,18 +272,34 @@ def _extract_blur_alpha_grid(
     norm_targets: list[np.ndarray],
     spec: DegradationSpec,
 ) -> tuple[NativeGrid, list[np.ndarray], np.ndarray, np.ndarray]:
-    """Nyquist-subsample a blurred text line into an alpha NativeGrid."""
+    """Nyquist-subsample and tightly crop a blurred text line into an alpha NativeGrid."""
     h, w = norm_targets[0].shape[:2]
     sig = max(0.5, float(spec.sigma_x))
     step = max(2, min(4, int(round(sig * 1.4))))
     fg_v, bg_v = float(spec.fg), float(spec.bg)
     contrast = max(1.0, abs(bg_v - fg_v))
-    xs_rel = np.arange(0, w, step, dtype=np.int32)
-    ys_rel = np.arange(0, h, step, dtype=np.int32)
-    alphas: list[np.ndarray] = []
+    xs_full = np.arange(0, w, step, dtype=np.int32)
+    ys_full = np.arange(0, h, step, dtype=np.int32)
+    full_alphas: list[np.ndarray] = []
+    union_act: np.ndarray | None = None
     for arr in norm_targets:
         a = (bg_v - arr) / contrast if fg_v < bg_v else (arr - bg_v) / contrast
-        alphas.append(np.clip(a, 0.0, 1.0)[np.ix_(ys_rel, xs_rel)].astype(np.float32))
+        sub = np.clip(a, 0.0, 1.0)[np.ix_(ys_full, xs_full)].astype(np.float32)
+        full_alphas.append(sub)
+        m = sub > 0.03
+        union_act = m if union_act is None else (union_act | m)
+    if union_act is not None and np.any(union_act):
+        pad = max(2, int(math.ceil(2.5 * sig / step)))
+        ar, ac = np.where(union_act)
+        r0 = max(0, int(ar.min()) - pad)
+        r1 = min(ys_full.size, int(ar.max()) + pad + 1)
+        c0 = max(0, int(ac.min()) - pad)
+        c1 = min(xs_full.size, int(ac.max()) + pad + 1)
+    else:
+        r0, r1, c0, c1 = 0, ys_full.size, 0, xs_full.size
+    alphas = [f[r0:r1, c0:c1] for f in full_alphas]
+    xs_rel = ((np.arange(c0, c1, dtype=np.int32) - c0) * step).astype(np.int32)
+    ys_rel = ((np.arange(r0, r1, dtype=np.int32) - r0) * step).astype(np.int32)
     ng = NativeGrid(
         obs_alphas=alphas, xs_rel=xs_rel, ys_rel=ys_rel,
         xs_nat=xs_rel, ys_nat=ys_rel, scale_x=1.0, scale_y=1.0,
@@ -504,10 +520,16 @@ def _filter_brs(
     pert_r: int = 0,
     check_blank: bool = True,
     has_descenders: bool = False,
+    diluted: bool = False,
 ) -> list[int]:
     obs_row_max = obs_alpha.max(axis=1)
     has_blank = check_blank and obs_alpha.shape[0] >= 3 and float(obs_alpha[0].max()) < 0.04 and float(obs_alpha[-1].max()) < 0.04
-    row_max = sprites.max(axis=(0, 2))
+    sp_rmax = sprites.max(axis=2)
+    row_max = sp_rmax.max(axis=0)
+    q25_row: np.ndarray | None = None
+    if diluted and pert_r <= 0:
+        non_empty = sp_rmax.max(axis=1) > 0.05
+        q25_row = np.percentile(sp_rmax[non_empty], 25, axis=0) if np.any(non_empty) else row_max
     out: list[int] = []
     for br_i in cand_brs:
         ys_br = base_y - br_i + ys_rel
@@ -523,9 +545,14 @@ def _filter_brs(
                 row_thr = 0.5 if check_blank else 0.15
                 min_sp_thr = 0.35 if check_blank else 0.05
                 for ri in range(obs_alpha.shape[0]):
-                    if float(obs_row_max[ri]) > row_thr:
-                        yr = int(ys_br[ri])
+                    yr = int(ys_br[ri])
+                    obs_r = float(obs_row_max[ri])
+                    if obs_r > row_thr:
                         if yr < 0 or yr >= h_g or float(row_max[yr]) <= min_sp_thr:
+                            ok = False
+                            break
+                    elif q25_row is not None and obs_r < 0.08:
+                        if 0 <= yr < h_g and float(q25_row[yr]) > obs_r + 0.07:
                             ok = False
                             break
         else:
@@ -739,8 +766,17 @@ def _cand_sizes_for_bo(
         row_thr = 0.04 if is_diluted else 0.06
         act_rows = max(1, int(np.count_nonzero(obs_alpha.max(axis=1) > row_thr)))
         h_ink = max(bx * (1.2 if act_rows <= 2 else 2.0), (act_rows - 0.25) * by)
-        sz_mults = (0.75, 0.82, 0.95, 1.05, 1.18, 1.28, 1.45) if is_diluted else ((0.75, 0.92, 1.1, 1.28, 1.5) if act_rows <= 2 else (0.75, 0.92, 1.1, 1.28))
-        base_sizes = tuple(sorted({max(10.0, float(int(round(h_ink * m)))) for m in sz_mults}))
+        if is_diluted:
+            lo_sz = max(10, int(round(h_ink * 0.60)))
+            hi_sz = max(lo_sz + 2, int(round(h_ink * 1.38)))
+            if lo_sz <= 18:
+                base_sizes = tuple(list(range(lo_sz, min(hi_sz, 20) + 1)) + list(range(22, hi_sz + 1, 2)))
+            else:
+                sz_mults = (0.75, 0.85, 0.95, 1.05, 1.18, 1.30)
+                base_sizes = tuple(sorted({max(10.0, float(int(round(h_ink * m)))) for m in sz_mults}))
+        else:
+            sz_mults = (0.75, 0.92, 1.1, 1.28, 1.5) if act_rows <= 2 else (0.75, 0.92, 1.1, 1.28)
+            base_sizes = tuple(sorted({max(10.0, float(int(round(h_ink * m)))) for m in sz_mults}))
     return sorted({float(int(round(s * sc))) for s in base_sizes}) if abs(bo - bx) > 1e-4 else list(base_sizes)
 
 
@@ -1373,6 +1409,7 @@ def solve_proportional_lattice(
         cand_brs = br_grid if br_grid is not None else _filter_brs(
             obs_sub, sp, g_cur.ys_rel, by_g, hg, list(range(br_lo, br_hi + 1)),
             pert_r=pert_r, check_blank=(model == MODEL_EXACT and not use_linear_conv), has_descenders=has_desc,
+            diluted=use_box_mean,
         )
         sx_arr = np.array(sx_grid, dtype=np.int32)
         sx_center = float(sx_arr[sx_arr.size // 2]) if sx_arr.size else 0.0
@@ -1887,10 +1924,11 @@ def solve_proportional_lattice(
                 charset, float(dp_sx), float(dp_br), win_g.xs_rel, win_g.ys_rel, additive=True,
             )
             phys_true = r_true * r_true * n_pix
-            rescored.append((tot_p, phys_true, txt_p))
-        rescored.sort(key=lambda t: t[1])
+            tot_true = (phys_true + trie_lm_scale * en_word_nll(txt_p)) if en_trie is not None else tot_p
+            rescored.append((tot_true, phys_true, txt_p))
+        rescored.sort(key=lambda t: t[0] if en_trie is not None else t[1])
         pool_items = rescored + pool_items[32:]
-    phys_only_text = pool_items[0][2] if pool_items else ""
+    phys_only_text = min(pool_items, key=lambda t: t[1])[2] if pool_items else ""
     notes: list[str] = [
         f"font={win_fp.name}",
         f"size={best_cfg['size']}",
@@ -1926,10 +1964,15 @@ def solve_proportional_lattice(
             {"text": txt, "phys_cost": phys, **({"alpha_rmse": _metric_from_cost(phys, MODEL_EXACT, n_pix)} if model == MODEL_EXACT else {})}
             for _, phys, txt in pool_items
         ]
+        min_rmse_p = _metric_from_cost(min(t[1] for t in pool_items), MODEL_EXACT, n_pix) if model == MODEL_EXACT else 0.0
         eff_pg = phys_gate if phys_gate is not None else (
-            max(0.003, 0.35 * _metric_from_cost(pool_items[0][1], MODEL_EXACT, n_pix))
-            if (model == MODEL_EXACT and use_box_mean)
-            else None
+            max(0.008, 0.50 * min_rmse_p)
+            if (model == MODEL_EXACT and (en_trie is not None or used_post_trie))
+            else (
+                max(0.003, 0.35 * min_rmse_p)
+                if (model == MODEL_EXACT and use_box_mean)
+                else None
+            )
         )
         ranked, honest_text, _gate = rescore_with_physical_gate(
             in_cands, model=model, n_active_blocks=max(1, n_active), lm_weight=lm_weight,
@@ -2538,6 +2581,7 @@ def solve_cjk_or_mixed_lattice(
                     oa, sp_s, g_cur.ys_rel, by_s, hg_s,
                     list(range(br_lo, br_hi + 1, 1 if model == MODEL_EXACT else 2)),
                     pert_r=use_pert_r, check_blank=(model == MODEL_EXACT and not use_box_mean),
+                    diluted=use_box_mean,
                 )
                 sx_arr = np.arange(sx_lo1, sx_hi, 1 if model == MODEL_EXACT else 2, dtype=np.int32)
                 jobs_sx: list[int] = []

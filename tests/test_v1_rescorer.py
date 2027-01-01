@@ -50,6 +50,11 @@ def test_local_ngram_mixed_scoring():
     bad = r.score_text("明㬼3龗", lang="auto")
     assert mixed > bad + 10.0
 
+    # Unified Zipfian word-NLL ranks fluent EN above thin-stem / 1-char spam
+    assert r.score_text("this is a test example", lang="en") > r.score_text("i sir i or re er so to re", lang="en")
+    assert r.score_text("this is a test example", lang="en") > r.score_text("a a a a a", lang="en")
+    assert r.score_text("hello world", lang="en") > r.score_text("xqzjk wprld", lang="en") + 10.0
+
 
 def test_hard_physical_gate_blocks_fluent_hallucination_sse_and_nll():
     rescorer = LocalNGramRescorer()

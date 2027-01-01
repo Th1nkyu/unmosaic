@@ -292,3 +292,13 @@ def test_dp_trie_parity_rust_vs_numpy():
         for (rt, rp, rs, _), (pt, pp, ps, _) in zip(vw_r, vw_p):
             assert rs == ps, f"trie vw seq bw={bw} model={model}: {rs} vs {ps}"
             assert abs(rt - pt) <= 1e-4 and abs(rp - pp) <= 1e-4
+
+    # Trailing blank column exercises active-ink min_end parity in both box_mean and point kernels.
+    obs_pad = obs.copy()
+    obs_pad[:, :, -1] = 0.0
+    for bw in (9, 0):
+        xr_use = np.arange(-9, -9 + 8 * 9, 9, dtype=np.int32) if bw > 0 else xr
+        kw = dict(grad2=g2, model=MODEL_EXACT, pert_r=0, sigma_obs=0.07, sigma_pos=0.4, q=2, lm_scale=0.08, box_mean_w=bw, beam_k=24)
+        sc_r = dp_trie_batch_score(obs_pad, xr_use, yr, sp, adv, by, xp, sx_arr, br_arr, trie, **kw)
+        sc_p = dp_trie_batch_score(obs_pad, xr_use, yr, sp, adv, by, xp, sx_arr, br_arr, trie, force_python=True, **kw)
+        assert np.allclose(sc_r, sc_p, rtol=1e-4, atol=1e-4), f"trailing blank bw={bw} r={sc_r} p={sc_p}"

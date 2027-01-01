@@ -221,7 +221,7 @@ def build_en_word_trie(charset: str, max_words: int = 5000) -> dict[str, Any] | 
                 children.append({})
                 word_cost_l.append(-1.0)
             u = v
-        word_cost_l[u] = math.log(r + 10.0) + log_z
+        word_cost_l[u] = math.log(r + 10.0) + log_z + (1.8 if len(w) == 1 else 0.0)
 
     n_nodes = len(children)
     min_cost_l = [math.inf] * n_nodes
@@ -273,7 +273,14 @@ def en_word_nll(text: str, max_words: int = 5000) -> float:
     log_z = math.log(z)
     oov = math.log(len(words) + 100.0) + log_z + 2.0
     total = 0.0
+    prev_tok = ""
     for tok in text.lower().split():
         r = rank.get(tok)
-        total += (math.log(r + 10.0) + log_z) if r is not None else oov
+        if r is not None:
+            total += math.log(r + 10.0) + log_z + (1.8 if len(tok) == 1 else 0.0)
+        else:
+            total += oov
+        if prev_tok and (tok == prev_tok or (len(tok) == 1 and len(prev_tok) == 1)):
+            total += 3.0
+        prev_tok = tok
     return float(total)
