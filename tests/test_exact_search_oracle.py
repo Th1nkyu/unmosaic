@@ -13,7 +13,7 @@ def test_exhaustive_oracle_ranks_exact_render_first():
     ys_rel = np.asarray([0], dtype=np.int32)
 
     target = np.zeros((1, 5), dtype=np.float32)
-    target[0, 1] = 1.0
+    target[0, 0] = 1.0
     target[0, 4] = 1.0
 
     ranked = exhaustive_physical_rank(
