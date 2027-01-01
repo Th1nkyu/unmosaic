@@ -815,14 +815,14 @@ def solve_proportional_lattice(
 
     def _score_batch(obs_s: np.ndarray, xr_s: np.ndarray, yr_s: np.ndarray, sp_s: np.ndarray, adv_s: np.ndarray,
                      g2_s: np.ndarray | None, by_s: int, xp_s: int, sx_a: np.ndarray, br_a: np.ndarray,
-                     *, q: int, bm_w: int, beam_k: int, open_right: bool = False) -> np.ndarray:
+                     *, q: int, bm_w: int, beam_k: int, open_right: bool = False, best_bound: float = INF_COST) -> np.ndarray:
         if en_trie is not None:
             return dp_trie_batch_score(obs_s, xr_s, yr_s, sp_s, adv_s, by_s, xp_s, sx_a, br_a, en_trie,
                                        grad2=g2_s, model=model, pert_r=pert_r, sigma_obs=sigma_obs, sigma_pos=sigma_pos,
-                                       q=q, open_right=open_right, lm_scale=trie_lm_scale, box_mean_w=bm_w, beam_k=beam_k)
+                                       q=q, open_right=open_right, lm_scale=trie_lm_scale, box_mean_w=bm_w, beam_k=beam_k, best_bound=best_bound)
         return dp_batch_score(obs_s, xr_s, yr_s, sp_s, adv_s, by_s, xp_s, sx_a, br_a,
                               grad2=g2_s, model=model, pert_r=pert_r, sigma_obs=sigma_obs, sigma_pos=sigma_pos,
-                              q=q, open_right=open_right, box_mean_w=bm_w, beam_k=beam_k)
+                              q=q, open_right=open_right, box_mean_w=bm_w, beam_k=beam_k, best_bound=best_bound)
 
     def _local_rp(rsx0: int, rbr0: int, r_bo: float) -> list[tuple[int, int]]:
         rbm_w = blur_bm_w if is_blur else (max(1, int(round(r_bo))) if use_box_mean else 0)
@@ -954,7 +954,11 @@ def solve_proportional_lattice(
         if not ep:
             continue
         sx_a, br_a = np.array([p[0] for p in ep], dtype=np.int32), np.array([p[1] for p in ep], dtype=np.int32)
-        scores = _score_batch(obs_stack, g_cur.xs_rel, g_cur.ys_rel, sp, adv, g2, by_g, xp_g, sx_a, br_a, q=coarse_q, bm_w=blur_bm_w if is_blur else (max(1, int(round(bo))) if use_box_mean else 0), beam_k=24 if en_trie is not None else (10 if use_linear_conv else 16))
+        bb_s2 = INF_COST
+        if not is_full_block_stoch and best_cost < INF_COST * 0.5:
+            bb_s2 = (best_cost * 1.15 + 0.005) if en_trie is not None else (best_cost * 1.35 + (0.015 * n_pix if model == MODEL_EXACT else 3.0))
+        bm_w_c = blur_bm_w if is_blur else (max(1, int(round(bo))) if use_box_mean else 0)
+        scores = _score_batch(obs_stack, g_cur.xs_rel, g_cur.ys_rel, sp, adv, g2, by_g, xp_g, sx_a, br_a, q=coarse_q, bm_w=bm_w_c, beam_k=24 if en_trie is not None else (10 if use_linear_conv else 16), best_bound=bb_s2)
         bi = int(np.argmin(scores))
         sc_val = float(scores[bi])
         if sc_val >= INF_COST * 0.5:
@@ -982,8 +986,10 @@ def solve_proportional_lattice(
                     if pair_s not in picked:
                         picked.append(pair_s)
                 stoch_top_pairs = picked
-            if en_trie is not None and model == MODEL_EXACT and calibration is None and metric_val <= 0.003:
-                break
+            if en_trie is not None and model == MODEL_EXACT and calibration is None and metric_val <= 0.012:
+                chk_p = dp_trie_variable_width(obs_stack, g_cur.xs_rel, g_cur.ys_rel, sp, adv, by_g, xp_g, int(sx_a[bi]), int(br_a[bi]), en_trie, grad2=g2, model=MODEL_EXACT, q=coarse_q, lm_scale=trie_lm_scale, box_mean_w=bm_w_c, beam_k=48, top_k=1, max_len=max(16, int(obs_alpha.shape[1]) * 2))
+                if chk_p and _metric_from_cost(chk_p[0][1], MODEL_EXACT, n_pix) <= 0.0025:
+                    break
 
     win_fp, win_sz, win_nh, win_g, win_bo = Path(best_cfg["font_path"]), float(best_cfg["size"]), bool(best_cfg["no_hint"]), best_cfg["native_grid"], float(best_cfg["b_orig"])
     c_sx, c_br = int(round(float(best_cfg["sx0"]))), int(round(float(best_cfg["base_rel"])))
@@ -1480,6 +1486,7 @@ def solve_cjk_or_mixed_lattice(
     cand_fonts = [Path(calibration["font_path"])] if calibration is not None else ([fp for fp in _cjk_point_fonts(font_paths) if float(render_sprite_bank(fp, 24.0, "中", no_hint=False)[0].max()) > 0.1] or _cjk_point_fonts(None)[:1])
     s1_chars = charset[: min(500 if model == MODEL_EXACT else 250, len(charset))]
     s1_ranked: list[tuple[float, Path, int, bool, NativeGrid, int, int, int]] = []
+    s1_top3: list[float] = []
     for g_cur in cand_grids:
         obs_st = np.stack(g_cur.obs_alphas, axis=0).astype(np.float32)
         oa, step_nat = obs_st[0], _grid_step(g_cur, bx)
@@ -1529,9 +1536,15 @@ def solve_cjk_or_mixed_lattice(
                             jobs_br.append(br_i)
                             jobs_nc.append(n_ch)
                 if jobs_sx:
-                    tots, _, _ = cjk_slot_batch(obs_st, g_cur.xs_rel, g_cur.ys_rel, sp_s, by_s, xp_s, adv, np.array(jobs_sx, dtype=np.int32), np.array(jobs_br, dtype=np.int32), np.array(jobs_nc, dtype=np.int32), grad2=g2_s, model=model, pert_r=use_pert_r, sigma_obs=sigma_obs, sigma_pos=sigma_pos, pen_n=pen_n, box_mean_w=bm_w1, k_slot=24)
+                    bb_s1 = (s1_top3[2] + 1e-3) if len(s1_top3) >= 3 else INF_COST
+                    tots, _, _ = cjk_slot_batch(obs_st, g_cur.xs_rel, g_cur.ys_rel, sp_s, by_s, xp_s, adv, np.array(jobs_sx, dtype=np.int32), np.array(jobs_br, dtype=np.int32), np.array(jobs_nc, dtype=np.int32), grad2=g2_s, model=model, pert_r=use_pert_r, sigma_obs=sigma_obs, sigma_pos=sigma_pos, pen_n=pen_n, box_mean_w=bm_w1, k_slot=24, best_bound=bb_s1)
                     bi = int(np.argmin(tots))
-                    s1_ranked.append((float(tots[bi]), fp, sz, nh_s1, g_cur, jobs_sx[bi], jobs_br[bi], jobs_nc[bi]))
+                    tv = float(tots[bi])
+                    if tv < INF_COST * 0.5:
+                        s1_top3.append(tv)
+                        s1_top3.sort()
+                        del s1_top3[3:]
+                    s1_ranked.append((tv, fp, sz, nh_s1, g_cur, jobs_sx[bi], jobs_br[bi], jobs_nc[bi]))
 
     s1_ranked.sort(key=lambda t: t[0])
     best_cfg_score, best_tuple, seen_s2 = INF_COST, None, set()
@@ -1553,7 +1566,7 @@ def solve_cjk_or_mixed_lattice(
                 adv = float(np.median(adv_f[: min(50, len(adv_f))]))
                 n_opts = [int(count)] if count is not None else sorted({max(1, n_ch_c - 1), n_ch_c, n_ch_c + 1})
                 j_sx, j_br, j_nc = zip(*[(sx0, br, n_ch) for br in range(max(4, br_c - 2), br_c + 3) for sx0 in range(max(-(bm_w2 // 2), sx0_c - 2), sx0_c + 3) for n_ch in n_opts])
-                tots, _, _ = cjk_slot_batch(obs_st, g_cur.xs_rel, g_cur.ys_rel, sp_f, by_f, xp_f, adv, np.array(j_sx, dtype=np.int32), np.array(j_br, dtype=np.int32), np.array(j_nc, dtype=np.int32), grad2=g2_f, model=model, pert_r=use_pert_r, sigma_obs=sigma_obs, sigma_pos=sigma_pos, pen_n=pen_n, box_mean_w=bm_w2, k_slot=64)
+                tots, _, _ = cjk_slot_batch(obs_st, g_cur.xs_rel, g_cur.ys_rel, sp_f, by_f, xp_f, adv, np.array(j_sx, dtype=np.int32), np.array(j_br, dtype=np.int32), np.array(j_nc, dtype=np.int32), grad2=g2_f, model=model, pert_r=use_pert_r, sigma_obs=sigma_obs, sigma_pos=sigma_pos, pen_n=pen_n, box_mean_w=bm_w2, k_slot=64, best_bound=(best_cfg_score + 1e-3 if best_cfg_score < INF_COST * 0.5 else INF_COST))
                 bi = int(np.argmin(tots))
                 if float(tots[bi]) < best_cfg_score:
                     best_cfg_score = float(tots[bi])

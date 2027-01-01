@@ -90,11 +90,13 @@ def prep_sprites(sprites: np.ndarray, bh: int = 1, bw: int = 1, *, compute_grad2
     return out_sp, out_g2
 
 
-def dp_batch_score(obs_stack: np.ndarray, xs_rel: np.ndarray, ys_rel: np.ndarray, sprites: np.ndarray, advances: np.ndarray, base_y: int, x_pad: int, sx0_arr: np.ndarray, br_arr: np.ndarray, *, grad2: np.ndarray | None = None, model: int = MODEL_EXACT, pert_r: int = 0, sigma_obs: float = 0.06, sigma_pos: float = 0.45, q: int = 2, open_right: bool = False, char_unigram: np.ndarray | None = None, lm_weight: float = 0.0, box_mean_w: int = 0, beam_k: int = 12, max_threads: int = 12) -> np.ndarray:
+def dp_batch_score(obs_stack: np.ndarray, xs_rel: np.ndarray, ys_rel: np.ndarray, sprites: np.ndarray, advances: np.ndarray, base_y: int, x_pad: int, sx0_arr: np.ndarray, br_arr: np.ndarray, *, grad2: np.ndarray | None = None, model: int = MODEL_EXACT, pert_r: int = 0, sigma_obs: float = 0.06, sigma_pos: float = 0.45, q: int = 2, open_right: bool = False, char_unigram: np.ndarray | None = None, lm_weight: float = 0.0, box_mean_w: int = 0, beam_k: int = 12, max_threads: int = 12, best_bound: float = INF_COST) -> np.ndarray:
     obs, xr, yr, sp, g2, adv, sxs, brs, uni = _f32(obs_stack), _i32(xs_rel), _i32(ys_rel), _f32(sprites), _f32(grad2), _f32(advances), _i32(sx0_arr), _i32(br_arr), _f32(char_unigram)
     out = np.full(int(sxs.size), INF_COST, dtype=np.float32)
     if sxs.size == 0 or obs.size == 0 or sp.size == 0:
         return out
+    if best_bound < INF_COST * 0.5:
+        out[0] = np.float32(best_bound)
     lib = _require_lib()
     common = (_pf(obs), *obs.shape, _pi(xr), _pi(yr), _pf(sp), _pf(g2), _pf(adv), *sp.shape, int(base_y), int(x_pad), _pi(sxs), _pi(brs), int(sxs.size), int(model), int(pert_r), float(sigma_obs), float(sigma_pos), int(q), 1 if open_right else 0, _pf(uni), float(lm_weight))
     rc = lib.unmosaic_dp_box_mean_batch_score(*common, int(box_mean_w), int(beam_k), int(max_threads), _pf(out)) if box_mean_w > 0 else lib.unmosaic_dp_batch_score(*common, int(max_threads), _pf(out))
@@ -123,11 +125,13 @@ def dp_variable_width(obs_stack: np.ndarray, xs_rel: np.ndarray, ys_rel: np.ndar
     return [(float(out_tot[i]), float(out_phys[i]), out_seqs[i, : int(out_lens[i])].tolist(), int(out_ss[i])) for i in range(int(out_cnt.value))]
 
 
-def cjk_slot_batch(obs_stack: np.ndarray, xs_rel: np.ndarray, ys_rel: np.ndarray, sprites: np.ndarray, base_y: int, x_pad: int, adv: float, sx0_arr: np.ndarray, br_arr: np.ndarray, n_chars_arr: np.ndarray, *, grad2: np.ndarray | None = None, model: int = MODEL_EXACT, pert_r: int = 0, sigma_obs: float = 0.06, sigma_pos: float = 0.45, pen_n: float = 0.0, return_matrix: bool = False, box_mean_w: int = 0, k_slot: int = 48, max_threads: int = 12) -> tuple[np.ndarray, np.ndarray | None, float]:
+def cjk_slot_batch(obs_stack: np.ndarray, xs_rel: np.ndarray, ys_rel: np.ndarray, sprites: np.ndarray, base_y: int, x_pad: int, adv: float, sx0_arr: np.ndarray, br_arr: np.ndarray, n_chars_arr: np.ndarray, *, grad2: np.ndarray | None = None, model: int = MODEL_EXACT, pert_r: int = 0, sigma_obs: float = 0.06, sigma_pos: float = 0.45, pen_n: float = 0.0, return_matrix: bool = False, box_mean_w: int = 0, k_slot: int = 48, max_threads: int = 12, best_bound: float = INF_COST) -> tuple[np.ndarray, np.ndarray | None, float]:
     obs, xr, yr, sp, g2, sxs, brs, ncs = _f32(obs_stack), _i32(xs_rel), _i32(ys_rel), _f32(sprites), _f32(grad2), _i32(sx0_arr), _i32(br_arr), _i32(n_chars_arr)
     out_t, c_unc = np.full(int(sxs.size), INF_COST, dtype=np.float32), _F(0.0)
     if sxs.size == 0 or obs.size == 0 or sp.size == 0:
         return out_t, None, 0.0
+    if not return_matrix and best_bound < INF_COST * 0.5:
+        out_t[0] = np.float32(best_bound)
     lib = _require_lib()
     common = (_pf(obs), *obs.shape, _pi(xr), _pi(yr), _pf(sp), _pf(g2), *sp.shape, int(base_y), int(x_pad), float(adv), _pi(sxs), _pi(brs), _pi(ncs), int(sxs.size), int(model), int(pert_r), float(sigma_obs), float(sigma_pos), float(pen_n))
     if box_mean_w > 0 and not return_matrix:
@@ -146,11 +150,13 @@ def _trie_args(t: dict[str, Any]) -> tuple[Any, ...]:
     return _pi(eo), _pi(ec), _pi(et), _pf(wc), _pf(mc), int(t["n_nodes"]), int(ec.size), int(t["space_id"])
 
 
-def dp_trie_batch_score(obs_stack: np.ndarray, xs_rel: np.ndarray, ys_rel: np.ndarray, sprites: np.ndarray, advances: np.ndarray, base_y: int, x_pad: int, sx0_arr: np.ndarray, br_arr: np.ndarray, trie: dict[str, Any], *, grad2: np.ndarray | None = None, model: int = MODEL_EXACT, pert_r: int = 0, sigma_obs: float = 0.06, sigma_pos: float = 0.45, q: int = 2, open_right: bool = False, lm_scale: float = 0.05, box_mean_w: int = 0, beam_k: int = 24, max_threads: int = 12) -> np.ndarray:
+def dp_trie_batch_score(obs_stack: np.ndarray, xs_rel: np.ndarray, ys_rel: np.ndarray, sprites: np.ndarray, advances: np.ndarray, base_y: int, x_pad: int, sx0_arr: np.ndarray, br_arr: np.ndarray, trie: dict[str, Any], *, grad2: np.ndarray | None = None, model: int = MODEL_EXACT, pert_r: int = 0, sigma_obs: float = 0.06, sigma_pos: float = 0.45, q: int = 2, open_right: bool = False, lm_scale: float = 0.05, box_mean_w: int = 0, beam_k: int = 24, max_threads: int = 12, best_bound: float = INF_COST) -> np.ndarray:
     obs, xr, yr, sp, g2, adv, sxs, brs = _f32(obs_stack), _i32(xs_rel), _i32(ys_rel), _f32(sprites), _f32(grad2), _f32(advances), _i32(sx0_arr), _i32(br_arr)
     out = np.full(int(sxs.size), INF_COST, dtype=np.float32)
     if sxs.size == 0 or obs.size == 0 or sp.size == 0:
         return out
+    if best_bound < INF_COST * 0.5:
+        out[0] = np.float32(best_bound)
     rc = _require_lib().unmosaic_dp_trie_batch_score(_pf(obs), *obs.shape, _pi(xr), _pi(yr), _pf(sp), _pf(g2), _pf(adv), *sp.shape, int(base_y), int(x_pad), _pi(sxs), _pi(brs), int(sxs.size), int(model), int(pert_r), float(sigma_obs), float(sigma_pos), int(q), 1 if open_right else 0, *_trie_args(trie), float(lm_scale), int(box_mean_w), int(beam_k), int(max_threads), _pf(out))
     if rc != 0:
         raise RuntimeError(f"dp_trie_batch_score failed with rc={rc}")

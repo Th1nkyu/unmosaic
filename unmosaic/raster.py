@@ -17,6 +17,8 @@ from unmosaic.paths import CACHE_DIR, MOSAIC_LENS_DIR, WECHAT_MOSAIC_DIR, _resol
 _MOD_CACHE: dict[str, Any] = {}
 _FT_FACE_CACHE: dict[str, Any] = {}
 _SPRITE_BANK_CACHE: OrderedDict[tuple[Any, ...], tuple[np.ndarray, np.ndarray, np.ndarray | None, int, int, int, int]] = OrderedDict()
+_RAW_PREFIX_CACHE: OrderedDict[tuple[Any, ...], tuple[str, np.ndarray, np.ndarray]] = OrderedDict()
+_U8_F32 = (np.arange(256, dtype=np.float32) * (1.0 / 255.0))
 _DW_FAMILY_EXACT = {"msyh.ttc": "Microsoft YaHei", "msjh.ttc": "Microsoft JhengHei", "simhei.ttf": "SimHei", "simsun.ttc": "SimSun", "deng.ttf": "DengXian", "simkai.ttf": "KaiTi", "simfang.ttf": "FangSong", "segoeui.ttf": "Segoe UI", "arial.ttf": "Arial", "calibri.ttf": "Calibri", "consola.ttf": "Consolas", "cour.ttf": "Courier New"}
 _FULL_CJK = "".join(chr(c) for c in range(0x4E00, 0x9FFF + 1))
 _LOWER = "abcdefghijklmnopqrstuvwxyz"
@@ -61,9 +63,9 @@ def _ft_bitmap_to_u8(glyph: Any) -> np.ndarray | None:
     b = glyph._FT_GlyphSlot.contents.bitmap
     if b.rows <= 0 or b.width <= 0 or not b.buffer:
         return None
-    raw = np.ctypeslib.as_array(b.buffer, shape=(b.rows, abs(b.pitch)))
+    raw = np.frombuffer(ctypes.string_at(b.buffer, b.rows * abs(b.pitch)), dtype=np.uint8).reshape(b.rows, abs(b.pitch))
     if b.pitch < 0: raw = raw[::-1]
-    return (np.unpackbits(raw, axis=1)[:, : b.width] * 255).astype(np.uint8) if b.pixel_mode == ft.FT_PIXEL_MODE_MONO else np.ascontiguousarray(raw[:, : b.width], dtype=np.uint8)
+    return (np.unpackbits(raw, axis=1)[:, : b.width] * 255).astype(np.uint8) if b.pixel_mode == ft.FT_PIXEL_MODE_MONO else raw[:, : b.width]
 
 
 def _box_mean_2d(sprites: np.ndarray, bh: int, bw: int) -> np.ndarray:
@@ -91,48 +93,69 @@ def render_sprite_bank(font_path: Path | str, size: float, charset: str, *, no_h
     x_pad = max(10, bm_w + 2, bpad)
     h_g, w_g = max(48, int(math.ceil(sz_f)) + 2 * max(bm_h, bpad) + 32), max(40, int(math.ceil(sz_f)) + x_pad + max(bm_w, bpad) + 14)
     base_y, n = int(round(h_g * 0.72)), len(charset)
-    sprites, advances = np.zeros((n, h_g, w_g), dtype=np.float32), np.zeros(n, dtype=np.float32)
-    if backend == "directwrite":
-        fam, csz = directwrite_family_exact(fp), int(round(sz_f))
-        if fam is None:
-            raise ValueError(f"Font {fp.name!r} has no exact DirectWrite family mapping")
-        if not (10 <= csz <= 42):
-            raise ValueError(f"DirectWrite size {csz} outside supported range [10, 42]")
-        dw, gh = _dwrite_mod(), csz + (csz + 2) // 3 + 2
-        stride = csz * gh * 3
-        for st in range(0, n, 2048):
-            chunk = charset[st : st + 2048]
-            raw = dw.subpixels(chunk, csz, fam, 400)
-            for i in range(len(chunk)):
-                advances[st + i] = float(csz)
-                _blit(sprites[st + i], np.frombuffer(raw[i * stride : (i + 1) * stride], dtype=np.uint8).reshape(gh, csz, 3).astype(np.float32).mean(axis=2) / 255.0, x_pad, base_y - csz)
-    elif backend == "pillow":
-        font = ImageFont.truetype(rp_str, max(1, int(round(sz_f))))
-        for idx, ch in enumerate(charset):
-            im = Image.new("L", (w_g, h_g), 0); ImageDraw.Draw(im).text((float(x_pad), float(base_y)), ch, fill=255, font=font, anchor="ls")
-            sprites[idx], advances[idx] = np.asarray(im, dtype=np.float32) / 255.0, max(1.0, float(font.getlength(ch)))
-    elif backend == "freetype":
-        from freetype.raw import FT_Outline_Embolden, FT_Set_Transform
-        face = _get_ft_face(rp_str)
-        face.set_char_size(0, int(round(sz_f * 64.0)), 72, 72) if (no_hint or not sz_f.is_integer()) else face.set_pixel_sizes(0, int(sz_f))
-        FT_Set_Transform(face._FT_Face, None, ctypes.byref(ft.Vector(int(round(p.subpixel_dx * 64.0)), int(round(-p.subpixel_dy * 64.0))))) if (p.subpixel_dx or p.subpixel_dy) else FT_Set_Transform(face._FT_Face, None, None)
-        flags, emb = (ft.FT_LOAD_NO_HINTING if no_hint else ft.FT_LOAD_TARGET_NORMAL) | ft.FT_LOAD_NO_BITMAP, p.embolden > 1e-6
-        emb_s = int(round(float(p.embolden) * 64.0))
-        for idx, ch in enumerate(charset):
-            if emb:
-                face.load_char(ch, ft.FT_LOAD_DEFAULT | flags)
-                if face.glyph.format == ft.FT_GLYPH_FORMAT_OUTLINE:
-                    FT_Outline_Embolden(ctypes.byref(face._FT_Face.contents.glyph.contents.outline), emb_s)
-                face.glyph.render(ft.FT_RENDER_MODE_NORMAL)
-            else:
-                face.load_char(ch, ft.FT_LOAD_RENDER | flags)
-            g = face.glyph
-            advances[idx] = max(1.0, (float(g.linearHoriAdvance) / 65536.0) if no_hint else (float(g.advance.x) / 64.0))
-            buf = _ft_bitmap_to_u8(g)
-            if buf is not None:
-                _blit(sprites[idx], buf.astype(np.float32) * (1.0 / 255.0), int(round(x_pad + g.bitmap_left)), int(round(base_y - g.bitmap_top)))
+    raw_key = (rp_str, round(sz_f, 3), bool(no_hint), backend, p, h_g, w_g, x_pad)
+    cached_raw = _RAW_PREFIX_CACHE.get(raw_key)
+    start_idx = 0
+    if cached_raw is not None and cached_raw[0].startswith(charset):
+        _RAW_PREFIX_CACHE.move_to_end(raw_key)
+        sprites, advances = cached_raw[1][:n].copy(), cached_raw[2][:n].copy()
+        start_idx = n
+    elif cached_raw is not None and charset.startswith(cached_raw[0]):
+        sprites, advances = np.zeros((n, h_g, w_g), dtype=np.float32), np.zeros(n, dtype=np.float32)
+        m = len(cached_raw[0])
+        sprites[:m], advances[:m] = cached_raw[1], cached_raw[2]
+        start_idx = m
     else:
-        raise ValueError(f"Unknown raster backend: {backend!r}")
+        sprites, advances = np.zeros((n, h_g, w_g), dtype=np.float32), np.zeros(n, dtype=np.float32)
+    if start_idx < n:
+        if backend == "directwrite":
+            fam, csz = directwrite_family_exact(fp), int(round(sz_f))
+            if fam is None:
+                raise ValueError(f"Font {fp.name!r} has no exact DirectWrite family mapping")
+            if not (10 <= csz <= 42):
+                raise ValueError(f"DirectWrite size {csz} outside supported range [10, 42]")
+            dw, gh = _dwrite_mod(), csz + (csz + 2) // 3 + 2
+            stride = csz * gh * 3
+            for st in range(start_idx, n, 2048):
+                chunk = charset[st : st + 2048]
+                raw = dw.subpixels(chunk, csz, fam, 400)
+                for i in range(len(chunk)):
+                    advances[st + i] = float(csz)
+                    _blit(sprites[st + i], np.frombuffer(raw[i * stride : (i + 1) * stride], dtype=np.uint8).reshape(gh, csz, 3).astype(np.float32).mean(axis=2) / 255.0, x_pad, base_y - csz)
+        elif backend == "pillow":
+            font = ImageFont.truetype(rp_str, max(1, int(round(sz_f))))
+            for idx in range(start_idx, n):
+                ch = charset[idx]
+                im = Image.new("L", (w_g, h_g), 0); ImageDraw.Draw(im).text((float(x_pad), float(base_y)), ch, fill=255, font=font, anchor="ls")
+                sprites[idx], advances[idx] = _U8_F32[np.asarray(im, dtype=np.uint8)], max(1.0, float(font.getlength(ch)))
+        elif backend == "freetype":
+            from freetype.raw import FT_Outline_Embolden, FT_Set_Transform
+            face = _get_ft_face(rp_str)
+            face.set_char_size(0, int(round(sz_f * 64.0)), 72, 72) if (no_hint or not sz_f.is_integer()) else face.set_pixel_sizes(0, int(sz_f))
+            FT_Set_Transform(face._FT_Face, None, ctypes.byref(ft.Vector(int(round(p.subpixel_dx * 64.0)), int(round(-p.subpixel_dy * 64.0))))) if (p.subpixel_dx or p.subpixel_dy) else FT_Set_Transform(face._FT_Face, None, None)
+            flags, emb = (ft.FT_LOAD_NO_HINTING if no_hint else ft.FT_LOAD_TARGET_NORMAL) | ft.FT_LOAD_NO_BITMAP, p.embolden > 1e-6
+            emb_s = int(round(float(p.embolden) * 64.0))
+            for idx in range(start_idx, n):
+                ch = charset[idx]
+                if emb:
+                    face.load_char(ch, ft.FT_LOAD_DEFAULT | flags)
+                    if face.glyph.format == ft.FT_GLYPH_FORMAT_OUTLINE:
+                        FT_Outline_Embolden(ctypes.byref(face._FT_Face.contents.glyph.contents.outline), emb_s)
+                    face.glyph.render(ft.FT_RENDER_MODE_NORMAL)
+                else:
+                    face.load_char(ch, ft.FT_LOAD_RENDER | flags)
+                g = face.glyph
+                advances[idx] = max(1.0, (float(g.linearHoriAdvance) / 65536.0) if no_hint else (float(g.advance.x) / 64.0))
+                buf = _ft_bitmap_to_u8(g)
+                if buf is not None:
+                    _blit(sprites[idx], _U8_F32[buf], int(round(x_pad + g.bitmap_left)), int(round(base_y - g.bitmap_top)))
+        else:
+            raise ValueError(f"Unknown raster backend: {backend!r}")
+        if n > 0 and (cached_raw is None or len(charset) > len(cached_raw[0])):
+            _RAW_PREFIX_CACHE[raw_key] = (charset, sprites.copy(), advances.copy())
+            _RAW_PREFIX_CACHE.move_to_end(raw_key)
+            while len(_RAW_PREFIX_CACHE) > 128:
+                _RAW_PREFIX_CACHE.popitem(last=False)
     if abs(float(p.gamma) - 1.0) > 1e-6:
         sprites = np.power(np.clip(sprites, 0.0, 1.0), max(0.1, float(p.gamma))).astype(np.float32)
     grad2: np.ndarray | None = None
@@ -149,7 +172,7 @@ def render_sprite_bank(font_path: Path | str, size: float, charset: str, *, no_h
         grad2 = np.zeros_like(sprites, dtype=np.float32)
     res = (sprites, advances, grad2, h_g, w_g, base_y, x_pad)
     _SPRITE_BANK_CACHE[key] = res
-    while len(_SPRITE_BANK_CACHE) > 32:
+    while len(_SPRITE_BANK_CACHE) > 160:
         _SPRITE_BANK_CACHE.popitem(last=False)
     return res
 

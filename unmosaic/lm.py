@@ -307,7 +307,7 @@ def solve_wechat_green_inproc(rgb_full: Any, box: Any, spec: Any) -> Any | None:
         for b in range(7, 49) for ox, sx in (_phase(xx, x0, x1, b),) for oy, sy in (_phase(yy, y0, y1, b),)
     )
     _, b, ox, oy, qual = best_g
-    if qual < 0.32 or b < 12:
+    if qual < 0.32 or b < 14:
         return None
     half, rad = int(b * 0.5), max(1, int(b * 0.32))
     xb, yb = ox + ((x0 - ox + half) // b) * b - b, oy + ((y0 - oy + half) // b) * b - b

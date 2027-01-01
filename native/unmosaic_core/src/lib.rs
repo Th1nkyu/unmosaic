@@ -62,6 +62,27 @@ fn cell_shift_total(obs: &ObsView, mp: ModelParams) -> f32 {
     if mp.model == MODEL_CONTINUOUS_PSF { (obs.m_frames * obs.n_rows * obs.n_cols) as f32 * mp.psf_cell_shift } else { 0.0 }
 }
 
+#[inline]
+fn seed_gb(init_ext: f32, open_r: i32, c_shift: f32) -> AtomicU32 {
+    let v = if open_r == 0 && init_ext.is_finite() && init_ext < INF_COST * 0.5 { (init_ext - c_shift).max(0.0) } else { INF_COST };
+    AtomicU32::new(v.to_bits())
+}
+
+struct PsfTables { inv_var: Vec<f32>, half_lr: Vec<f32> }
+impl PsfTables {
+    fn build(sp: &SpriteView, mp: ModelParams) -> Option<Self> {
+        if mp.model != MODEL_CONTINUOUS_PSF { return None; }
+        let g2 = sp.grad2?;
+        let (mut inv_var, mut half_lr) = (Vec::with_capacity(g2.len()), Vec::with_capacity(g2.len()));
+        for &g in g2 {
+            let var = (mp.var0 + mp.sp2 * g.max(0.0)).max(mp.var0);
+            inv_var.push(0.5 / var);
+            half_lr.push(0.5 * (var / mp.var0).ln());
+        }
+        Some(Self { inv_var, half_lr })
+    }
+}
+
 struct ObsView<'a> { data: &'a [f32], m_frames: usize, n_rows: usize, n_cols: usize }
 impl<'a> ObsView<'a> {
     #[inline] fn get(&self, m: usize, r: usize, c: usize) -> f32 { self.data[(m * self.n_rows + r) * self.n_cols + c] }
@@ -98,6 +119,23 @@ impl ModelParams {
         let inv = match self.model { MODEL_EXACT => 1.0, MODEL_CONTINUOUS_PSF => 0.5 / self.var0, _ => 1.0 / self.sig2 };
         for m in 0..obs.m_frames { for r in 0..obs.n_rows { let v = obs.get(m, r, k); acc += v * v; } }
         acc * inv
+    }
+    #[inline]
+    fn cell_cost_fast(&self, obs: &ObsView, sp: &SpriteView, psf: Option<&PsfTables>, ci: usize, yi: i32, xi: i32, ri: usize, ka: usize, d2_buf: &mut [f32]) -> f32 {
+        if let Some(pt) = psf {
+            if yi >= 0 && xi >= 0 && (yi as usize) < sp.h_g && (xi as usize) < sp.w_g {
+                let idx = (ci * sp.h_g + yi as usize) * sp.w_g + xi as usize;
+                let (val, iv, hl) = (sp.sprites[idx], pt.inv_var[idx], pt.half_lr[idx]);
+                let mut acc = 0.0f32;
+                for m in 0..obs.m_frames { let d = val - obs.get(m, ri, ka); acc += d * d * iv + hl; }
+                return acc;
+            }
+            let inv = 0.5 / self.var0;
+            let mut acc = 0.0f32;
+            for m in 0..obs.m_frames { let o = obs.get(m, ri, ka); acc += o * o * inv; }
+            return acc;
+        }
+        self.cell_cost(obs, sp, ci, yi, xi, ri, ka, d2_buf)
     }
     #[inline]
     fn cell_cost(&self, obs: &ObsView, sp: &SpriteView, ci: usize, yi: i32, xi: i32, ri: usize, ka: usize, d2_buf: &mut [f32]) -> f32 {
@@ -253,7 +291,7 @@ fn find_last_active_col(obs: &ObsView, thr: f32) -> usize {
 struct Scratch {
     d2_buf: Vec<f32>, cost_mat: Vec<f32>, carry_pool: Vec<f32>, cur_carry: Vec<f32>, tmp_carry: Vec<f32>,
     tmp_pred: Vec<f32>, tmp_g2: Vec<f32>, trans: Vec<(usize, usize, f32, u8)>,
-    covered: Vec<bool>, slot_costs: Vec<f32>, pairs: Vec<(usize, i32)>,
+    covered: Vec<bool>, slot_costs: Vec<f32>, pairs: Vec<(usize, i32)>, node_cnt: Vec<u16>,
 }
 
 struct DfaSpec<'a> {
@@ -307,7 +345,7 @@ fn point_tail(obs: &ObsView, sp: &SpriteView, gc: &GridContext, mp: ModelParams,
     } else { gc.cum_bg[obs.n_cols] - gc.cum_bg[ke] }
 }
 
-fn fill_point_cost_mat(obs: &ObsView, sp: &SpriteView, gc: &GridContext, mp: ModelParams, max_x_u: usize, masks: Option<&[Vec<bool>]>, sc: &mut Scratch) {
+fn fill_point_cost_mat(obs: &ObsView, sp: &SpriteView, psf: Option<&PsfTables>, gc: &GridContext, mp: ModelParams, max_x_u: usize, masks: Option<&[Vec<bool>]>, sc: &mut Scratch) {
     let nc = sp.n_c;
     let stride = (max_x_u + 1) * nc;
     sc.cost_mat.clear(); sc.cost_mat.resize(3 * stride, 0.0);
@@ -329,7 +367,7 @@ fn fill_point_cost_mat(obs: &ObsView, sp: &SpriteView, gc: &GridContext, mp: Mod
                 let mut acc = 0.0f32;
                 for ka in k0..k1 {
                     let xi = gc.xs_int[ka] - p_int as i32 + sp.x_pad;
-                    for ri in 0..obs.n_rows { acc += mp.cell_cost(obs, sp, ci, gc.ys_int[ri], xi, ri, ka, &mut sc.d2_buf); }
+                    for ri in 0..obs.n_rows { acc += mp.cell_cost_fast(obs, sp, psf, ci, gc.ys_int[ri], xi, ri, ka, &mut sc.d2_buf); }
                 }
                 sc.cost_mat[d_idx * stride + p_int * nc + ci] = acc;
             }
@@ -339,7 +377,7 @@ fn fill_point_cost_mat(obs: &ObsView, sp: &SpriteView, gc: &GridContext, mp: Mod
 
 #[allow(clippy::too_many_arguments)]
 fn solve_dp_point(
-    obs: &ObsView, sp: &SpriteView, xr: &[i32], yr: &[i32], adv: &[f32], sx0: i32, br: i32,
+    obs: &ObsView, sp: &SpriteView, psf: Option<&PsfTables>, xr: &[i32], yr: &[i32], adv: &[f32], sx0: i32, br: i32,
     mp: ModelParams, q: i32, open_right: bool, k_keep: usize, dfa: &DfaSpec, max_len: usize,
     record_paths: bool, gb: Option<&AtomicU32>, g_slack: f32, sc: &mut Scratch,
 ) -> (f32, Vec<(f32, f32, Vec<i32>, i32)>) {
@@ -349,7 +387,7 @@ fn solve_dp_point(
     let max_b = (gc.max_x as f64 * q as f64).ceil() as usize + (max_adv_i * q).max(20) as usize;
     let stride = (max_x_u + 1) * nc;
     let fast_single = !record_paths && dfa.unconstrained() && k_keep <= 1;
-    fill_point_cost_mat(obs, sp, &gc, mp, max_x_u, dfa.masks, sc);
+    fill_point_cost_mat(obs, sp, psf, &gc, mp, max_x_u, dfa.masks, sc);
     let can_prune = dfa.subseq.is_empty() && dfa.n_forb == 0 && dfa.suff.is_empty() && unigram_nonneg(dfa.uni, dfa.lm_weight);
     let gb_eff = if fast_single && can_prune && !open_right { gb } else { None };
     let mut buckets: Vec<Vec<PtEntry>> = vec![Vec::new(); max_b + 1];
@@ -493,7 +531,7 @@ fn flush_open_cols(obs: &ObsView, k_open: usize, carry: &[f32], use_g2: bool, mp
 
 #[allow(clippy::too_many_arguments)]
 fn solve_dp_box_mean(
-    obs: &ObsView, sp: &SpriteView, xr: &[i32], yr: &[i32], adv: &[f32], sx0: i32, br: i32,
+    obs: &ObsView, sp: &SpriteView, sp_y_pre: Option<(&[f32], &[f32])>, xr: &[i32], yr: &[i32], adv: &[f32], sx0: i32, br: i32,
     mp: ModelParams, q: i32, open_right: bool, k_keep: usize, dfa: &DfaSpec, bw_in: i32,
     beam_k: usize, max_len: usize, record_paths: bool, gb: Option<&AtomicU32>, g_slack: f32, sc: &mut Scratch,
 ) -> (f32, Vec<(f32, f32, Vec<i32>, i32)>) {
@@ -516,7 +554,8 @@ fn solve_dp_box_mean(
     let q = q.max(1);
     let max_adv = adv.iter().map(|&a| (a as f64).max(1.0)).fold(1.0f64, f64::max);
     let max_b = (max_x as f64 * q as f64).ceil() as usize + (max_adv * q as f64).ceil().max(12.0) as usize + 8;
-    let (sp_y, g2_y) = build_sp_y(sp, &ys_int, use_g2);
+    let owned_sp;
+    let (sp_y, g2_y): (&[f32], &[f32]) = if let Some(pair) = sp_y_pre { pair } else { owned_sp = build_sp_y(sp, &ys_int, use_g2); (&owned_sp.0, &owned_sp.1) };
     let can_prune = dfa.subseq.is_empty() && dfa.n_forb == 0 && dfa.suff.is_empty() && unigram_nonneg(dfa.uni, dfa.lm_weight);
     let gb_eff = if !record_paths && can_prune && !open_right { gb } else { None };
     let raw_cap = if record_paths || !dfa.unconstrained() { (beam_k.max(k_keep) * 2).max(16) } else { beam_k.max(4) };
@@ -560,7 +599,7 @@ fn solve_dp_box_mean(
                 if nb < 0 || nb as usize > max_b { continue; }
                 let new_ko = searchsorted_i32(&xs_int, round_even_i32(np_x) + g_min_l).max(ent.k_open).min(c_u);
                 if let Some(ms) = dfa.masks { if ent.k_open < c_u && !ms[ent.k_open][ci] { continue; } }
-                let (close_c, lb) = box_step_carry(obs, &sp_y, &g2_y, wg_u, sp.x_pad, &xs_int, ci, p_int, ent.k_open, new_ko, use_g2, mp, sc);
+                let (close_c, lb) = box_step_carry(obs, sp_y, g2_y, wg_u, sp.x_pad, &xs_int, ci, p_int, ent.k_open, new_ko, use_g2, mp, sc);
                 let u_b = dfa.uni.map_or(0.0, |u| if dfa.lm_weight != 0.0 { -dfa.lm_weight * u[ci] } else { 0.0 });
                 let (n_phys, n_tot) = (ent.closed_phys + close_c, ent.closed_tot + close_c + u_b);
                 let skey = n_tot + lb;
@@ -588,7 +627,83 @@ fn solve_dp_box_mean(
     (fb, term_paths.into_iter().map(|(t, p, n, s)| (t + c_shift, p + c_shift, reconstruct_seq(&arena, n), s)).collect())
 }
 
-fn score_cjk_slot_job(obs: &ObsView, sp: &SpriteView, xr: &[i32], yr: &[i32], adv: f32, sx0: i32, br: i32, n_chars: usize, mp: ModelParams, pen_n: f32, mut slot_out: Option<&mut [f32]>, sc: &mut Scratch) -> (f32, f32) {
+fn score_cjk_slots_grouped(
+    obs: &ObsView, sp: &SpriteView, psf: Option<&PsfTables>, xr: &[i32], yr: &[i32], adv: f32,
+    sx0: i32, br: i32, jobs: &[(usize, usize)], mp: ModelParams, pen_n: f32,
+    gb: Option<&AtomicU32>, sc: &mut Scratch,
+) -> Vec<(usize, f32)> {
+    let (nc, c_u, adv_f) = (sp.n_c, obs.n_cols, (adv as f64).max(1.0));
+    let max_n = jobs.iter().map(|&(_, n)| n).max().unwrap_or(0);
+    sc.d2_buf.resize(d2_buf_len(mp.pert_r), 0.0);
+    let ys_int: Vec<i32> = yr.iter().map(|&v| sp.base_y - br + v).collect();
+    let per_col_shift = if mp.model == MODEL_CONTINUOUS_PSF { (obs.m_frames * obs.n_rows) as f32 * mp.psf_cell_shift } else { 0.0 };
+    let bg_cols: Vec<f32> = (0..c_u).map(|k| mp.bg_col_cost(obs, k) + per_col_shift).collect();
+    let mut owner = vec![usize::MAX; c_u];
+    let mut slot_pairs: Vec<Vec<(usize, i32)>> = vec![Vec::new(); max_n];
+    for pos in 0..max_n {
+        let (p0, p1) = (pos as f64 * adv_f, (pos + 1) as f64 * adv_f);
+        let p0_i = round_even_i32(p0);
+        for (ck, &xrv) in xr.iter().enumerate() {
+            let x = (sx0 + xrv) as f64;
+            if x >= p0 && x < p1 {
+                let ix = sx0 + xrv - p0_i + sp.x_pad;
+                if ix >= 0 && (ix as usize) < sp.w_g {
+                    if owner[ck] == usize::MAX { owner[ck] = pos; }
+                    slot_pairs[pos].push((ck, ix));
+                }
+            }
+        }
+    }
+    let unc_for = |nch: usize| -> f32 { (0..c_u).filter(|&k| owner[k] >= nch).map(|k| bg_cols[k]).sum() };
+    let mut out = Vec::with_capacity(jobs.len());
+    let mut slot_mins = vec![0.0f32; max_n];
+    let mut sum_min = 0.0f32;
+    let mut ji = 0usize;
+    let gb_init = gb.map_or(INF_COST, |a| f32::from_bits(a.load(Ordering::Relaxed)));
+    let min_pen_all = jobs.iter().map(|&(_, n)| pen_n * n as f32).fold(f32::INFINITY, f32::min);
+    let mut pruned = false;
+    for pos in 0..max_n {
+        let pairs = &slot_pairs[pos];
+        if !pairs.is_empty() {
+            let sh = pairs.len() as f32 * per_col_shift;
+            let mut best_ci = INF_COST;
+            for ci in 0..nc {
+                let mut acc = sh;
+                'rows: for (ri, &yi) in ys_int.iter().enumerate() {
+                    for &(ck, xi) in pairs {
+                        acc += mp.cell_cost_fast(obs, sp, psf, ci, yi, xi, ri, ck, &mut sc.d2_buf);
+                        if acc >= best_ci { break 'rows; }
+                    }
+                }
+                if acc < best_ci { best_ci = acc; }
+            }
+            slot_mins[pos] = if best_ci.is_finite() { best_ci } else { 0.0 };
+            sum_min += slot_mins[pos];
+        }
+        while ji < jobs.len() && jobs[ji].1 == pos + 1 {
+            let (orig_idx, nch) = jobs[ji];
+            let tot = unc_for(nch) + sum_min + pen_n * nch as f32;
+            out.push((orig_idx, tot));
+            if let Some(a) = gb { update_global_best(a, tot); }
+            ji += 1;
+        }
+        if ji >= jobs.len() { break; }
+        let cur_gb = gb.map_or(gb_init, |a| f32::from_bits(a.load(Ordering::Relaxed)));
+        if cur_gb < INF_COST * 0.5 && sum_min + min_pen_all >= cur_gb { pruned = true; break; }
+    }
+    if pruned {
+        while ji < jobs.len() { out.push((jobs[ji].0, INF_COST)); ji += 1; }
+    } else {
+        while ji < jobs.len() {
+            let (orig_idx, nch) = jobs[ji];
+            out.push((orig_idx, unc_for(nch) + sum_min + pen_n * nch as f32));
+            ji += 1;
+        }
+    }
+    out
+}
+
+fn score_cjk_slot_job(obs: &ObsView, sp: &SpriteView, psf: Option<&PsfTables>, xr: &[i32], yr: &[i32], adv: f32, sx0: i32, br: i32, n_chars: usize, mp: ModelParams, pen_n: f32, mut slot_out: Option<&mut [f32]>, sc: &mut Scratch) -> (f32, f32) {
     let (nc, adv_f) = (sp.n_c, (adv as f64).max(1.0));
     sc.covered.clear(); sc.covered.resize(obs.n_cols, false);
     sc.slot_costs.resize(nc, 0.0);
@@ -613,7 +728,7 @@ fn score_cjk_slot_job(obs: &ObsView, sp: &SpriteView, xr: &[i32], yr: &[i32], ad
             for ci in 0..nc {
                 let mut acc = sh;
                 for (ri, &yi) in ys_int.iter().enumerate() {
-                    for &(ck, xi) in &sc.pairs { acc += mp.cell_cost(obs, sp, ci, yi, xi, ri, ck, &mut sc.d2_buf); }
+                    for &(ck, xi) in &sc.pairs { acc += mp.cell_cost_fast(obs, sp, psf, ci, yi, xi, ri, ck, &mut sc.d2_buf); }
                 }
                 sc.slot_costs[ci] = acc;
             }
@@ -741,7 +856,7 @@ fn fill_trie_trans(trie: &TrieView, u: usize, lead: u8, cd: usize, n_c: usize, l
 
 #[allow(clippy::too_many_arguments)]
 fn solve_dp_trie_box_mean(
-    obs: &ObsView, sp: &SpriteView, xr: &[i32], yr: &[i32], adv: &[f32], sx0: i32, br: i32,
+    obs: &ObsView, sp: &SpriteView, sp_y_pre: Option<(&[f32], &[f32])>, xr: &[i32], yr: &[i32], adv: &[f32], sx0: i32, br: i32,
     mp: ModelParams, q: i32, open_right: bool, pref: &[i32], suff: &[i32], trie: &TrieView,
     lm_scale: f32, bw_in: i32, beam_k: usize, max_len: usize, record_paths: bool, gb: Option<&AtomicU32>, g_slack: f32, sc: &mut Scratch,
 ) -> (f32, Vec<(f32, f32, Vec<i32>)>) {
@@ -763,16 +878,17 @@ fn solve_dp_trie_box_mean(
     let min_end = if open_right { last_x as f64 + 0.5 } else if c_u >= 2 { 1.0f64.max((xs_int[find_last_active_col(obs, 0.04)] - half_l - 1) as f64) } else { 1.0 };
     let q = q.max(1);
     let max_b = (max_x as f64 * q as f64).ceil() as usize + (adv.iter().map(|&a| (a as f64).max(1.0)).fold(1.0f64, f64::max) * q as f64).ceil().max(12.0) as usize + 8;
-    let (sp_y, g2_y) = build_sp_y(sp, &ys_int, use_g2);
+    let owned_sp;
+    let (sp_y, g2_y): (&[f32], &[f32]) = if let Some(pair) = sp_y_pre { pair } else { owned_sp = build_sp_y(sp, &ys_int, use_g2); (&owned_sp.0, &owned_sp.1) };
     let can_prune = suff.is_empty() && lm_scale >= 0.0;
     let gb_eff = if !record_paths && can_prune && !open_right { gb } else { None };
     let (bk, raw_cap) = (beam_k.max(8), (beam_k.max(8) * 3).max(24));
     sc.carry_pool.clear(); sc.carry_pool.resize(c_stride, 0.0);
     sc.cur_carry.resize(c_stride, 0.0); sc.tmp_carry.resize(c_stride, 0.0);
     sc.tmp_pred.resize(r_u, 0.0); if use_g2 { sc.tmp_g2.resize(r_u, 0.0); }
+    if sc.node_cnt.len() < trie.n_nodes { sc.node_cnt.resize(trie.n_nodes, 0); }
     let mut buckets: Vec<Vec<TrieBoxEntry>> = vec![Vec::new(); max_b + 1];
     buckets[0].push(TrieBoxEntry { sort_key: init_cost, closed_tot: init_cost, closed_phys: init_cost, pen: 0.0, k_open: k0, carry_off: 0, trie_u: 0, lead_sp: 0, depth: 0, node: -1 });
-    let mut node_cnt = vec![0u16; trie.n_nodes];
     let (mut arena, mut term_paths, mut best_term, mut ents, mut kept) = (Vec::new(), Vec::new(), INF_COST, Vec::new(), Vec::with_capacity(bk));
 
     for b in 0..max_b {
@@ -783,10 +899,10 @@ fn solve_dp_trie_box_mean(
         for e in ents.drain(..) {
             if kept.len() >= bk { break; }
             if !record_paths && can_prune && e.sort_key >= best_term { continue; }
-            if node_cnt[e.trie_u] >= 2 { continue; }
-            node_cnt[e.trie_u] += 1; kept.push(e);
+            if sc.node_cnt[e.trie_u] >= 2 { continue; }
+            sc.node_cnt[e.trie_u] += 1; kept.push(e);
         }
-        for e in &kept { node_cnt[e.trie_u] = 0; }
+        for e in &kept { sc.node_cnt[e.trie_u] = 0; }
         let lim_b = eff_limit(best_term, gb_eff, g_slack);
         for ent in kept.drain(..) {
             if !record_paths && can_prune && ent.sort_key >= lim_b { continue; }
@@ -808,7 +924,7 @@ fn solve_dp_trie_box_mean(
                 let nb = round_even_i32(np_x * q as f64);
                 if nb < 0 || nb as usize > max_b { continue; }
                 let new_ko = searchsorted_i32(&xs_int, round_even_i32(np_x) + g_min_l).max(ent.k_open).min(c_u);
-                let (close_c, lb) = box_step_carry(obs, &sp_y, &g2_y, wg_u, sp.x_pad, &xs_int, ci, p_int, ent.k_open, new_ko, use_g2, mp, sc);
+                let (close_c, lb) = box_step_carry(obs, sp_y, g2_y, wg_u, sp.x_pad, &xs_int, ci, p_int, ent.k_open, new_ko, use_g2, mp, sc);
                 let (n_phys, n_tot) = (ent.closed_phys + close_c, ent.closed_tot + close_c + dlm);
                 let skey = n_tot + lb;
                 if !record_paths && can_prune && skey >= cur_eff { continue; }
@@ -837,7 +953,7 @@ fn solve_dp_trie_box_mean(
 
 #[allow(clippy::too_many_arguments)]
 fn solve_dp_trie_point(
-    obs: &ObsView, sp: &SpriteView, xr: &[i32], yr: &[i32], adv: &[f32], sx0: i32, br: i32,
+    obs: &ObsView, sp: &SpriteView, psf: Option<&PsfTables>, xr: &[i32], yr: &[i32], adv: &[f32], sx0: i32, br: i32,
     mp: ModelParams, q: i32, open_right: bool, pref: &[i32], suff: &[i32], trie: &TrieView,
     lm_scale: f32, beam_k: usize, max_len: usize, record_paths: bool, gb: Option<&AtomicU32>, g_slack: f32, sc: &mut Scratch,
 ) -> (f32, Vec<(f32, f32, Vec<i32>)>) {
@@ -850,13 +966,13 @@ fn solve_dp_trie_point(
     let max_adv_i = adv.iter().map(|&a| a.ceil() as i32).max().unwrap_or(1).max(1);
     let max_b = (gc.max_x as f64 * q as f64).ceil() as usize + (max_adv_i * q).max(20) as usize;
     let stride = (max_x_u + 1) * nc;
-    fill_point_cost_mat(obs, sp, &gc, mp, max_x_u, None, sc);
+    fill_point_cost_mat(obs, sp, psf, &gc, mp, max_x_u, None, sc);
     let can_prune = suff.is_empty() && lm_scale >= 0.0;
     let gb_eff = if !record_paths && can_prune && !open_right { gb } else { None };
     let (bk, raw_cap) = (beam_k.max(8), (beam_k.max(8) * 3).max(24));
+    if sc.node_cnt.len() < trie.n_nodes { sc.node_cnt.resize(trie.n_nodes, 0); }
     let mut buckets: Vec<Vec<TriePtEntry>> = vec![Vec::new(); max_b + 1];
     buckets[0].push(TriePtEntry { tot: gc.init_cost, phys: gc.init_cost, pen: 0.0, prev_p: 0, trie_u: 0, lead_sp: 0, depth: 0, node: -1 });
-    let mut node_cnt = vec![0u16; trie.n_nodes];
     let (mut arena, mut term_paths, mut best_term, mut ents, mut kept) = (Vec::new(), Vec::new(), INF_COST, Vec::new(), Vec::with_capacity(bk));
 
     for b in 0..max_b {
@@ -867,10 +983,10 @@ fn solve_dp_trie_point(
         for e in ents.drain(..) {
             if kept.len() >= bk { break; }
             if !record_paths && can_prune && e.tot >= best_term { continue; }
-            if node_cnt[e.trie_u] >= 2 { continue; }
-            node_cnt[e.trie_u] += 1; kept.push(e);
+            if sc.node_cnt[e.trie_u] >= 2 { continue; }
+            sc.node_cnt[e.trie_u] += 1; kept.push(e);
         }
-        for e in &kept { node_cnt[e.trie_u] = 0; }
+        for e in &kept { sc.node_cnt[e.trie_u] = 0; }
         let lim_b = eff_limit(best_term, gb_eff, g_slack);
         for ent in kept.drain(..) {
             if !record_paths && can_prune && ent.tot >= lim_b { continue; }
@@ -1018,11 +1134,13 @@ pub extern "C" fn unmosaic_dp_batch_score(
         let (obs, xr, yr, sp) = unpack_obs_sp!(obs_p, m, r, c, xr_p, yr_p, sp_p, g2_p, nc, hg, wg, by, xp, model);
         let (adv, sxs, brs, out) = unsafe { (slice::from_raw_parts(adv_p, nc as usize), slice::from_raw_parts(sx_p, nj as usize), slice::from_raw_parts(br_p, nj as usize), slice::from_raw_parts_mut(out_p, nj as usize)) };
         let dfa = DfaSpec { uni: if uni_p.is_null() { None } else { Some(unsafe { slice::from_raw_parts(uni_p, nc as usize) }) }, lm_weight: lm_w, ..DfaSpec::empty() };
-        let (mp, gb, slack, max_l) = (ModelParams::new(model, pr, so, sp_s), AtomicU32::new(INF_COST.to_bits()), if model == MODEL_EXACT { 0.5 } else { 8.0 }, (c as usize * 3).max(32));
+        let (mp, max_l) = (ModelParams::new(model, pr, so, sp_s), (c as usize * 3).max(32));
+        let (psf, c_shift) = (PsfTables::build(&sp, mp), cell_shift_total(&obs, mp));
+        let gb = seed_gb(out[0], open_r, c_shift);
         let gb_opt = if nj >= 4 && open_r == 0 { Some(&gb) } else { None };
         par_for_chunks(out, mt, |start, ch| {
             let mut sc = Scratch::default();
-            for (li, d) in ch.iter_mut().enumerate() { let ji = start + li; *d = solve_dp_point(&obs, &sp, xr, yr, adv, sxs[ji], brs[ji], mp, q, open_r != 0, 1, &dfa, max_l, false, gb_opt, slack, &mut sc).0; }
+            for (li, d) in ch.iter_mut().enumerate() { let ji = start + li; *d = solve_dp_point(&obs, &sp, psf.as_ref(), xr, yr, adv, sxs[ji], brs[ji], mp, q, open_r != 0, 1, &dfa, max_l, false, gb_opt, 0.0, &mut sc).0; }
         });
         0
     })).unwrap_or(-99)
@@ -1047,8 +1165,9 @@ pub extern "C" fn unmosaic_dp_variable_width(
         let kmp = if n_forb > 0 && !kmp_p.is_null() { Some(unsafe { slice::from_raw_parts(kmp_p, n_forb as usize * nc as usize) }) } else { None };
         let masks_v = if m_cand > 0 && !col_p.is_null() { build_allowed_masks(Some(unsafe { slice::from_raw_parts(col_p, c as usize * m_cand as usize) }), m_cand as usize, c as usize, nc as usize) } else { None };
         let dfa = DfaSpec { subseq: unpack_opt!(sub_p, n_sub), kmp, n_forb: if kmp.is_some() { n_forb as usize } else { 0 }, pref: unpack_opt!(pref_p, n_pref), suff: unpack_opt!(suff_p, n_suff), accept_any_subseq: any_sub != 0, masks: masks_v.as_deref(), uni: if uni_p.is_null() { None } else { Some(unsafe { slice::from_raw_parts(uni_p, nc as usize) }) }, lm_weight: lm_w };
-        let mut sc = Scratch::default();
-        let (_, paths) = solve_dp_point(&obs, &sp, xr, yr, adv, sx0, br, ModelParams::new(model, pr, so, sp_s), q, open_r != 0, k_keep.max(1) as usize, &dfa, max_len as usize, true, None, INF_COST, &mut sc);
+        let (mp, mut sc) = (ModelParams::new(model, pr, so, sp_s), Scratch::default());
+        let psf = PsfTables::build(&sp, mp);
+        let (_, paths) = solve_dp_point(&obs, &sp, psf.as_ref(), xr, yr, adv, sx0, br, mp, q, open_r != 0, k_keep.max(1) as usize, &dfa, max_len as usize, true, None, INF_COST, &mut sc);
         write_vw(paths, top_k as usize, max_len as usize, os_p, ol_p, op_p, ot_p, if oss_p.is_null() { None } else { Some(oss_p) }, oc_p);
         0
     })).unwrap_or(-99)
@@ -1068,16 +1187,28 @@ pub extern "C" fn unmosaic_cjk_slot_batch(
         let (obs, xr, yr, sp) = unpack_obs_sp!(obs_p, m, r, c, xr_p, yr_p, sp_p, g2_p, nc, hg, wg, by, xp, model);
         let (sxs, brs, ncs, out_t) = unsafe { (slice::from_raw_parts(sx_p, nj as usize), slice::from_raw_parts(br_p, nj as usize), slice::from_raw_parts(ncs_p, nj as usize), slice::from_raw_parts_mut(out_t_p, nj as usize)) };
         let mp = ModelParams::new(model, pr, so, sp_s);
+        let psf = PsfTables::build(&sp, mp);
         if nj == 1 && !out_mat_p.is_null() {
             let mut sc = Scratch::default();
             let nch = ncs[0].max(0) as usize;
-            let (tot, unc) = score_cjk_slot_job(&obs, &sp, xr, yr, adv, sxs[0], brs[0], nch, mp, pen_n, Some(unsafe { slice::from_raw_parts_mut(out_mat_p, nch * nc as usize) }), &mut sc);
+            let (tot, unc) = score_cjk_slot_job(&obs, &sp, psf.as_ref(), xr, yr, adv, sxs[0], brs[0], nch, mp, pen_n, Some(unsafe { slice::from_raw_parts_mut(out_mat_p, nch * nc as usize) }), &mut sc);
             out_t[0] = tot; if !out_unc_p.is_null() { unsafe { *out_unc_p = unc }; } return 0;
         }
-        par_for_chunks(out_t, mt, |start, ch| {
+        let init_b = if out_t[0].is_finite() && out_t[0] < INF_COST * 0.5 { out_t[0] } else { INF_COST };
+        let gb = AtomicU32::new(init_b.to_bits());
+        let gb_opt = if nj >= 2 { Some(&gb) } else { None };
+        let mut by_key: HashMap<(i32, i32), Vec<(usize, usize)>> = HashMap::new();
+        for ji in 0..(nj as usize) { by_key.entry((brs[ji], sxs[ji])).or_default().push((ji, ncs[ji].max(0) as usize)); }
+        let groups: Vec<(i32, i32, Vec<(usize, usize)>)> = by_key.into_iter().map(|((br_k, sx_k), mut v)| { v.sort_by_key(|&(_, n)| n); (br_k, sx_k, v) }).collect();
+        let mut res_slots: Vec<Vec<(usize, f32)>> = vec![Vec::new(); groups.len()];
+        let mut jobs_pack: Vec<((i32, i32, &[ (usize, usize) ]), &mut Vec<(usize, f32)>)> = groups.iter().zip(res_slots.iter_mut()).map(|(g, r)| ((g.0, g.1, g.2.as_slice()), r)).collect();
+        par_for_chunks(&mut jobs_pack, mt, |_, ch| {
             let mut sc = Scratch::default();
-            for (li, d) in ch.iter_mut().enumerate() { let ji = start + li; *d = score_cjk_slot_job(&obs, &sp, xr, yr, adv, sxs[ji], brs[ji], ncs[ji].max(0) as usize, mp, pen_n, None, &mut sc).0; }
+            for ((br_k, sx_k, jlist), dst) in ch.iter_mut() {
+                **dst = score_cjk_slots_grouped(&obs, &sp, psf.as_ref(), xr, yr, adv, *sx_k, *br_k, jlist, mp, pen_n, gb_opt, &mut sc);
+            }
         });
+        for v in res_slots { for (ji, val) in v { out_t[ji] = val; } }
         0
     })).unwrap_or(-99)
 }
@@ -1096,11 +1227,18 @@ pub extern "C" fn unmosaic_dp_box_mean_batch_score(
         let (obs, xr, yr, sp) = unpack_obs_sp!(obs_p, m, r, c, xr_p, yr_p, sp_p, g2_p, nc, hg, wg, by, xp, model);
         let (adv, sxs, brs, out) = unsafe { (slice::from_raw_parts(adv_p, nc as usize), slice::from_raw_parts(sx_p, nj as usize), slice::from_raw_parts(br_p, nj as usize), slice::from_raw_parts_mut(out_p, nj as usize)) };
         let dfa = DfaSpec { uni: if uni_p.is_null() { None } else { Some(unsafe { slice::from_raw_parts(uni_p, nc as usize) }) }, lm_weight: lm_w, ..DfaSpec::empty() };
-        let (mp, gb, slack, max_l) = (ModelParams::new(model, pr, so, sp_s), AtomicU32::new(INF_COST.to_bits()), if model == MODEL_EXACT { 0.5 } else { 8.0 }, (c as usize * 3).max(32));
+        let (mp, max_l, use_g2) = (ModelParams::new(model, pr, so, sp_s), (c as usize * 3).max(32), model == MODEL_CONTINUOUS_PSF);
+        let gb = seed_gb(out[0], open_r, cell_shift_total(&obs, mp));
         let gb_opt = if nj >= 4 && open_r == 0 { Some(&gb) } else { None };
+        let mut br_cache: HashMap<i32, (Vec<f32>, Vec<f32>)> = HashMap::new();
+        for &br_v in brs { br_cache.entry(br_v).or_insert_with(|| { let ys: Vec<i32> = yr.iter().map(|&v| sp.base_y - br_v + v).collect(); build_sp_y(&sp, &ys, use_g2) }); }
         par_for_chunks(out, mt, |start, ch| {
             let mut sc = Scratch::default();
-            for (li, d) in ch.iter_mut().enumerate() { let ji = start + li; *d = solve_dp_box_mean(&obs, &sp, xr, yr, adv, sxs[ji], brs[ji], mp, q, open_r != 0, 1, &dfa, bm_w, bk.max(4) as usize, max_l, false, gb_opt, slack, &mut sc).0; }
+            for (li, d) in ch.iter_mut().enumerate() {
+                let ji = start + li;
+                let pair = br_cache.get(&brs[ji]).map(|(a, b)| (a.as_slice(), b.as_slice()));
+                *d = solve_dp_box_mean(&obs, &sp, pair, xr, yr, adv, sxs[ji], brs[ji], mp, q, open_r != 0, 1, &dfa, bm_w, bk.max(4) as usize, max_l, false, gb_opt, 0.0, &mut sc).0;
+            }
         });
         0
     })).unwrap_or(-99)
@@ -1126,7 +1264,7 @@ pub extern "C" fn unmosaic_dp_box_mean_variable_width(
         let masks_v = if m_cand > 0 && !col_p.is_null() { build_allowed_masks(Some(unsafe { slice::from_raw_parts(col_p, c as usize * m_cand as usize) }), m_cand as usize, c as usize, nc as usize) } else { None };
         let dfa = DfaSpec { subseq: unpack_opt!(sub_p, n_sub), kmp, n_forb: if kmp.is_some() { n_forb as usize } else { 0 }, pref: unpack_opt!(pref_p, n_pref), suff: unpack_opt!(suff_p, n_suff), accept_any_subseq: any_sub != 0, masks: masks_v.as_deref(), uni: if uni_p.is_null() { None } else { Some(unsafe { slice::from_raw_parts(uni_p, nc as usize) }) }, lm_weight: lm_w };
         let mut sc = Scratch::default();
-        let (_, paths) = solve_dp_box_mean(&obs, &sp, xr, yr, adv, sx0, br, ModelParams::new(model, pr, so, sp_s), q, open_r != 0, k_keep.max(1) as usize, &dfa, bm_w, bk.max(4) as usize, max_len as usize, true, None, INF_COST, &mut sc);
+        let (_, paths) = solve_dp_box_mean(&obs, &sp, None, xr, yr, adv, sx0, br, ModelParams::new(model, pr, so, sp_s), q, open_r != 0, k_keep.max(1) as usize, &dfa, bm_w, bk.max(4) as usize, max_len as usize, true, None, INF_COST, &mut sc);
         write_vw(paths, top_k as usize, max_len as usize, os_p, ol_p, op_p, ot_p, if oss_p.is_null() { None } else { Some(oss_p) }, oc_p);
         0
     })).unwrap_or(-99)
@@ -1173,14 +1311,22 @@ pub extern "C" fn unmosaic_dp_trie_batch_score(
         let (obs, xr, yr, sp) = unpack_obs_sp!(obs_p, m, r, c, xr_p, yr_p, sp_p, g2_p, nc, hg, wg, by, xp, model);
         let (adv, sxs, brs, out) = unsafe { (slice::from_raw_parts(adv_p, nc as usize), slice::from_raw_parts(sx_p, np as usize), slice::from_raw_parts(br_p, np as usize), slice::from_raw_parts_mut(out_p, np as usize)) };
         let trie = TrieView { edge_off: unsafe { slice::from_raw_parts(eo_p, tn as usize + 1) }, edge_ch: unpack_opt!(ec_p, te), edge_to: unpack_opt!(et_p, te), word_cost: unsafe { slice::from_raw_parts(wc_p, tn as usize) }, min_cost: unsafe { slice::from_raw_parts(mc_p, tn as usize) }, n_nodes: tn as usize, space_id: sp_id };
-        let (mp, gb, slack, max_l, bku) = (ModelParams::new(model, pr, so, sp_s), AtomicU32::new(INF_COST.to_bits()), if model == MODEL_EXACT { 0.5 } else { 8.0 }, (c as usize * 3).max(32), bk.max(8) as usize);
+        let (mp, max_l, bku, use_g2) = (ModelParams::new(model, pr, so, sp_s), (c as usize * 3).max(32), bk.max(8) as usize, model == MODEL_CONTINUOUS_PSF);
+        let gb = seed_gb(out[0], open_r, cell_shift_total(&obs, mp));
         let gb_opt = if np >= 4 && open_r == 0 { Some(&gb) } else { None };
+        let psf = if bm_w > 0 { None } else { PsfTables::build(&sp, mp) };
+        let mut br_cache: HashMap<i32, (Vec<f32>, Vec<f32>)> = HashMap::new();
+        if bm_w > 0 {
+            for &br_v in brs { br_cache.entry(br_v).or_insert_with(|| { let ys: Vec<i32> = yr.iter().map(|&v| sp.base_y - br_v + v).collect(); build_sp_y(&sp, &ys, use_g2) }); }
+        }
         par_for_chunks(out, mt, |start, ch| {
             let mut sc = Scratch::default();
             for (li, d) in ch.iter_mut().enumerate() {
                 let ji = start + li;
-                *d = if bm_w > 0 { solve_dp_trie_box_mean(&obs, &sp, xr, yr, adv, sxs[ji], brs[ji], mp, q, open_r != 0, &[], &[], &trie, lm_sc, bm_w, bku, max_l, false, gb_opt, slack, &mut sc).0 }
-                else { solve_dp_trie_point(&obs, &sp, xr, yr, adv, sxs[ji], brs[ji], mp, q, open_r != 0, &[], &[], &trie, lm_sc, bku, max_l, false, gb_opt, slack, &mut sc).0 };
+                *d = if bm_w > 0 {
+                    let pair = br_cache.get(&brs[ji]).map(|(a, b)| (a.as_slice(), b.as_slice()));
+                    solve_dp_trie_box_mean(&obs, &sp, pair, xr, yr, adv, sxs[ji], brs[ji], mp, q, open_r != 0, &[], &[], &trie, lm_sc, bm_w, bku, max_l, false, gb_opt, 0.0, &mut sc).0
+                } else { solve_dp_trie_point(&obs, &sp, psf.as_ref(), xr, yr, adv, sxs[ji], brs[ji], mp, q, open_r != 0, &[], &[], &trie, lm_sc, bku, max_l, false, gb_opt, 0.0, &mut sc).0 };
             }
         });
         0
@@ -1205,8 +1351,9 @@ pub extern "C" fn unmosaic_dp_trie_variable_width(
         let adv = unsafe { slice::from_raw_parts(adv_p, nc as usize) };
         let trie = TrieView { edge_off: unsafe { slice::from_raw_parts(eo_p, tn as usize + 1) }, edge_ch: unpack_opt!(ec_p, te), edge_to: unpack_opt!(et_p, te), word_cost: unsafe { slice::from_raw_parts(wc_p, tn as usize) }, min_cost: unsafe { slice::from_raw_parts(mc_p, tn as usize) }, n_nodes: tn as usize, space_id: sp_id };
         let (pref, suff, mp, mut sc) = (unpack_opt!(pref_p, n_pref), unpack_opt!(suff_p, n_suff), ModelParams::new(model, pr, so, sp_s), Scratch::default());
-        let (_, paths) = if bm_w > 0 { solve_dp_trie_box_mean(&obs, &sp, xr, yr, adv, sx0, br, mp, q, open_r != 0, pref, suff, &trie, lm_sc, bm_w, bk.max(8) as usize, max_len as usize, true, None, INF_COST, &mut sc) }
-            else { solve_dp_trie_point(&obs, &sp, xr, yr, adv, sx0, br, mp, q, open_r != 0, pref, suff, &trie, lm_sc, bk.max(8) as usize, max_len as usize, true, None, INF_COST, &mut sc) };
+        let psf = if bm_w > 0 { None } else { PsfTables::build(&sp, mp) };
+        let (_, paths) = if bm_w > 0 { solve_dp_trie_box_mean(&obs, &sp, None, xr, yr, adv, sx0, br, mp, q, open_r != 0, pref, suff, &trie, lm_sc, bm_w, bk.max(8) as usize, max_len as usize, true, None, INF_COST, &mut sc) }
+            else { solve_dp_trie_point(&obs, &sp, psf.as_ref(), xr, yr, adv, sx0, br, mp, q, open_r != 0, pref, suff, &trie, lm_sc, bk.max(8) as usize, max_len as usize, true, None, INF_COST, &mut sc) };
         write_vw(paths.into_iter().map(|(t, p, s)| (t, p, s, 0)).collect(), top_k as usize, max_len as usize, os_p, ol_p, op_p, ot_p, None, oc_p);
         0
     })).unwrap_or(-99)
