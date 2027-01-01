@@ -1,0 +1,26 @@
+import numpy as np
+
+from tools.exact_search_oracle import exhaustive_physical_rank
+
+
+def test_exhaustive_oracle_ranks_exact_render_first():
+    charset = "ab"
+    sprites = np.zeros((2, 3, 3), dtype=np.float32)
+    sprites[0, 1, 0] = 1.0
+    sprites[1, 1, 2] = 1.0
+    advances = np.asarray([2.0, 2.0], dtype=np.float32)
+    xs_rel = np.arange(5, dtype=np.int32)
+    ys_rel = np.asarray([0], dtype=np.int32)
+
+    target = np.zeros((1, 5), dtype=np.float32)
+    target[0, 1] = 1.0
+    target[0, 3] = 1.0
+
+    ranked = exhaustive_physical_rank(
+        target[None, ...], xs_rel, ys_rel, sprites, advances,
+        base_y=1, x_pad=0, charset=charset, sx0=0, br=0, max_len=2,
+    )
+
+    assert ranked[0][1] == "ab"
+    assert ranked[0][0] == 0.0
+    assert len(ranked) == 2 + 4
