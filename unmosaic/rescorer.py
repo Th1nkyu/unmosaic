@@ -87,11 +87,17 @@ class LocalNGramRescorer:
             prev2, prev = prev, ch
 
         if lang in ("en", "ascii", "mixed", "auto") and (lm._en_words or self._local_terms):
+            log_denom = math.log(10001.0)
             for tok in re.findall(r"[A-Za-z0-9]+", text.lower()):
-                if len(tok) >= 3 and tok in lm._en_words:
-                    score += 2.5
-                elif len(tok) == 2 and tok in lm._en_words:
-                    score += 1.5
+                r = lm._en_word_rank.get(tok)
+                if r is not None:
+                    w_z = max(0.0, (log_denom - math.log(float(r))) / log_denom)
+                    if len(tok) >= 3:
+                        score += 1.5 + 2.0 * w_z
+                    elif len(tok) == 2:
+                        score += 1.0 + 1.2 * w_z
+                    elif tok in ("a", "i"):
+                        score += 1.0
                 elif tok in self._local_terms:
                     score += 1.2
         return float(score)

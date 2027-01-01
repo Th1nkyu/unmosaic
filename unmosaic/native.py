@@ -128,6 +128,41 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
         ]
         lib.unmosaic_cjk_box_mean_batch.restype = ctypes.c_int32
 
+    if hasattr(lib, "unmosaic_dp_trie_batch_score"):
+        lib.unmosaic_dp_trie_batch_score.argtypes = [
+            _F32_P, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+            _I32_P, _I32_P,
+            _F32_P, _F32_P, _F32_P,
+            ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+            _I32_P, _I32_P, ctypes.c_int32,
+            ctypes.c_int32, ctypes.c_int32, ctypes.c_float, ctypes.c_float,
+            ctypes.c_int32, ctypes.c_int32,
+            _I32_P, _I32_P, _I32_P, _F32_P, _F32_P,
+            ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+            ctypes.c_float, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+            _F32_P,
+        ]
+        lib.unmosaic_dp_trie_batch_score.restype = ctypes.c_int32
+
+    if hasattr(lib, "unmosaic_dp_trie_variable_width"):
+        lib.unmosaic_dp_trie_variable_width.argtypes = [
+            _F32_P, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+            _I32_P, _I32_P,
+            _F32_P, _F32_P, _F32_P,
+            ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+            ctypes.c_int32, ctypes.c_int32,
+            ctypes.c_int32, ctypes.c_int32, ctypes.c_float, ctypes.c_float,
+            ctypes.c_int32, ctypes.c_int32,
+            _I32_P, ctypes.c_int32,
+            _I32_P, ctypes.c_int32,
+            _I32_P, _I32_P, _I32_P, _F32_P, _F32_P,
+            ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+            ctypes.c_float, ctypes.c_int32, ctypes.c_int32,
+            ctypes.c_int32, ctypes.c_int32,
+            _I32_P, _I32_P, _F32_P, _F32_P, _I32_P,
+        ]
+        lib.unmosaic_dp_trie_variable_width.restype = ctypes.c_int32
+
 
 def _native_disabled() -> bool:
     return os.environ.get("UNMOSAIC_NO_NATIVE", "").strip().lower() in ("1", "true", "yes")
@@ -1348,3 +1383,557 @@ def cjk_slot_batch(
         sx_c, br_c, nc_c, int(model), int(pert_r), float(sigma_obs), float(sigma_pos),
         float(pen_n), return_matrix,
     )
+
+
+def _py_dp_trie_box_mean(
+    obs: np.ndarray,
+    xs_rel: np.ndarray,
+    ys_rel: np.ndarray,
+    sprites: np.ndarray,
+    grad2: np.ndarray | None,
+    advances: np.ndarray,
+    base_y: int,
+    x_pad: int,
+    sx0: int,
+    br: int,
+    model: int,
+    sigma_obs: float,
+    sigma_pos: float,
+    q: int,
+    open_right: bool,
+    prefix_ids: list[int],
+    suffix_ids: list[int],
+    trie: dict[str, Any],
+    lm_scale: float,
+    box_mean_w: int,
+    beam_k: int,
+    max_len: int,
+    record_paths: bool,
+) -> tuple[float, list[tuple[float, float, list[int]]]]:
+    m_frames, n_rows, n_cols = obs.shape
+    n_c, h_g, w_g = sprites.shape
+    bw = max(1, int(box_mean_w))
+    half_l = bw // 2
+    half_r = bw - 1 - half_l
+    g_min_l, _ = _py_find_sprite_x_bounds(sprites, x_pad, bw)
+    var0 = max(1e-6, float(sigma_obs) * float(sigma_obs))
+    sp2 = float(sigma_pos) * float(sigma_pos)
+    sig2 = 2.0 * var0
+    use_g2 = model == MODEL_CONTINUOUS_PSF
+    e_off = trie["edge_off"]
+    e_ch = trie["edge_ch"]
+    e_to = trie["edge_to"]
+    w_cost = trie["word_cost"]
+    m_cost = trie["min_cost"]
+    sp_id = int(trie["space_id"])
+
+    xs_int = sx0 + xs_rel.astype(np.int32)
+    ys_int = base_y - br + ys_rel.astype(np.int32)
+    cum_bg = np.zeros(n_cols + 1, dtype=np.float32)
+    for k in range(n_cols):
+        cum_bg[k + 1] = cum_bg[k] + _py_bg_col_cost(obs, k, model, var0, sig2)
+    k0_init = int(np.searchsorted(xs_int, g_min_l))
+    init_cost = float(cum_bg[k0_init])
+    last_x = int(xs_int[-1])
+    max_x = max(1, last_x + 1) if open_right else max(1, last_x + half_l + 1)
+    min_end = float(last_x) + 0.5 if open_right else (max(1.0, float(int(xs_int[-2]) - half_l - 1)) if n_cols >= 2 else 1.0)
+    q = max(1, int(q))
+    max_adv = float(np.max(np.maximum(advances, 1.0)))
+    max_b = int(math.ceil(max_x * q)) + max(12, int(math.ceil(max_adv * q))) + 8
+    raw_cap = max(32, int(beam_k) * 2)
+    prune_margin = 0.5 if record_paths else 0.0
+    can_prune = model == MODEL_EXACT and not suffix_ids
+
+    sp_y = np.zeros((n_c, w_g, n_rows), dtype=np.float32)
+    g2_y = np.zeros((n_c, w_g, n_rows), dtype=np.float32) if use_g2 else None
+    for r in range(n_rows):
+        yi = int(ys_int[r])
+        if 0 <= yi < h_g:
+            sp_y[:, :, r] = sprites[:, yi, :]
+            if use_g2 and grad2 is not None:
+                g2_y[:, :, r] = grad2[:, yi, :]
+
+    z_a = np.zeros((5, n_rows), dtype=np.float32)
+    z_g = np.zeros((5, n_rows), dtype=np.float32) if use_g2 else None
+    buckets: list[list[tuple[Any, ...]]] = [[] for _ in range(max_b + 1)]
+    buckets[0].append((init_cost, init_cost, init_cost, 0.0, k0_init, z_a, z_g, 0, 0, ()))
+    pref_t = tuple(prefix_ids)
+    suff_t = tuple(suffix_ids)
+    best_term = INF_COST
+    term_paths: list[tuple[float, float, list[int]]] = []
+
+    for b in range(max_b):
+        ents = buckets[b]
+        if not ents:
+            continue
+        ents.sort(key=lambda e: (e[0], e[7], e[3]))
+        kept: list[tuple[Any, ...]] = []
+        node_cnt: dict[int, int] = {}
+        for ent in ents:
+            if can_prune and ent[0] >= best_term + prune_margin:
+                break
+            u = ent[7]
+            cap_u = 4 if u == 0 else 2
+            c_u = node_cnt.get(u, 0)
+            if c_u < cap_u:
+                node_cnt[u] = c_u + 1
+                kept.append(ent)
+                if len(kept) >= beam_k:
+                    break
+        for ent in kept:
+            skey, c_tot, c_phys, pen, ko, ca, cg, u, lead_sp, seq = ent
+            if can_prune and skey >= best_term + prune_margin:
+                continue
+            p_int = _round_even(pen)
+            is_word_end = u > 0 and float(w_cost[u]) >= 0.0
+            if is_word_end and pen >= min_end and len(seq) >= len(pref_t) and (not suff_t or seq[-len(suff_t) :] == suff_t):
+                if open_right:
+                    tail = 0.0
+                    if model == MODEL_EXACT:
+                        for s in range(5):
+                            kk = ko + s
+                            if kk >= n_cols:
+                                break
+                            tail += _py_open_col_lb(obs, kk, ca[s], model, var0, sp2, None)
+                else:
+                    tail = 0.0
+                    for s in range(5):
+                        kk = ko + s
+                        if kk >= n_cols:
+                            break
+                        tail += _py_score_col_pred(obs, kk, ca[s], cg[s] if use_g2 and cg is not None else None, model, var0, sp2, sig2)
+                    if ko + 5 < n_cols:
+                        tail += float(cum_bg[n_cols] - cum_bg[ko + 5])
+                end_lm = float(lm_scale) * max(0.0, float(w_cost[u]) - float(m_cost[u]))
+                t_tot = c_tot + tail + end_lm
+                t_phys = c_phys + tail
+                if t_tot < best_term:
+                    best_term = t_tot
+                if record_paths:
+                    term_paths.append((t_tot, t_phys, list(seq)))
+            if p_int >= max_x or len(seq) >= max_len:
+                continue
+            trans: list[tuple[int, int, float, int]] = []
+            for ei in range(int(e_off[u]), int(e_off[u + 1])):
+                ci = int(e_ch[ei])
+                if 0 <= ci < n_c:
+                    vu = int(e_to[ei])
+                    d = float(m_cost[vu]) if u == 0 else max(0.0, float(m_cost[vu]) - float(m_cost[u]))
+                    trans.append((ci, vu, float(lm_scale) * d, 2))
+            if is_word_end and 0 <= sp_id < n_c:
+                d = max(0.0, float(w_cost[u]) - float(m_cost[u]))
+                trans.append((sp_id, 0, float(lm_scale) * d, 2))
+            if u == 0 and lead_sp < 1 and len(seq) == 0 and 0 <= sp_id < n_c:
+                trans.append((sp_id, 0, float(lm_scale) * 1.0, 1))
+            for ci, v, dlm, n_lead in trans:
+                if len(seq) < len(pref_t) and ci != pref_t[len(seq)]:
+                    continue
+                np_x = pen + max(1.0, float(advances[ci]))
+                nb = _round_even(np_x * q)
+                if nb < 0 or nb > max_b:
+                    continue
+                np_int = _round_even(np_x)
+                new_ko = ko
+                while new_ko < n_cols and int(xs_int[new_ko]) < np_int + g_min_l:
+                    new_ko += 1
+                close_cost = 0.0
+                for kk in range(ko, new_ko):
+                    s = kk - ko
+                    pred = ca[s].copy() if s < 5 else np.zeros(n_rows, dtype=np.float32)
+                    pg = (cg[s].copy() if s < 5 else np.zeros(n_rows, dtype=np.float32)) if (use_g2 and cg is not None) else None
+                    xi = int(xs_int[kk]) - p_int + x_pad
+                    if 0 <= xi < w_g:
+                        pred += sp_y[ci, xi]
+                        if pg is not None and g2_y is not None:
+                            pg += g2_y[ci, xi]
+                    close_cost += _py_score_col_pred(obs, kk, pred, pg, model, var0, sp2, sig2)
+                n_phys = c_phys + close_cost
+                n_tot = c_tot + close_cost + dlm
+                nc_a = np.zeros((5, n_rows), dtype=np.float32)
+                nc_g = np.zeros((5, n_rows), dtype=np.float32) if use_g2 else None
+                lb = 0.0
+                for s in range(5):
+                    kk = new_ko + s
+                    if kk >= n_cols:
+                        break
+                    os_ = kk - ko
+                    pred = ca[os_].copy() if 0 <= os_ < 5 else np.zeros(n_rows, dtype=np.float32)
+                    pg = (cg[os_].copy() if 0 <= os_ < 5 else np.zeros(n_rows, dtype=np.float32)) if (use_g2 and cg is not None) else None
+                    xi = int(xs_int[kk]) - p_int + x_pad
+                    if 0 <= xi < w_g:
+                        pred += sp_y[ci, xi]
+                        if pg is not None and g2_y is not None:
+                            pg += g2_y[ci, xi]
+                    nc_a[s] = pred
+                    if nc_g is not None and pg is not None:
+                        nc_g[s] = pg
+                    w_rem = (int(xs_int[kk]) + half_r + 1 - np_int, bw) if ((not open_right) and s == 0) else None
+                    lb += _py_open_col_lb(obs, kk, pred, model, var0, sp2, w_rem)
+                nskey = n_tot + lb
+                if can_prune and nskey >= best_term + prune_margin:
+                    continue
+                bv = buckets[nb]
+                new_ent = (nskey, n_tot, n_phys, np_x, new_ko, nc_a, nc_g, v, n_lead, seq + (ci,))
+                if len(bv) >= raw_cap:
+                    wi = max(range(len(bv)), key=lambda i: bv[i][0])
+                    if nskey < bv[wi][0]:
+                        bv[wi] = new_ent
+                else:
+                    bv.append(new_ent)
+
+    if not record_paths:
+        return best_term, []
+    term_paths.sort(key=lambda t: t[0])
+    return best_term, term_paths
+
+
+def _py_dp_trie_point(
+    obs: np.ndarray,
+    xs_rel: np.ndarray,
+    ys_rel: np.ndarray,
+    sprites: np.ndarray,
+    grad2: np.ndarray | None,
+    advances: np.ndarray,
+    base_y: int,
+    x_pad: int,
+    sx0: int,
+    br: int,
+    model: int,
+    pert_r: int,
+    sigma_obs: float,
+    sigma_pos: float,
+    q: int,
+    open_right: bool,
+    prefix_ids: list[int],
+    suffix_ids: list[int],
+    trie: dict[str, Any],
+    lm_scale: float,
+    beam_k: int,
+    max_len: int,
+    record_paths: bool,
+) -> tuple[float, list[tuple[float, float, list[int]]]]:
+    var0 = max(1e-6, float(sigma_obs) * float(sigma_obs))
+    sp2 = float(sigma_pos) * float(sigma_pos)
+    sig2 = 2.0 * var0
+    gc = _py_build_grid_ctx(obs, xs_rel, ys_rel, advances, base_y, sx0, br, model, var0, sig2, open_right, pert_r=pert_r)
+    if gc is None:
+        return INF_COST, []
+    xs_int = gc["xs_int"]
+    ys_int = gc["ys_int"]
+    cum_bg = gc["cum_bg"]
+    init_cost = gc["init_cost"]
+    max_x = gc["max_x"]
+    min_end = gc["min_end"]
+    adv_i = gc["adv_i"]
+    k_of_x = gc["k_of_x"]
+    _, n_rows, n_cols = obs.shape
+    n_c = sprites.shape[0]
+    q = max(1, int(q))
+    max_b = int(math.ceil(max_x * q)) + max(20, int(gc["max_adv"]) * q)
+    cost_mat = _py_cost_mat(obs, sprites, grad2, gc, x_pad, model, pert_r, var0, sp2, sig2)
+    raw_cap = max(32, int(beam_k) * 2)
+    prune_margin = 0.5 if record_paths else 0.0
+    can_prune = model == MODEL_EXACT and not suffix_ids
+
+    e_off = trie["edge_off"]
+    e_ch = trie["edge_ch"]
+    e_to = trie["edge_to"]
+    w_cost = trie["word_cost"]
+    m_cost = trie["min_cost"]
+    sp_id = int(trie["space_id"])
+
+    buckets: list[list[tuple[float, float, float, int, int, int, tuple[int, ...]]]] = [[] for _ in range(max_b + 1)]
+    buckets[0].append((init_cost, init_cost, 0.0, 0, 0, 0, ()))
+    pref_t = tuple(prefix_ids)
+    suff_t = tuple(suffix_ids)
+    best_term = INF_COST
+    term_paths: list[tuple[float, float, list[int]]] = []
+
+    for b in range(max_b):
+        ents = buckets[b]
+        if not ents:
+            continue
+        ents.sort(key=lambda e: (e[0], e[4], e[2]))
+        kept: list[tuple[float, float, float, int, int, int, tuple[int, ...]]] = []
+        node_cnt: dict[int, int] = {}
+        for ent in ents:
+            if can_prune and ent[0] >= best_term + prune_margin:
+                break
+            u = ent[4]
+            cap_u = 4 if u == 0 else 2
+            c_u = node_cnt.get(u, 0)
+            if c_u < cap_u:
+                node_cnt[u] = c_u + 1
+                kept.append(ent)
+                if len(kept) >= beam_k:
+                    break
+        for tot, phys, pen, prev_p, u, lead_sp, seq in kept:
+            if can_prune and tot >= best_term + prune_margin:
+                continue
+            p_int = _round_even(pen)
+            p_u = max(0, p_int)
+            ke = int(k_of_x[min(p_u, len(k_of_x) - 1)])
+            is_word_end = u > 0 and float(w_cost[u]) >= 0.0
+            if is_word_end and pen >= min_end and len(seq) >= len(pref_t) and (not suff_t or seq[-len(suff_t) :] == suff_t):
+                if model == MODEL_GMM_EXACT and pert_r > 0 and seq:
+                    last_ci = seq[-1]
+                    ke_bg = min(n_cols, max(ke, int(np.searchsorted(xs_int, p_int + pert_r + 1))))
+                    tail = float(cum_bg[n_cols] - cum_bg[ke_bg])
+                    for ka in range(ke, ke_bg):
+                        xi = int(xs_int[ka]) - prev_p + x_pad
+                        for ri in range(n_rows):
+                            tail += _py_cell_cost(obs, sprites, grad2, last_ci, int(ys_int[ri]), xi, ri, ka, model, pert_r, var0, sp2, sig2)
+                else:
+                    tail = float(cum_bg[n_cols] - cum_bg[ke])
+                end_lm = float(lm_scale) * max(0.0, float(w_cost[u]) - float(m_cost[u]))
+                t_tot = tot + tail + end_lm
+                t_phys = phys + tail
+                if t_tot < best_term:
+                    best_term = t_tot
+                if record_paths:
+                    term_paths.append((t_tot, t_phys, list(seq)))
+            if p_int >= max_x or p_u > max_x or len(seq) >= max_len:
+                continue
+            trans: list[tuple[int, int, float, int]] = []
+            for ei in range(int(e_off[u]), int(e_off[u + 1])):
+                ci = int(e_ch[ei])
+                if 0 <= ci < n_c:
+                    vu = int(e_to[ei])
+                    d = float(m_cost[vu]) if u == 0 else max(0.0, float(m_cost[vu]) - float(m_cost[u]))
+                    trans.append((ci, vu, float(lm_scale) * d, 2))
+            if is_word_end and 0 <= sp_id < n_c:
+                d = max(0.0, float(w_cost[u]) - float(m_cost[u]))
+                trans.append((sp_id, 0, float(lm_scale) * d, 2))
+            if u == 0 and lead_sp < 1 and len(seq) == 0 and 0 <= sp_id < n_c:
+                trans.append((sp_id, 0, float(lm_scale) * 1.0, 1))
+            for ci, v, dlm, n_lead in trans:
+                if len(seq) < len(pref_t) and ci != pref_t[len(seq)]:
+                    continue
+                np_x = pen + max(1.0, float(advances[ci]))
+                nb = _round_even(np_x * q)
+                if nb < 0 or nb > max_b:
+                    continue
+                np_int = _round_even(np_x)
+                d_idx = min(2, max(0, np_int - p_int - int(adv_i[ci]) + 1))
+                step_phys = float(cost_mat[d_idx, p_u, ci])
+                nphys = phys + step_phys
+                ntot = tot + step_phys + dlm
+                if can_prune and ntot >= best_term + prune_margin:
+                    continue
+                bv = buckets[nb]
+                new_ent = (ntot, nphys, np_x, p_int, v, n_lead, seq + (ci,))
+                if len(bv) >= raw_cap:
+                    wi = max(range(len(bv)), key=lambda i: bv[i][0])
+                    if ntot < bv[wi][0]:
+                        bv[wi] = new_ent
+                else:
+                    bv.append(new_ent)
+
+    if not record_paths:
+        return best_term, []
+    term_paths.sort(key=lambda t: t[0])
+    return best_term, term_paths
+
+
+def dp_trie_batch_score(
+    obs_stack: np.ndarray,
+    xs_rel: np.ndarray,
+    ys_rel: np.ndarray,
+    sprites: np.ndarray,
+    advances: np.ndarray,
+    base_y: int,
+    x_pad: int,
+    sx_arr: np.ndarray,
+    br_arr: np.ndarray,
+    trie: dict[str, Any],
+    *,
+    grad2: np.ndarray | None = None,
+    model: int = MODEL_EXACT,
+    pert_r: int = 0,
+    sigma_obs: float = 0.055,
+    sigma_pos: float = 0.0,
+    q: int = 2,
+    open_right: bool = False,
+    lm_scale: float = 0.0,
+    box_mean_w: int = 0,
+    beam_k: int = 56,
+    max_threads: int = 12,
+    force_python: bool = False,
+) -> np.ndarray:
+    """Batch-score (sx0, br) alignments under a weight-pushed word Trie."""
+    obs_c = np.ascontiguousarray(obs_stack, dtype=np.float32)
+    xr_c = np.ascontiguousarray(xs_rel, dtype=np.int32)
+    yr_c = np.ascontiguousarray(ys_rel, dtype=np.int32)
+    sp_c = np.ascontiguousarray(sprites, dtype=np.float32)
+    g2_c = np.ascontiguousarray(grad2, dtype=np.float32) if grad2 is not None else None
+    adv_c = np.ascontiguousarray(advances, dtype=np.float32)
+    sx_c = np.ascontiguousarray(sx_arr, dtype=np.int32)
+    br_c = np.ascontiguousarray(br_arr, dtype=np.int32)
+    out = np.full(sx_c.size, INF_COST, dtype=np.float32)
+    if sx_c.size == 0:
+        return out
+
+    e_off = np.ascontiguousarray(trie["edge_off"], dtype=np.int32)
+    e_ch = np.ascontiguousarray(trie["edge_ch"], dtype=np.int32)
+    e_to = np.ascontiguousarray(trie["edge_to"], dtype=np.int32)
+    w_cost = np.ascontiguousarray(trie["word_cost"], dtype=np.float32)
+    m_cost = np.ascontiguousarray(trie["min_cost"], dtype=np.float32)
+    sp_id = int(trie["space_id"])
+
+    lib = None if force_python else _load_lib()
+    if lib is not None and hasattr(lib, "unmosaic_dp_trie_batch_score"):
+        rc = int(lib.unmosaic_dp_trie_batch_score(
+            obs_c.ctypes.data_as(_F32_P), obs_c.shape[0], obs_c.shape[1], obs_c.shape[2],
+            xr_c.ctypes.data_as(_I32_P), yr_c.ctypes.data_as(_I32_P),
+            sp_c.ctypes.data_as(_F32_P),
+            g2_c.ctypes.data_as(_F32_P) if g2_c is not None else None,
+            adv_c.ctypes.data_as(_F32_P),
+            sp_c.shape[0], sp_c.shape[1], sp_c.shape[2], int(base_y), int(x_pad),
+            sx_c.ctypes.data_as(_I32_P), br_c.ctypes.data_as(_I32_P), sx_c.size,
+            int(model), int(pert_r), float(sigma_obs), float(sigma_pos),
+            int(q), 1 if open_right else 0,
+            e_off.ctypes.data_as(_I32_P),
+            e_ch.ctypes.data_as(_I32_P) if e_ch.size else None,
+            e_to.ctypes.data_as(_I32_P) if e_to.size else None,
+            w_cost.ctypes.data_as(_F32_P),
+            m_cost.ctypes.data_as(_F32_P),
+            w_cost.size, e_ch.size, sp_id,
+            float(lm_scale), int(box_mean_w), int(beam_k), int(max_threads),
+            out.ctypes.data_as(_F32_P),
+        ))
+        if rc == 0:
+            return out
+
+    max_l = max(32, obs_c.shape[2] * 3)
+    for i in range(sx_c.size):
+        if int(box_mean_w) > 0:
+            val, _ = _py_dp_trie_box_mean(
+                obs_c, xr_c, yr_c, sp_c, g2_c, adv_c, int(base_y), int(x_pad),
+                int(sx_c[i]), int(br_c[i]), int(model), float(sigma_obs), float(sigma_pos),
+                int(q), open_right, [], [], trie, float(lm_scale), int(box_mean_w),
+                max(8, int(beam_k)), max_l, False,
+            )
+        else:
+            val, _ = _py_dp_trie_point(
+                obs_c, xr_c, yr_c, sp_c, g2_c, adv_c, int(base_y), int(x_pad),
+                int(sx_c[i]), int(br_c[i]), int(model), int(pert_r), float(sigma_obs), float(sigma_pos),
+                int(q), open_right, [], [], trie, float(lm_scale),
+                max(8, int(beam_k)), max_l, False,
+            )
+        out[i] = np.float32(val)
+    return out
+
+
+def dp_trie_variable_width(
+    obs_stack: np.ndarray,
+    xs_rel: np.ndarray,
+    ys_rel: np.ndarray,
+    sprites: np.ndarray,
+    advances: np.ndarray,
+    base_y: int,
+    x_pad: int,
+    sx0: int,
+    br: int,
+    trie: dict[str, Any],
+    *,
+    grad2: np.ndarray | None = None,
+    model: int = MODEL_EXACT,
+    pert_r: int = 0,
+    sigma_obs: float = 0.055,
+    sigma_pos: float = 0.0,
+    q: int = 2,
+    open_right: bool = False,
+    prefix_ids: list[int] | None = None,
+    suffix_ids: list[int] | None = None,
+    lm_scale: float = 0.0,
+    box_mean_w: int = 0,
+    beam_k: int = 160,
+    top_k: int = 32,
+    max_len: int = 64,
+    force_python: bool = False,
+) -> list[tuple[float, float, list[int], int]]:
+    """Decode top-k sequences under a weight-pushed word Trie; matches dp_variable_width return tuples."""
+    obs_c = np.ascontiguousarray(obs_stack, dtype=np.float32)
+    xr_c = np.ascontiguousarray(xs_rel, dtype=np.int32)
+    yr_c = np.ascontiguousarray(ys_rel, dtype=np.int32)
+    sp_c = np.ascontiguousarray(sprites, dtype=np.float32)
+    g2_c = np.ascontiguousarray(grad2, dtype=np.float32) if grad2 is not None else None
+    adv_c = np.ascontiguousarray(advances, dtype=np.float32)
+    pref_l = list(prefix_ids or [])
+    suff_l = list(suffix_ids or [])
+    pref_c = np.ascontiguousarray(pref_l, dtype=np.int32) if pref_l else None
+    suff_c = np.ascontiguousarray(suff_l, dtype=np.int32) if suff_l else None
+
+    e_off = np.ascontiguousarray(trie["edge_off"], dtype=np.int32)
+    e_ch = np.ascontiguousarray(trie["edge_ch"], dtype=np.int32)
+    e_to = np.ascontiguousarray(trie["edge_to"], dtype=np.int32)
+    w_cost = np.ascontiguousarray(trie["word_cost"], dtype=np.float32)
+    m_cost = np.ascontiguousarray(trie["min_cost"], dtype=np.float32)
+    sp_id = int(trie["space_id"])
+
+    lib = None if force_python else _load_lib()
+    if lib is not None and hasattr(lib, "unmosaic_dp_trie_variable_width"):
+        tk = max(1, int(top_k))
+        ml = max(1, int(max_len))
+        out_seqs = np.full((tk, ml), -1, dtype=np.int32)
+        out_lens = np.zeros(tk, dtype=np.int32)
+        out_phys = np.zeros(tk, dtype=np.float32)
+        out_tot = np.zeros(tk, dtype=np.float32)
+        out_cnt = ctypes.c_int32(0)
+        rc = int(lib.unmosaic_dp_trie_variable_width(
+            obs_c.ctypes.data_as(_F32_P), obs_c.shape[0], obs_c.shape[1], obs_c.shape[2],
+            xr_c.ctypes.data_as(_I32_P), yr_c.ctypes.data_as(_I32_P),
+            sp_c.ctypes.data_as(_F32_P),
+            g2_c.ctypes.data_as(_F32_P) if g2_c is not None else None,
+            adv_c.ctypes.data_as(_F32_P),
+            sp_c.shape[0], sp_c.shape[1], sp_c.shape[2], int(base_y), int(x_pad),
+            int(sx0), int(br),
+            int(model), int(pert_r), float(sigma_obs), float(sigma_pos),
+            int(q), 1 if open_right else 0,
+            pref_c.ctypes.data_as(_I32_P) if pref_c is not None else None, len(pref_l),
+            suff_c.ctypes.data_as(_I32_P) if suff_c is not None else None, len(suff_l),
+            e_off.ctypes.data_as(_I32_P),
+            e_ch.ctypes.data_as(_I32_P) if e_ch.size else None,
+            e_to.ctypes.data_as(_I32_P) if e_to.size else None,
+            w_cost.ctypes.data_as(_F32_P),
+            m_cost.ctypes.data_as(_F32_P),
+            w_cost.size, e_ch.size, sp_id,
+            float(lm_scale), int(box_mean_w), int(beam_k), tk, ml,
+            out_seqs.ctypes.data_as(_I32_P),
+            out_lens.ctypes.data_as(_I32_P),
+            out_phys.ctypes.data_as(_F32_P),
+            out_tot.ctypes.data_as(_F32_P),
+            ctypes.byref(out_cnt),
+        ))
+        if rc == 0:
+            n = int(out_cnt.value)
+            return [
+                (float(out_tot[i]), float(out_phys[i]), [int(v) for v in out_seqs[i, : int(out_lens[i])]], 0)
+                for i in range(n)
+            ]
+
+    if int(box_mean_w) > 0:
+        _, paths = _py_dp_trie_box_mean(
+            obs_c, xr_c, yr_c, sp_c, g2_c, adv_c, int(base_y), int(x_pad),
+            int(sx0), int(br), int(model), float(sigma_obs), float(sigma_pos),
+            int(q), open_right, pref_l, suff_l, trie, float(lm_scale), int(box_mean_w),
+            max(8, int(beam_k)), int(max_len), True,
+        )
+    else:
+        _, paths = _py_dp_trie_point(
+            obs_c, xr_c, yr_c, sp_c, g2_c, adv_c, int(base_y), int(x_pad),
+            int(sx0), int(br), int(model), int(pert_r), float(sigma_obs), float(sigma_pos),
+            int(q), open_right, pref_l, suff_l, trie, float(lm_scale),
+            max(8, int(beam_k)), int(max_len), True,
+        )
+    seen: set[tuple[int, ...]] = set()
+    out_list: list[tuple[float, float, list[int], int]] = []
+    for tot, phys, seq in paths:
+        if len(out_list) >= int(top_k):
+            break
+        key = tuple(seq)
+        if not seq or len(seq) > int(max_len) or key in seen:
+            continue
+        seen.add(key)
+        out_list.append((float(tot), float(phys), seq, 0))
+    return out_list

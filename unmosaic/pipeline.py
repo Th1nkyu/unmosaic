@@ -162,7 +162,7 @@ def _try_mosaic_lens_handoff(
 def _en_ui_fonts(en_cs: str, explicit_font: Path | None) -> list[Path]:
     if explicit_font is not None:
         return [resolve_font("en", explicit=explicit_font)]
-    en_pref = ("pingfang", "msyh", "wechatsans", "misans", "segoe ui", "arial")
+    en_pref = ("pingfang", "msyh", "wechatsans", "misans", "segoe ui", "segoe ui variable", "arial")
     en_seen: set[Path] = set()
     fonts: list[Path] = []
     for hint in en_pref:

@@ -82,3 +82,47 @@ def test_en_corpus_bigrams_trigrams_and_rescorer():
     rescorer = LocalNGramRescorer()
     s_good, s_bad = rescorer.score_candidates(["hello world", "xqzjk wprld"], lang="en")
     assert s_good > s_bad + 10.0
+
+
+def test_en_word_trie_vocab_and_weight_pushing():
+    from unmosaic.lm import build_en_word_trie
+
+    cs = "abcdefghijklmnopqrstuvwxyz0123456789 "
+    trie = build_en_word_trie(cs, max_words=5000)
+    assert trie is not None
+    assert trie["n_words"] == 5000
+
+    e_off = trie["edge_off"]
+    e_ch = trie["edge_ch"]
+    e_to = trie["edge_to"]
+    w_cost = trie["word_cost"]
+    m_cost = trie["min_cost"]
+    cmap = {ch: i for i, ch in enumerate(cs)}
+
+    def _lookup(word: str) -> float:
+        u = 0
+        for ch in word:
+            cid = cmap[ch]
+            found = -1
+            for ei in range(int(e_off[u]), int(e_off[u + 1])):
+                if int(e_ch[ei]) == cid:
+                    found = int(e_to[ei])
+                    break
+            if found < 0:
+                return -1.0
+            u = found
+        return float(w_cost[u])
+
+    assert _lookup("test") >= 0.0
+    assert _lookup("example") >= 0.0
+    assert _lookup("a") >= 0.0
+    assert _lookup("i") >= 0.0
+    for bad in ("l", "s", "t"):
+        assert _lookup(bad) < 0.0, f"bogus 1-char word {bad!r} should be excluded"
+
+    for u in range(trie["n_nodes"]):
+        if float(w_cost[u]) >= 0.0:
+            assert float(w_cost[u]) + 1e-6 >= float(m_cost[u])
+        for ei in range(int(e_off[u]), int(e_off[u + 1])):
+            v = int(e_to[ei])
+            assert float(m_cost[v]) + 1e-6 >= float(m_cost[u])

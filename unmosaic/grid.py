@@ -204,7 +204,11 @@ def _sample_active_alpha_at_centers(
         dark_on_light = med_v >= 127.0 or (med_v - min_obs) >= (max_obs - med_v)
         if is_diluted:
             bg_eff = float(np.percentile(all_raw, 90)) if dark_on_light else float(np.percentile(all_raw, 10))
-            fg_eff = 0.0 if dark_on_light else 255.0
+            fg_eff = (
+                float(spec.fg)
+                if ((dark_on_light and 0 <= spec.fg < min_obs) or ((not dark_on_light) and max_obs < spec.fg <= 255))
+                else (0.0 if dark_on_light else 255.0)
+            )
         elif spec.bg < 235:
             bg_eff = float(np.percentile(all_raw, 90))
             span = max(1.0, bg_eff - min_obs)

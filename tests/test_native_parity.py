@@ -251,3 +251,44 @@ def test_strided_gmm_exact_and_trailing_tail_parity_rust_vs_numpy():
     for (rt, rp, rs, rss), (pt, pp, ps, pss) in zip(vw_r, vw_p):
         assert rs == ps and rss == pss
         assert abs(rt - pt) <= 1e-4 and abs(rp - pp) <= 1e-4
+
+
+def test_dp_trie_parity_rust_vs_numpy():
+    from unmosaic.native import dp_trie_batch_score, dp_trie_variable_width
+
+    obs, xr, yr, sp, g2, adv, by, xp, _uni = _synth_problem(seed=89, n_c=6, n_rows=3, n_cols=8, m_frames=2)
+    # Build tiny weight-pushed CSR Trie over ids 0..4 with space_id=5
+    # Words: [0,1] (cost=1.5), [0,2] (cost=2.0), [3,4] (cost=1.8), [0] (cost=2.5)
+    # Nodes: 0(root), 1(0), 2(0,1), 3(0,2), 4(3), 5(3,4)
+    trie = {
+        "edge_off": np.array([0, 2, 4, 4, 4, 5, 5], dtype=np.int32),
+        "edge_ch": np.array([0, 3, 1, 2, 4], dtype=np.int32),
+        "edge_to": np.array([1, 4, 2, 3, 5], dtype=np.int32),
+        "word_cost": np.array([-1.0, 2.5, 1.5, 2.0, -1.0, 1.8], dtype=np.float32),
+        "min_cost": np.array([1.5, 1.5, 1.5, 2.0, 1.8, 1.8], dtype=np.float32),
+        "space_id": 5,
+        "n_nodes": 6,
+        "n_words": 4,
+    }
+    sx_arr = np.array([-4, 0, 4], dtype=np.int32)
+    br_arr = np.array([10, 12, 10], dtype=np.int32)
+    cases = [
+        (9, MODEL_EXACT, 0),
+        (9, MODEL_CONTINUOUS_PSF, 0),
+        (0, MODEL_EXACT, 0),
+        (0, MODEL_GMM_EXACT, 2),
+    ]
+    for bw, model, pr in cases:
+        xr_use = np.arange(-9, -9 + 8 * 9, 9, dtype=np.int32) if bw > 0 else xr
+        kw = dict(grad2=g2, model=model, pert_r=pr, sigma_obs=0.07, sigma_pos=0.4, q=2, lm_scale=0.08, box_mean_w=bw, beam_k=24)
+        sc_r = dp_trie_batch_score(obs, xr_use, yr, sp, adv, by, xp, sx_arr, br_arr, trie, **kw)
+        sc_p = dp_trie_batch_score(obs, xr_use, yr, sp, adv, by, xp, sx_arr, br_arr, trie, force_python=True, **kw)
+        assert np.allclose(sc_r, sc_p, rtol=1e-4, atol=1e-4), (
+            f"trie batch bw={bw} model={model} r={sc_r} p={sc_p}"
+        )
+        vw_r = dp_trie_variable_width(obs, xr_use, yr, sp, adv, by, xp, 0, 12, trie, top_k=8, max_len=14, **kw)
+        vw_p = dp_trie_variable_width(obs, xr_use, yr, sp, adv, by, xp, 0, 12, trie, top_k=8, max_len=14, force_python=True, **kw)
+        assert len(vw_r) == len(vw_p), f"trie vw len bw={bw} model={model}: {len(vw_r)} vs {len(vw_p)}"
+        for (rt, rp, rs, _), (pt, pp, ps, _) in zip(vw_r, vw_p):
+            assert rs == ps, f"trie vw seq bw={bw} model={model}: {rs} vs {ps}"
+            assert abs(rt - pt) <= 1e-4 and abs(rp - pp) <= 1e-4

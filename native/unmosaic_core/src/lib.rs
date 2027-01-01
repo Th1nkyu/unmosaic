@@ -2465,3 +2465,883 @@ pub extern "C" fn unmosaic_cjk_box_mean_batch(
     }));
     res.unwrap_or(-99)
 }
+
+struct TrieView<'a> {
+    edge_off: &'a [i32],
+    edge_ch: &'a [i32],
+    edge_to: &'a [i32],
+    word_cost: &'a [f32],
+    min_cost: &'a [f32],
+    n_nodes: usize,
+    space_id: i32,
+}
+
+#[derive(Clone, Copy)]
+struct TrieBoxEntry {
+    sort_key: f32,
+    closed_tot: f32,
+    closed_phys: f32,
+    pen: f64,
+    k_open: usize,
+    carry_off: usize,
+    trie_u: usize,
+    lead_sp: u8,
+    node: i32,
+}
+
+#[derive(Clone, Copy)]
+struct TriePtEntry {
+    tot: f32,
+    phys: f32,
+    pen: f64,
+    prev_p: i32,
+    trie_u: usize,
+    lead_sp: u8,
+    node: i32,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_dp_trie_box_mean(
+    obs: &ObsView,
+    sp: &SpriteView,
+    xr: &[i32],
+    yr: &[i32],
+    adv_s: &[f32],
+    sx0: i32,
+    br: i32,
+    mp: ModelParams,
+    q: i32,
+    open_right: bool,
+    pref_s: &[i32],
+    suff_s: &[i32],
+    trie: &TrieView,
+    lm_scale: f32,
+    bw: i32,
+    beam_k: usize,
+    max_len: usize,
+    record_paths: bool,
+) -> (f32, Vec<(f32, f32, Vec<i32>)>) {
+    let r_u = obs.n_rows;
+    let c_u = obs.n_cols;
+    let wg_u = sp.w_g;
+    let bw = bw.max(1);
+    let half_l = bw / 2;
+    let half_r = bw - 1 - half_l;
+    let (g_min_l, _) = find_sprite_x_bounds(sp, bw);
+    let xs_int: Vec<i32> = xr.iter().map(|&v| sx0 + v).collect();
+    let ys_int: Vec<i32> = yr.iter().map(|&v| sp.base_y - br + v).collect();
+    let mut cum_bg = Vec::with_capacity(c_u + 1);
+    cum_bg.push(0.0f32);
+    let mut run = 0.0f32;
+    for k in 0..c_u {
+        run += mp.bg_col_cost(obs, k);
+        cum_bg.push(run);
+    }
+    let k0_init = searchsorted_i32(&xs_int, g_min_l);
+    let init_cost = cum_bg[k0_init];
+    let mut max_adv_f = 1.0f64;
+    for &a in adv_s {
+        max_adv_f = max_adv_f.max((a as f64).max(1.0));
+    }
+    let last_x = *xs_int.last().unwrap_or(&0);
+    let max_x = if open_right { (last_x + 1).max(1) } else { (last_x + half_l + 1).max(1) };
+    let min_end = if open_right {
+        (last_x as f64) + 0.5
+    } else if c_u >= 2 {
+        1.0f64.max((xs_int[c_u - 2] - half_l - 1) as f64)
+    } else {
+        1.0
+    };
+    let q = q.max(1);
+    let use_g2 = mp.model == MODEL_CONTINUOUS_PSF;
+    let c_stride = if use_g2 { 2 * MAX_OPEN * r_u } else { MAX_OPEN * r_u };
+    let (sp_y, g2_y) = build_sp_y(sp, &ys_int, use_g2);
+    let max_b = ((max_x as f64) * (q as f64)).ceil() as usize + ((max_adv_f * (q as f64)).ceil() as usize).max(12) + 8;
+    let raw_cap = (beam_k * 2).max(32);
+    let prune_margin = if record_paths { 0.5f32 } else { 0.0f32 };
+    let can_prune = mp.model == MODEL_EXACT && suff_s.is_empty();
+
+    let need_arena = record_paths || !pref_s.is_empty() || !suff_s.is_empty();
+    let mut arena: Vec<ArenaNode> = if need_arena { Vec::with_capacity(4096) } else { Vec::new() };
+    let mut carry_pool: Vec<f32> = vec![0.0f32; c_stride];
+    let mut buckets: Vec<Vec<TrieBoxEntry>> = (0..=max_b).map(|_| Vec::new()).collect();
+    buckets[0].push(TrieBoxEntry {
+        sort_key: init_cost,
+        closed_tot: init_cost,
+        closed_phys: init_cost,
+        pen: 0.0,
+        k_open: k0_init,
+        carry_off: 0,
+        trie_u: 0,
+        lead_sp: 0,
+        node: -1,
+    });
+    let mut node_cnt: Vec<u16> = vec![0u16; trie.n_nodes];
+    let mut touched: Vec<usize> = Vec::with_capacity(beam_k * 2);
+    let mut kept: Vec<TrieBoxEntry> = Vec::with_capacity(beam_k);
+    let mut term_paths: Vec<(f32, f32, i32)> = Vec::new();
+    let mut best_term = INF_COST;
+
+    let mut tmp_pred = vec![0.0f32; r_u];
+    let mut tmp_g2 = if use_g2 { vec![0.0f32; r_u] } else { Vec::new() };
+    let mut tmp_carry = vec![0.0f32; c_stride];
+    let mut cur_carry = vec![0.0f32; c_stride];
+
+    for b in 0..max_b {
+        let mut ents = std::mem::take(&mut buckets[b]);
+        if ents.is_empty() {
+            continue;
+        }
+        ents.sort_by(|a, b| {
+            a.sort_key
+                .partial_cmp(&b.sort_key)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.trie_u.cmp(&b.trie_u))
+                .then_with(|| a.pen.partial_cmp(&b.pen).unwrap_or(std::cmp::Ordering::Equal))
+        });
+        kept.clear();
+        for ent in ents {
+            if can_prune && ent.sort_key >= best_term + prune_margin {
+                break;
+            }
+            let u = ent.trie_u;
+            let cap_u = if u == 0 { 4u16 } else { 2u16 };
+            if node_cnt[u] == 0 {
+                touched.push(u);
+            }
+            if node_cnt[u] < cap_u {
+                node_cnt[u] += 1;
+                kept.push(ent);
+                if kept.len() >= beam_k {
+                    break;
+                }
+            }
+        }
+        for &u in &touched {
+            node_cnt[u] = 0;
+        }
+        touched.clear();
+
+        for ent in &kept {
+            if can_prune && ent.sort_key >= best_term + prune_margin {
+                continue;
+            }
+            let u = ent.trie_u;
+            let p_int = round_even_i32(ent.pen);
+            let cur_depth = if need_arena && ent.node >= 0 { arena[ent.node as usize].depth as usize } else { 0 };
+            cur_carry.copy_from_slice(&carry_pool[ent.carry_off..ent.carry_off + c_stride]);
+            let old_carry = &cur_carry[..];
+            let is_word_end = u > 0 && trie.word_cost[u] >= 0.0;
+            if is_word_end
+                && ent.pen >= min_end
+                && cur_depth >= pref_s.len()
+                && (suff_s.is_empty() || matches_suffix(&arena, ent.node, suff_s))
+            {
+                let tail = flush_open_cols(obs, ent.k_open, old_carry, &cum_bg, use_g2, mp, open_right);
+                let end_lm = lm_scale * (trie.word_cost[u] - trie.min_cost[u]).max(0.0);
+                let t_tot = ent.closed_tot + tail + end_lm;
+                let t_phys = ent.closed_phys + tail;
+                if t_tot < best_term {
+                    best_term = t_tot;
+                }
+                if record_paths {
+                    term_paths.push((t_tot, t_phys, ent.node));
+                }
+            }
+            if p_int >= max_x || (need_arena && cur_depth >= max_len) {
+                continue;
+            }
+
+            let e0 = trie.edge_off[u] as usize;
+            let e1 = trie.edge_off[u + 1] as usize;
+            let allow_sp_word = is_word_end && trie.space_id >= 0 && (trie.space_id as usize) < sp.n_c;
+            let allow_sp_lead = u == 0 && ent.lead_sp < 1 && cur_depth == 0 && trie.space_id >= 0 && (trie.space_id as usize) < sp.n_c;
+            let n_extra = (allow_sp_word as usize) + (allow_sp_lead as usize);
+            let n_trans = (e1 - e0) + n_extra;
+            for ti in 0..n_trans {
+                let (ci, v, dlm, n_lead): (usize, usize, f32, u8) = if ti < (e1 - e0) {
+                    let ei = e0 + ti;
+                    let ch_i = trie.edge_ch[ei];
+                    if ch_i < 0 || (ch_i as usize) >= sp.n_c {
+                        continue;
+                    }
+                    let vu = trie.edge_to[ei] as usize;
+                    let d = if u == 0 {
+                        trie.min_cost[vu]
+                    } else {
+                        (trie.min_cost[vu] - trie.min_cost[u]).max(0.0)
+                    };
+                    (ch_i as usize, vu, lm_scale * d, 2)
+                } else if allow_sp_word && ti == (e1 - e0) {
+                    let d = (trie.word_cost[u] - trie.min_cost[u]).max(0.0);
+                    (trie.space_id as usize, 0, lm_scale * d, 2)
+                } else {
+                    (trie.space_id as usize, 0, lm_scale * 1.0, 1)
+                };
+                if cur_depth < pref_s.len() && (ci as i32) != pref_s[cur_depth] {
+                    continue;
+                }
+                let np_x = ent.pen + (adv_s[ci] as f64).max(1.0);
+                let nb = round_even_i32(np_x * (q as f64));
+                if nb < 0 || (nb as usize) > max_b {
+                    continue;
+                }
+                let np_int = round_even_i32(np_x);
+                let mut new_ko = ent.k_open;
+                while new_ko < c_u && xs_int[new_ko] < np_int + g_min_l {
+                    new_ko += 1;
+                }
+                let mut close_cost = 0.0f32;
+                for kk in ent.k_open..new_ko {
+                    let s = kk - ent.k_open;
+                    if s < MAX_OPEN {
+                        tmp_pred.copy_from_slice(&old_carry[s * r_u..(s + 1) * r_u]);
+                        if use_g2 {
+                            tmp_g2.copy_from_slice(&old_carry[MAX_OPEN * r_u + s * r_u..MAX_OPEN * r_u + (s + 1) * r_u]);
+                        }
+                    } else {
+                        tmp_pred.fill(0.0);
+                        if use_g2 {
+                            tmp_g2.fill(0.0);
+                        }
+                    }
+                    let xi = xs_int[kk] - p_int + sp.x_pad;
+                    if xi >= 0 && (xi as usize) < wg_u {
+                        let src_off = (ci * wg_u + (xi as usize)) * r_u;
+                        let src_a = &sp_y[src_off..src_off + r_u];
+                        for r in 0..r_u {
+                            tmp_pred[r] += src_a[r];
+                        }
+                        if use_g2 {
+                            let src_g = &g2_y[src_off..src_off + r_u];
+                            for r in 0..r_u {
+                                tmp_g2[r] += src_g[r];
+                            }
+                        }
+                    }
+                    let g2_opt = if use_g2 { Some(tmp_g2.as_slice()) } else { None };
+                    close_cost += score_col_pred(obs, kk, &tmp_pred, g2_opt, mp);
+                }
+                let n_phys = ent.closed_phys + close_cost;
+                let n_tot = ent.closed_tot + close_cost + dlm;
+                let lb = build_carry_and_lb(
+                    obs, &sp_y, &g2_y, wg_u, sp.x_pad, &xs_int, ci, p_int, np_int, ent.k_open, new_ko,
+                    old_carry, &mut tmp_carry, use_g2, mp, half_r, bw, open_right,
+                );
+                let skey = n_tot + lb;
+                if can_prune && skey >= best_term + prune_margin {
+                    continue;
+                }
+                let b_vec = &mut buckets[nb as usize];
+                if b_vec.len() >= raw_cap {
+                    let mut worst_i = 0usize;
+                    let mut worst_k = b_vec[0].sort_key;
+                    for (idx, e) in b_vec.iter().enumerate().skip(1) {
+                        if e.sort_key > worst_k {
+                            worst_k = e.sort_key;
+                            worst_i = idx;
+                        }
+                    }
+                    if skey >= worst_k {
+                        continue;
+                    }
+                    let c_off = b_vec[worst_i].carry_off;
+                    carry_pool[c_off..c_off + c_stride].copy_from_slice(&tmp_carry);
+                    let new_node = if need_arena {
+                        let nn = arena.len() as i32;
+                        arena.push(ArenaNode { parent: ent.node, ch: ci as i32, depth: (cur_depth + 1) as i32 });
+                        nn
+                    } else {
+                        -1
+                    };
+                    b_vec[worst_i] = TrieBoxEntry {
+                        sort_key: skey,
+                        closed_tot: n_tot,
+                        closed_phys: n_phys,
+                        pen: np_x,
+                        k_open: new_ko,
+                        carry_off: c_off,
+                        trie_u: v,
+                        lead_sp: n_lead,
+                        node: new_node,
+                    };
+                } else {
+                    let c_off = carry_pool.len();
+                    carry_pool.extend_from_slice(&tmp_carry);
+                    let new_node = if need_arena {
+                        let nn = arena.len() as i32;
+                        arena.push(ArenaNode { parent: ent.node, ch: ci as i32, depth: (cur_depth + 1) as i32 });
+                        nn
+                    } else {
+                        -1
+                    };
+                    b_vec.push(TrieBoxEntry {
+                        sort_key: skey,
+                        closed_tot: n_tot,
+                        closed_phys: n_phys,
+                        pen: np_x,
+                        k_open: new_ko,
+                        carry_off: c_off,
+                        trie_u: v,
+                        lead_sp: n_lead,
+                        node: new_node,
+                    });
+                }
+            }
+        }
+    }
+
+    if !record_paths {
+        return (best_term, Vec::new());
+    }
+    term_paths.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let out = term_paths
+        .into_iter()
+        .map(|(t, p, node)| (t, p, reconstruct_seq(&arena, node)))
+        .collect();
+    (best_term, out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_dp_trie_point(
+    obs: &ObsView,
+    sp: &SpriteView,
+    xr: &[i32],
+    yr: &[i32],
+    adv_s: &[f32],
+    sx0: i32,
+    br: i32,
+    mp: ModelParams,
+    q: i32,
+    open_right: bool,
+    pref_s: &[i32],
+    suff_s: &[i32],
+    trie: &TrieView,
+    lm_scale: f32,
+    beam_k: usize,
+    max_len: usize,
+    record_paths: bool,
+) -> (f32, Vec<(f32, f32, Vec<i32>)>) {
+    let Some(gc) = build_grid_context(obs, xr, yr, adv_s, sp.base_y, sx0, br, mp, open_right) else {
+        return (INF_COST, Vec::new());
+    };
+    let q = q.max(1);
+    let c_u = obs.n_cols;
+    let r_u = obs.n_rows;
+    let nc_u = sp.n_c;
+    let max_x_u = gc.max_x as usize;
+    let max_b = ((gc.max_x as f64) * (q as f64)).ceil() as usize + ((gc.max_adv * q).max(20) as usize);
+    let stride_d = (max_x_u + 1) * nc_u;
+    let mut cost_mat = vec![0.0f32; 3 * stride_d];
+    let off_dim = ((2 * mp.pert_r + 1) * (2 * mp.pert_r + 1)) as usize;
+    let mut d2_buf = vec![0.0f32; off_dim.max(1)];
+    for delta_idx in 0..3usize {
+        let delta = (delta_idx as i32) - 1;
+        for p_int in 0..=max_x_u {
+            let k0 = gc.k_of_x[p_int];
+            for ci in 0..nc_u {
+                let x_end = (p_int as i32 + gc.adv_i[ci] + delta).max(0) as usize;
+                let k1 = gc.k_of_x[x_end.min(gc.k_of_x.len() - 1)];
+                if k1 <= k0 {
+                    continue;
+                }
+                let mut acc = 0.0f32;
+                for ka in k0..k1 {
+                    let xi = gc.xs_int[ka] - (p_int as i32) + sp.x_pad;
+                    for ri in 0..r_u {
+                        acc += mp.cell_cost(obs, sp, ci, gc.ys_int[ri], xi, ri, ka, &mut d2_buf);
+                    }
+                }
+                cost_mat[delta_idx * stride_d + p_int * nc_u + ci] = acc;
+            }
+        }
+    }
+
+    let raw_cap = (beam_k * 2).max(32);
+    let need_arena = record_paths || !pref_s.is_empty() || !suff_s.is_empty() || (mp.model == MODEL_GMM_EXACT && mp.pert_r > 0);
+    let mut arena: Vec<ArenaNode> = if need_arena { Vec::with_capacity(4096) } else { Vec::new() };
+    let mut buckets: Vec<Vec<TriePtEntry>> = (0..=max_b).map(|_| Vec::new()).collect();
+    buckets[0].push(TriePtEntry {
+        tot: gc.init_cost,
+        phys: gc.init_cost,
+        pen: 0.0,
+        prev_p: 0,
+        trie_u: 0,
+        lead_sp: 0,
+        node: -1,
+    });
+    let mut node_cnt: Vec<u16> = vec![0u16; trie.n_nodes];
+    let mut touched: Vec<usize> = Vec::with_capacity(beam_k * 2);
+    let mut kept: Vec<TriePtEntry> = Vec::with_capacity(beam_k);
+    let mut term_paths: Vec<(f32, f32, i32)> = Vec::new();
+    let mut best_term = INF_COST;
+    let can_prune = mp.model == MODEL_EXACT && suff_s.is_empty();
+    let prune_margin = if record_paths { 0.5f32 } else { 0.0f32 };
+
+    for b in 0..max_b {
+        let mut ents = std::mem::take(&mut buckets[b]);
+        if ents.is_empty() {
+            continue;
+        }
+        ents.sort_by(|a, b| {
+            a.tot
+                .partial_cmp(&b.tot)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.trie_u.cmp(&b.trie_u))
+                .then_with(|| a.pen.partial_cmp(&b.pen).unwrap_or(std::cmp::Ordering::Equal))
+        });
+        kept.clear();
+        for ent in ents {
+            if can_prune && ent.tot >= best_term + prune_margin {
+                break;
+            }
+            let u = ent.trie_u;
+            let cap_u = if u == 0 { 4u16 } else { 2u16 };
+            if node_cnt[u] == 0 {
+                touched.push(u);
+            }
+            if node_cnt[u] < cap_u {
+                node_cnt[u] += 1;
+                kept.push(ent);
+                if kept.len() >= beam_k {
+                    break;
+                }
+            }
+        }
+        for &u in &touched {
+            node_cnt[u] = 0;
+        }
+        touched.clear();
+
+        for ent in &kept {
+            if can_prune && ent.tot >= best_term + prune_margin {
+                continue;
+            }
+            let u = ent.trie_u;
+            let p_int = round_even_i32(ent.pen);
+            let p_u = p_int.max(0) as usize;
+            let ke = gc.k_of_x[p_u.min(gc.k_of_x.len() - 1)];
+            let cur_depth = if need_arena && ent.node >= 0 { arena[ent.node as usize].depth as usize } else { 0 };
+            let is_word_end = u > 0 && trie.word_cost[u] >= 0.0;
+            if is_word_end
+                && ent.pen >= gc.min_end
+                && cur_depth >= pref_s.len()
+                && (suff_s.is_empty() || matches_suffix(&arena, ent.node, suff_s))
+            {
+                let last_ci = if need_arena && ent.node >= 0 { arena[ent.node as usize].ch } else { -1 };
+                let tail = if mp.model == MODEL_GMM_EXACT && mp.pert_r > 0 && last_ci >= 0 {
+                    let ke_bg = searchsorted_i32(&gc.xs_int, p_int + mp.pert_r + 1).max(ke).min(c_u);
+                    let mut t_acc = gc.cum_bg[c_u] - gc.cum_bg[ke_bg];
+                    for ka in ke..ke_bg {
+                        let xi = gc.xs_int[ka] - ent.prev_p + sp.x_pad;
+                        for ri in 0..r_u {
+                            t_acc += mp.cell_cost(obs, sp, last_ci as usize, gc.ys_int[ri], xi, ri, ka, &mut d2_buf);
+                        }
+                    }
+                    t_acc
+                } else {
+                    gc.cum_bg[c_u] - gc.cum_bg[ke]
+                };
+                let end_lm = lm_scale * (trie.word_cost[u] - trie.min_cost[u]).max(0.0);
+                let t_tot = ent.tot + tail + end_lm;
+                let t_phys = ent.phys + tail;
+                if t_tot < best_term {
+                    best_term = t_tot;
+                }
+                if record_paths {
+                    term_paths.push((t_tot, t_phys, ent.node));
+                }
+            }
+            if p_int >= gc.max_x || p_u > max_x_u || (need_arena && cur_depth >= max_len) {
+                continue;
+            }
+            let e0 = trie.edge_off[u] as usize;
+            let e1 = trie.edge_off[u + 1] as usize;
+            let allow_sp_word = is_word_end && trie.space_id >= 0 && (trie.space_id as usize) < nc_u;
+            let allow_sp_lead = u == 0 && ent.lead_sp < 1 && cur_depth == 0 && trie.space_id >= 0 && (trie.space_id as usize) < nc_u;
+            let n_extra = (allow_sp_word as usize) + (allow_sp_lead as usize);
+            let n_trans = (e1 - e0) + n_extra;
+            for ti in 0..n_trans {
+                let (ci, v, dlm, n_lead): (usize, usize, f32, u8) = if ti < (e1 - e0) {
+                    let ei = e0 + ti;
+                    let ch_i = trie.edge_ch[ei];
+                    if ch_i < 0 || (ch_i as usize) >= nc_u {
+                        continue;
+                    }
+                    let vu = trie.edge_to[ei] as usize;
+                    let d = if u == 0 {
+                        trie.min_cost[vu]
+                    } else {
+                        (trie.min_cost[vu] - trie.min_cost[u]).max(0.0)
+                    };
+                    (ch_i as usize, vu, lm_scale * d, 2)
+                } else if allow_sp_word && ti == (e1 - e0) {
+                    let d = (trie.word_cost[u] - trie.min_cost[u]).max(0.0);
+                    (trie.space_id as usize, 0, lm_scale * d, 2)
+                } else {
+                    (trie.space_id as usize, 0, lm_scale * 1.0, 1)
+                };
+                if cur_depth < pref_s.len() && (ci as i32) != pref_s[cur_depth] {
+                    continue;
+                }
+                let np_x = ent.pen + (adv_s[ci] as f64).max(1.0);
+                let nb = round_even_i32(np_x * (q as f64));
+                if nb < 0 || (nb as usize) > max_b {
+                    continue;
+                }
+                let np_int = round_even_i32(np_x);
+                let d_idx = (np_int - p_int - gc.adv_i[ci] + 1).clamp(0, 2) as usize;
+                let step_phys = cost_mat[d_idx * stride_d + p_u * nc_u + ci];
+                let nphys = ent.phys + step_phys;
+                let ntot = ent.tot + step_phys + dlm;
+                if can_prune && ntot >= best_term + prune_margin {
+                    continue;
+                }
+                let b_vec = &mut buckets[nb as usize];
+                if b_vec.len() >= raw_cap {
+                    let mut worst_i = 0usize;
+                    let mut worst_t = b_vec[0].tot;
+                    for (idx, e) in b_vec.iter().enumerate().skip(1) {
+                        if e.tot > worst_t {
+                            worst_t = e.tot;
+                            worst_i = idx;
+                        }
+                    }
+                    if ntot >= worst_t {
+                        continue;
+                    }
+                    let new_node = if need_arena {
+                        let nn = arena.len() as i32;
+                        arena.push(ArenaNode { parent: ent.node, ch: ci as i32, depth: (cur_depth + 1) as i32 });
+                        nn
+                    } else {
+                        -1
+                    };
+                    b_vec[worst_i] = TriePtEntry {
+                        tot: ntot,
+                        phys: nphys,
+                        pen: np_x,
+                        prev_p: p_int,
+                        trie_u: v,
+                        lead_sp: n_lead,
+                        node: new_node,
+                    };
+                } else {
+                    let new_node = if need_arena {
+                        let nn = arena.len() as i32;
+                        arena.push(ArenaNode { parent: ent.node, ch: ci as i32, depth: (cur_depth + 1) as i32 });
+                        nn
+                    } else {
+                        -1
+                    };
+                    b_vec.push(TriePtEntry {
+                        tot: ntot,
+                        phys: nphys,
+                        pen: np_x,
+                        prev_p: p_int,
+                        trie_u: v,
+                        lead_sp: n_lead,
+                        node: new_node,
+                    });
+                }
+            }
+        }
+    }
+
+    if !record_paths {
+        return (best_term, Vec::new());
+    }
+    term_paths.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let out = term_paths
+        .into_iter()
+        .map(|(t, p, node)| (t, p, reconstruct_seq(&arena, node)))
+        .collect();
+    (best_term, out)
+}
+
+#[no_mangle]
+pub extern "C" fn unmosaic_dp_trie_batch_score(
+    obs_stack: *const f32,
+    m_frames: i32,
+    n_rows: i32,
+    n_cols: i32,
+    xs_rel: *const i32,
+    ys_rel: *const i32,
+    sprites: *const f32,
+    grad2: *const f32,
+    advances: *const f32,
+    n_c: i32,
+    h_g: i32,
+    w_g: i32,
+    base_y: i32,
+    x_pad: i32,
+    sx_list: *const i32,
+    br_list: *const i32,
+    n_pairs: i32,
+    model: i32,
+    pert_r: i32,
+    sigma_obs: f32,
+    sigma_pos: f32,
+    q: i32,
+    open_right: i32,
+    trie_edge_off: *const i32,
+    trie_edge_ch: *const i32,
+    trie_edge_to: *const i32,
+    trie_word_cost: *const f32,
+    trie_min_cost: *const f32,
+    trie_n_nodes: i32,
+    trie_n_edges: i32,
+    space_id: i32,
+    lm_scale: f32,
+    box_mean_w: i32,
+    beam_k: i32,
+    max_threads: i32,
+    out_scores: *mut f32,
+) -> i32 {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if n_pairs <= 0 {
+            return 0;
+        }
+        if obs_stack.is_null()
+            || xs_rel.is_null()
+            || ys_rel.is_null()
+            || sprites.is_null()
+            || advances.is_null()
+            || sx_list.is_null()
+            || br_list.is_null()
+            || trie_edge_off.is_null()
+            || trie_word_cost.is_null()
+            || trie_min_cost.is_null()
+            || out_scores.is_null()
+        {
+            return -1;
+        }
+        if trie_n_edges > 0 && (trie_edge_ch.is_null() || trie_edge_to.is_null()) {
+            return -1;
+        }
+        if trie_n_nodes <= 0 || m_frames <= 0 || n_rows <= 0 || n_cols <= 0 || n_c <= 0 || h_g <= 0 || w_g <= 0 {
+            let out_s = unsafe { slice::from_raw_parts_mut(out_scores, n_pairs as usize) };
+            out_s.fill(INF_COST);
+            return 0;
+        }
+        if model == MODEL_CONTINUOUS_PSF && grad2.is_null() {
+            return -2;
+        }
+
+        let m_u = m_frames as usize;
+        let r_u = n_rows as usize;
+        let c_u = n_cols as usize;
+        let nc_u = n_c as usize;
+        let hg_u = h_g as usize;
+        let wg_u = w_g as usize;
+        let np_u = n_pairs as usize;
+        let tn_u = trie_n_nodes as usize;
+        let te_u = trie_n_edges.max(0) as usize;
+
+        let obs_s = unsafe { slice::from_raw_parts(obs_stack, m_u * r_u * c_u) };
+        let xr = unsafe { slice::from_raw_parts(xs_rel, c_u) };
+        let yr = unsafe { slice::from_raw_parts(ys_rel, r_u) };
+        let sp_s = unsafe { slice::from_raw_parts(sprites, nc_u * hg_u * wg_u) };
+        let g2_s = if grad2.is_null() { None } else { Some(unsafe { slice::from_raw_parts(grad2, nc_u * hg_u * wg_u) }) };
+        let adv_s = unsafe { slice::from_raw_parts(advances, nc_u) };
+        let sxs = unsafe { slice::from_raw_parts(sx_list, np_u) };
+        let brs = unsafe { slice::from_raw_parts(br_list, np_u) };
+        let e_off = unsafe { slice::from_raw_parts(trie_edge_off, tn_u + 1) };
+        let e_ch = if te_u > 0 { unsafe { slice::from_raw_parts(trie_edge_ch, te_u) } } else { &[] };
+        let e_to = if te_u > 0 { unsafe { slice::from_raw_parts(trie_edge_to, te_u) } } else { &[] };
+        let w_cost = unsafe { slice::from_raw_parts(trie_word_cost, tn_u) };
+        let m_cost = unsafe { slice::from_raw_parts(trie_min_cost, tn_u) };
+        let out_s = unsafe { slice::from_raw_parts_mut(out_scores, np_u) };
+
+        let obs_view = ObsView { data: obs_s, m_frames: m_u, n_rows: r_u, n_cols: c_u };
+        let sp_view = SpriteView { sprites: sp_s, grad2: g2_s, n_c: nc_u, h_g: hg_u, w_g: wg_u, base_y, x_pad };
+        let trie_view = TrieView { edge_off: e_off, edge_ch: e_ch, edge_to: e_to, word_cost: w_cost, min_cost: m_cost, n_nodes: tn_u, space_id };
+        let mp = ModelParams::new(model, pert_r, sigma_obs, sigma_pos);
+        let open_r = open_right != 0;
+        let bk = beam_k.max(8) as usize;
+        let max_l = (c_u * 3).max(32);
+
+        let threads = (max_threads.clamp(1, 12) as usize).min(np_u);
+        if threads <= 1 {
+            for i in 0..np_u {
+                let (val, _) = if box_mean_w > 0 {
+                    solve_dp_trie_box_mean(&obs_view, &sp_view, xr, yr, adv_s, sxs[i], brs[i], mp, q, open_r, &[], &[], &trie_view, lm_scale, box_mean_w, bk, max_l, false)
+                } else {
+                    solve_dp_trie_point(&obs_view, &sp_view, xr, yr, adv_s, sxs[i], brs[i], mp, q, open_r, &[], &[], &trie_view, lm_scale, bk, max_l, false)
+                };
+                out_s[i] = val;
+            }
+            return 0;
+        }
+        let chunk = (np_u + threads - 1) / threads;
+        thread::scope(|s| {
+            for (ti, out_chunk) in out_s.chunks_mut(chunk).enumerate() {
+                let start = ti * chunk;
+                let obs_ref = &obs_view;
+                let sp_ref = &sp_view;
+                let trie_ref = &trie_view;
+                s.spawn(move || {
+                    for (local_i, dst) in out_chunk.iter_mut().enumerate() {
+                        let ji = start + local_i;
+                        let (val, _) = if box_mean_w > 0 {
+                            solve_dp_trie_box_mean(obs_ref, sp_ref, xr, yr, adv_s, sxs[ji], brs[ji], mp, q, open_r, &[], &[], trie_ref, lm_scale, box_mean_w, bk, max_l, false)
+                        } else {
+                            solve_dp_trie_point(obs_ref, sp_ref, xr, yr, adv_s, sxs[ji], brs[ji], mp, q, open_r, &[], &[], trie_ref, lm_scale, bk, max_l, false)
+                        };
+                        *dst = val;
+                    }
+                });
+            }
+        });
+        0
+    }));
+    res.unwrap_or(-99)
+}
+
+#[no_mangle]
+pub extern "C" fn unmosaic_dp_trie_variable_width(
+    obs_stack: *const f32,
+    m_frames: i32,
+    n_rows: i32,
+    n_cols: i32,
+    xs_rel: *const i32,
+    ys_rel: *const i32,
+    sprites: *const f32,
+    grad2: *const f32,
+    advances: *const f32,
+    n_c: i32,
+    h_g: i32,
+    w_g: i32,
+    base_y: i32,
+    x_pad: i32,
+    sx0: i32,
+    br: i32,
+    model: i32,
+    pert_r: i32,
+    sigma_obs: f32,
+    sigma_pos: f32,
+    q: i32,
+    open_right: i32,
+    prefix_ids: *const i32,
+    n_prefix: i32,
+    suffix_ids: *const i32,
+    n_suffix: i32,
+    trie_edge_off: *const i32,
+    trie_edge_ch: *const i32,
+    trie_edge_to: *const i32,
+    trie_word_cost: *const f32,
+    trie_min_cost: *const f32,
+    trie_n_nodes: i32,
+    trie_n_edges: i32,
+    space_id: i32,
+    lm_scale: f32,
+    box_mean_w: i32,
+    beam_k: i32,
+    top_k: i32,
+    max_len: i32,
+    out_seqs: *mut i32,
+    out_lens: *mut i32,
+    out_phys_costs: *mut f32,
+    out_tot_costs: *mut f32,
+    out_count: *mut i32,
+) -> i32 {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if out_count.is_null() {
+            return -1;
+        }
+        unsafe { *out_count = 0 };
+        if top_k <= 0 || max_len <= 0 {
+            return 0;
+        }
+        if obs_stack.is_null()
+            || xs_rel.is_null()
+            || ys_rel.is_null()
+            || sprites.is_null()
+            || advances.is_null()
+            || trie_edge_off.is_null()
+            || trie_word_cost.is_null()
+            || trie_min_cost.is_null()
+            || out_seqs.is_null()
+            || out_lens.is_null()
+            || out_phys_costs.is_null()
+            || out_tot_costs.is_null()
+        {
+            return -1;
+        }
+        if trie_n_edges > 0 && (trie_edge_ch.is_null() || trie_edge_to.is_null()) {
+            return -1;
+        }
+        if trie_n_nodes <= 0 || m_frames <= 0 || n_rows <= 0 || n_cols <= 0 || n_c <= 0 || h_g <= 0 || w_g <= 0 {
+            return 0;
+        }
+        if model == MODEL_CONTINUOUS_PSF && grad2.is_null() {
+            return -2;
+        }
+        let m_u = m_frames as usize;
+        let r_u = n_rows as usize;
+        let c_u = n_cols as usize;
+        let nc_u = n_c as usize;
+        let hg_u = h_g as usize;
+        let wg_u = w_g as usize;
+        let tn_u = trie_n_nodes as usize;
+        let te_u = trie_n_edges.max(0) as usize;
+        let top_ku = top_k as usize;
+        let max_lu = max_len as usize;
+
+        let obs_s = unsafe { slice::from_raw_parts(obs_stack, m_u * r_u * c_u) };
+        let xr = unsafe { slice::from_raw_parts(xs_rel, c_u) };
+        let yr = unsafe { slice::from_raw_parts(ys_rel, r_u) };
+        let sp_s = unsafe { slice::from_raw_parts(sprites, nc_u * hg_u * wg_u) };
+        let g2_s = if grad2.is_null() { None } else { Some(unsafe { slice::from_raw_parts(grad2, nc_u * hg_u * wg_u) }) };
+        let adv_s = unsafe { slice::from_raw_parts(advances, nc_u) };
+        let pref_s = if n_prefix > 0 && !prefix_ids.is_null() { unsafe { slice::from_raw_parts(prefix_ids, n_prefix as usize) } } else { &[] };
+        let suff_s = if n_suffix > 0 && !suffix_ids.is_null() { unsafe { slice::from_raw_parts(suffix_ids, n_suffix as usize) } } else { &[] };
+        let e_off = unsafe { slice::from_raw_parts(trie_edge_off, tn_u + 1) };
+        let e_ch = if te_u > 0 { unsafe { slice::from_raw_parts(trie_edge_ch, te_u) } } else { &[] };
+        let e_to = if te_u > 0 { unsafe { slice::from_raw_parts(trie_edge_to, te_u) } } else { &[] };
+        let w_cost = unsafe { slice::from_raw_parts(trie_word_cost, tn_u) };
+        let m_cost = unsafe { slice::from_raw_parts(trie_min_cost, tn_u) };
+
+        let obs_view = ObsView { data: obs_s, m_frames: m_u, n_rows: r_u, n_cols: c_u };
+        let sp_view = SpriteView { sprites: sp_s, grad2: g2_s, n_c: nc_u, h_g: hg_u, w_g: wg_u, base_y, x_pad };
+        let trie_view = TrieView { edge_off: e_off, edge_ch: e_ch, edge_to: e_to, word_cost: w_cost, min_cost: m_cost, n_nodes: tn_u, space_id };
+        let mp = ModelParams::new(model, pert_r, sigma_obs, sigma_pos);
+        let open_r = open_right != 0;
+        let bk = beam_k.max(8) as usize;
+
+        let (_, paths) = if box_mean_w > 0 {
+            solve_dp_trie_box_mean(&obs_view, &sp_view, xr, yr, adv_s, sx0, br, mp, q, open_r, pref_s, suff_s, &trie_view, lm_scale, box_mean_w, bk, max_lu, true)
+        } else {
+            solve_dp_trie_point(&obs_view, &sp_view, xr, yr, adv_s, sx0, br, mp, q, open_r, pref_s, suff_s, &trie_view, lm_scale, bk, max_lu, true)
+        };
+
+        let out_seqs_s = unsafe { slice::from_raw_parts_mut(out_seqs, top_ku * max_lu) };
+        out_seqs_s.fill(-1);
+        let out_lens_s = unsafe { slice::from_raw_parts_mut(out_lens, top_ku) };
+        let out_phys_s = unsafe { slice::from_raw_parts_mut(out_phys_costs, top_ku) };
+        let out_tot_s = unsafe { slice::from_raw_parts_mut(out_tot_costs, top_ku) };
+
+        let mut seen: HashMap<Vec<i32>, ()> = HashMap::new();
+        let mut written = 0usize;
+        for (tot, phys, seq) in paths {
+            if written >= top_ku {
+                break;
+            }
+            if seq.is_empty() || seq.len() > max_lu || seen.contains_key(&seq) {
+                continue;
+            }
+            seen.insert(seq.clone(), ());
+            let base = written * max_lu;
+            for (i, &cid) in seq.iter().enumerate() {
+                out_seqs_s[base + i] = cid;
+            }
+            out_lens_s[written] = seq.len() as i32;
+            out_phys_s[written] = phys;
+            out_tot_s[written] = tot;
+            written += 1;
+        }
+        unsafe { *out_count = written as i32 };
+        0
+    }));
+    res.unwrap_or(-99)
+}

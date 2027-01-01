@@ -433,3 +433,61 @@ def test_cjk_msyh_12px_b9_selects_size_12_and_honest_masks():
     assert meta["size"] == 12, f"expected size=12, got {meta['size']} (rmse={reg.metrics.rmse/255:.4f} best={reg.best_text!r})"
     assert reg.metrics.rmse / 255.0 < 0.02
     assert "□" in reg.honest_text, f"expected honest masking on 12px/9px mean_srgb, got {reg.honest_text!r}"
+
+
+def test_en_seguivar_15px_br5_box_mean_recovers_sentence():
+    from unmosaic.lattice import solve_proportional_lattice
+    from unmosaic.pipeline import _en_ui_fonts
+
+    cs = "abcdefghijklmnopqrstuvwxyz0123456789 "
+    fonts = _en_ui_fonts(cs, None)
+    assert any(p.name.lower() == "seguivar.ttf" for p in fonts), f"SegUIVar.ttf missing from {[p.name for p in fonts]}"
+    seg_font = resolve_font("en", family_hint="segoe ui variable")
+    clean = render_line("this is a test example", seg_font, size=15, width=190, height=32, x=13.0, baseline=18.0, fg=0, bg=255, backend="freetype")
+    spec = DegradationSpec(kind="mean_srgb", block_x=9.0, block_y=9.0, fg=0, bg=255)
+    obs = apply_forward(clean, spec)
+
+    reg, cal = solve_proportional_lattice([obs], spec, charset=cs, font_paths=fonts, size=None, lang="en", lm_weight=0.2)
+    assert int(round(float(cal["size"]))) == 15, f"got size={cal['size']} font={cal['font_path']} best={reg.best_text!r}"
+    assert int(round(float(cal["base_rel"]))) == 5, f"got br={cal['base_rel']} best={reg.best_text!r}"
+    assert reg.best_text.strip() == "this is a test example", f"got {reg.best_text!r}"
+
+    # Realistic subpixel + gray-ink mismatch (fg=10 rendered vs spec fg=0)
+    clean_sp = render_line("this is a test example", seg_font, size=15, width=190, height=32, x=13.4, baseline=18.3, fg=10, bg=255, backend="freetype")
+    obs_sp = apply_forward(clean_sp, spec)
+    reg_sp, cal_sp = solve_proportional_lattice([obs_sp], spec, charset=cs, font_paths=fonts, size=None, lang="en", lm_weight=0.2)
+    assert int(round(float(cal_sp["size"]))) == 15, f"subpix size={cal_sp['size']} font={cal_sp['font_path']} best={reg_sp.best_text!r}"
+    assert int(round(float(cal_sp["base_rel"]))) == 5, f"subpix br={cal_sp['base_rel']} best={reg_sp.best_text!r}"
+    assert reg_sp.best_text.strip() == "this is a test example", f"subpix got {reg_sp.best_text!r} rmse={reg_sp.metrics.rmse/255:.4f}"
+
+
+def test_en_arial_14px_b9_trie_recovers_hello_world():
+    from unmosaic.lattice import solve_proportional_lattice
+
+    en_font = FONTS_DIR / "arial.ttf"
+    if not en_font.is_file():
+        en_font = resolve_font("en")
+    cs = "abcdefghijklmnopqrstuvwxyz0123456789 "
+    clean = render_line("hello world", en_font, size=14, width=120, height=36, x=12.0, baseline=22.0, fg=20, bg=245, backend="freetype")
+    spec = DegradationSpec(kind="mean_srgb", block_x=9.0, block_y=9.0, fg=20, bg=245)
+    obs = apply_forward(clean, spec)
+
+    reg, _ = solve_proportional_lattice([obs], spec, charset=cs, font_paths=[en_font], size=None, lang="en", lm_weight=0.2)
+    assert reg.best_text.strip() == "hello world", f"got {reg.best_text!r} rmse={reg.metrics.rmse/255:.4f}"
+
+
+def test_en_oov_random_string_falls_back_cleanly():
+    from unmosaic.lattice import solve_proportional_lattice
+
+    en_font = FONTS_DIR / "arial.ttf"
+    if not en_font.is_file():
+        en_font = resolve_font("en")
+    cs = "abcdefghijklmnopqrstuvwxyz0123456789 "
+    clean = render_line("k7x2m9", en_font, size=24, width=120, height=40, x=4.0, baseline=28.0, fg=0, bg=255, backend="freetype")
+    spec = DegradationSpec(kind="point_sample", block_x=4.0, block_y=4.0, fg=0, bg=255)
+    obs = apply_forward(clean, spec)
+
+    reg, _ = solve_proportional_lattice([obs], spec, charset=cs, font_paths=[en_font], size=24, lang="en", lm_weight=0.2)
+    assert not any(n.startswith("en_word_trie=") for n in reg.notes), f"expected OOV fallback, notes={reg.notes}"
+    assert "k7x2m9" in reg.best_text.strip(), f"got {reg.best_text!r} notes={reg.notes}"
+    assert reg.metrics.rmse / 255.0 < 0.01
