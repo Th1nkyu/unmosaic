@@ -60,6 +60,8 @@ def test_bench_quick_proves_6_quadrant_superset_and_stochastic_breakthrough(tmp_
     assert engines["mosaic-lens"]["quadrants_supported"] <= 3
     assert engines["wechat-mosaic"]["quadrants_supported"] <= 3
 
+    assert summary["quadrants"]["Q3_zh_mosaic"]["unmosaic"]["point_sample_engine"].startswith("unmosaic.cjk_")
+
     # Q5 randomized perturbation breakthrough: unmosaic strictly beats all 3 standalone engines
     q5_um = summary["quadrants"]["Q5_stochastic"]["unmosaic"]["exact_char_acc"]
     for name in ("unpixel", "mosaic-lens", "wechat-mosaic"):

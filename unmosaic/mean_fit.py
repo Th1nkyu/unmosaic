@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, NamedTuple
 
 import numpy as np
 
@@ -101,3 +104,64 @@ def fit_mean_line(
         if np.max(np.abs(delta)) < 1e-5:
             break
     return best
+
+
+SpriteBank = tuple[np.ndarray, np.ndarray, np.ndarray | None, int, int, int, int]
+_MEAN_ACCEPT_RATIO = 0.85
+
+
+class MeanCandidate(NamedTuple):
+    config: dict[str, Any]
+    bank: SpriteBank
+    fit: MeanFit
+    sx: int
+    br: int
+    sse: float
+    text: str
+    cost: float
+
+
+class MeanSearch:
+    """Compare sentences across fonts at one error scale, using all observed frames."""
+    def __init__(self, obs: np.ndarray, initial_sse: float, charset: str):
+        self.obs, self.charset = obs, charset
+        self.cutoff = _MEAN_ACCEPT_RATIO * initial_sse
+        # Estimate the floor from the blank halo. On clean data even a small
+        # residual can distinguish two nearly identical words.
+        halo = np.concatenate((obs[:, (0, -1), :].ravel(), obs[:, 1:-1, (0, -1)].ravel()))
+        faint = halo[halo <= 3 / 255]
+        noise = np.sqrt(np.mean(faint ** 2)) if faint.size >= 8 else 0.0
+        self.stop_sse = obs.size * min(0.85 / 255, max(0.0015, 1.8 * noise)) ** 2
+        self.by_font: dict[str, MeanCandidate] = {}
+        self.seen = set()
+        self.best: MeanCandidate | None = None
+
+    def consider(self, cfg: dict[str, Any], bank: SpriteBank, sx: int, br: int, ids: list[int],
+                 penalty: Callable[[str], float], *, advance: float | None = None) -> None:
+        font = str(cfg["font_path"])
+        grid = cfg["native_grid"]
+        key = (font, cfg["size"], cfg["no_hint"], id(grid), sx, br, tuple(ids))
+        if key in self.seen:
+            return
+        self.seen.add(key)
+        sp, adv, _, _, _, by, xp = bank
+        if advance is not None:
+            adv = np.full_like(adv, advance)
+        fit, sse, robust = fit_mean_line(self.obs, ids, sp, adv, grid.xs_rel + xp + sx, grid.ys_rel + by - br)
+        if sse >= self.cutoff:
+            return
+        text = "".join(self.charset[i] for i in ids)
+        cost = robust + penalty(text)
+        if font not in self.by_font or cost < self.by_font[font].cost:
+            proposal = MeanCandidate(cfg, bank, fit, sx, br, sse, text, cost)
+            self.by_font[font] = proposal
+            if self.best is None or cost < self.best.cost:
+                self.best = proposal
+
+    def at_noise_floor(self) -> bool:
+        return self.best is not None and self.best.sse <= self.stop_sse
+
+    def alternatives(self) -> list[dict[str, Any]]:
+        return [dict(font=Path(c.config["font_path"]).name, size=c.config["size"], text=c.text,
+                     rmse=round(255 * math.sqrt(c.sse / self.obs.size), 4), cost=c.cost)
+                for c in sorted(self.by_font.values(), key=lambda c: c.cost)]

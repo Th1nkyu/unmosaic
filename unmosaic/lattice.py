@@ -4,15 +4,16 @@ from __future__ import annotations
 
 import json
 import math
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, NamedTuple
 
 import numpy as np
 
-from unmosaic.grid import NativeGrid, extract_active_alpha_grids, fit_native_grid
+from unmosaic.grid import NativeGrid, extract_active_alpha_grids, fit_native_grid, resolve_grid_phase
 from unmosaic.kernel import build_block_distributions, default_psf_sigmas, score_marginal_log_likelihood, to_luma
 from unmosaic.lm import LanguageModel, build_en_word_trie, en_word_nll
-from unmosaic.mean_fit import MeanFit, fit_mean_line
+from unmosaic.mean_fit import MeanFit, MeanSearch, SpriteBank
 from unmosaic.native import (
     INF_COST, MODEL_CONTINUOUS_PSF, MODEL_EXACT, MODEL_GMM_EXACT,
     cjk_slot_batch, dp_batch_score, dp_trie_batch_score, dp_trie_variable_width, dp_variable_width, has_native_core, prep_sprites,
@@ -68,6 +69,7 @@ def _has_mixed_scripts(text: str) -> bool:
     return any(ord(ch) > 127 for ch in text) and any(32 <= ord(ch) <= 126 and not ch.isspace() for ch in text)
 
 
+@lru_cache(maxsize=8)
 def _load_top_cjk_chars(top_n_cjk: int = 2000) -> str:
     chars_file = WECHAT_MOSAIC_DIR / "scripts" / "data" / "chars.json"
     if chars_file.is_file():
@@ -410,9 +412,13 @@ def refine_render_params(
     cur_p, cur_backend, cur_sx, cur_br, cur_rmse = RenderParams(), "freetype", int(sx0), int(br), float(best_rmse)
     if cur_rmse <= 0.008:
         return cur_p, cur_backend, cur_sx, cur_br, cur_rmse
-    n_pix = max(1, int(obs_stack[0].size))
-    sx_arr = np.array([cur_sx + ds for ds in (-1, 0, 1) if cur_sx + ds >= 0], dtype=np.int32)
+    n_pix = max(1, int(obs_stack.size))
+    # Box means include the leading half-block before the first glyph.
+    min_sx = -(box_mean[1] // 2) if box_mean else 0
+    sx_arr = np.array([cur_sx + ds for ds in (-1, 0, 1) if cur_sx + ds >= min_sx], dtype=np.int32)
     br_arr = np.array([cur_br + db for db in (-1, 0, 1) if cur_br + db >= 2], dtype=np.int32)
+    if not sx_arr.size or not br_arr.size:
+        return cur_p, cur_backend, cur_sx, cur_br, cur_rmse
     sx_grid, br_grid = np.repeat(sx_arr, br_arr.size), np.tile(br_arr, sx_arr.size)
     eval_cs = charset[: min(250, len(charset))] if is_cjk else charset
 
@@ -607,10 +613,13 @@ def _slot_temp(model: int, sigma_obs: float, fit_alpha_rmse: float, excess_nll: 
 def _merge_cjk_slot_and_seq_positions(
     best_text: str, phys_only_text: str, ranked: list[dict[str, Any]], slot_costs: list[np.ndarray],
     charset: str, model: int, sigma_obs: float, *, fit_alpha_rmse: float = 0.0, excess_nll: float | None = None,
+    posterior_sigma: float | None = None,
 ) -> tuple[list[PositionInfo], str]:
     """Union full-alphabet per-slot posteriors with sequence posteriors to prevent Viterbi prefix collapse."""
     seq_pos = _positions_from_ranked(ranked, best_text, phys_only_text)
     temp_slot = _slot_temp(model, sigma_obs, fit_alpha_rmse, excess_nll)
+    if model == MODEL_EXACT and posterior_sigma is not None:
+        temp_slot = 2.0 * posterior_sigma ** 2
     c_to_i = {ch: idx for idx, ch in enumerate(charset)}
     out, honest = [], []
     for t, ch in enumerate(best_text):
@@ -750,32 +759,20 @@ def _audit_variable_width_positions(
     return out, "".join(honest)
 
 
-_SpriteBank = tuple[np.ndarray, np.ndarray, np.ndarray | None, int, int, int, int]
 _Paths = list[tuple[float, float, list[int], int]]
 _MEAN_SEARCH_SIGMA = 0.008
-_MEAN_ACCEPT_RATIO = 0.85
-
-
-class _MeanCandidate(NamedTuple):
-    config: dict[str, Any]
-    bank: _SpriteBank
-    fit: MeanFit
-    sx: int
-    br: int
-    sse: float
 
 
 def _refine_mean_trie(
-    configs: list[dict[str, Any]], get_sprites: Callable[..., _SpriteBank], obs: np.ndarray, trie: dict[str, Any],
+    configs: list[dict[str, Any]], get_sprites: Callable[..., SpriteBank], obs: np.ndarray, trie: dict[str, Any],
     charset: str, initial_sse: float, initial_paths: _Paths, prefix: list[int], suffix: list[int], max_len: int,
     top_k: int, model: int, sigma_obs: float, sigma_pos: float, lm_weight: float, spec: DegradationSpec,
     rescreen: Callable[[MeanFit], list[dict[str, Any]]],
-) -> tuple[dict[str, Any], _SpriteBank, _Paths, float, float] | None:
+) -> tuple[dict[str, Any], SpriteBank, _Paths, float, float] | None:
     """Propose whole-line transforms, then verify the winning one with a fresh beam."""
     scale = 2.0 * _MEAN_SEARCH_SIGMA ** 2 * lm_weight
-    cutoff = _MEAN_ACCEPT_RATIO * initial_sse
-    best: _MeanCandidate | None = None
-    best_cost = INF_COST
+    search = MeanSearch(obs, initial_sse, charset)
+    cutoff = search.cutoff
     limits = dict(prefix_ids=prefix, suffix_ids=suffix, max_len=max_len)
     rp, backend = configs[0]["render_params"], configs[0]["backend"]
 
@@ -783,11 +780,16 @@ def _refine_mean_trie(
         yield from configs[:2]
         # If the integer-grid shortlist still fits poorly, screen the original
         # sizes at the complementary half-pixel phase before pruning them.
-        for phase in (MeanFit(0.94, 0.5, 0.5), MeanFit(0.94)):
-            if (best.sse if best is not None else initial_sse) > obs.size * 0.0035 ** 2:
+        for phase in (MeanFit(0.94, 0.5, 0.5), MeanFit(0.94), MeanFit(0.94, -0.3, -0.3)):
+            if (search.best.sse if search.best else initial_sse) > obs.size * 0.0035 ** 2:
                 yield from rescreen(phase)[:3]
 
+    origins = set()
     for index, cfg in enumerate(candidates()):
+        origin = (cfg["font_path"], cfg["size"], cfg["no_hint"], id(cfg["native_grid"]), cfg["sx0"], cfg["base_rel"], cfg.get("phase"))
+        if origin in origins:
+            continue
+        origins.add(origin)
         grid, bw = cfg["native_grid"], max(1, round(cfg["b_orig"]))
         bank = get_sprites(Path(cfg["font_path"]), cfg["size"], cfg["no_hint"], cfg["b_orig"], rp, backend)
         sp, adv, _, _, _, by, xp = bank
@@ -799,13 +801,19 @@ def _refine_mean_trie(
         # direction up to an integer shift. Cover both axes with four phases.
         seeds = (MeanFit(), MeanFit(0.94), MeanFit(0.94, 0.5, 0.5),
                  MeanFit(0.94, 0.5, 0.0), MeanFit(0.94, 0.0, 0.5))
-        fitted = set()
 
         def proposals_by_origin():
             # A narrow search can lose the original spelling when the first
             # word differs in width. Always fit the original wide beam first.
             if index == 0:
                 yield sx0, br0, initial_paths[:5]
+            if "phase" in cfg:
+                trial = cfg["phase"].transform(sp)
+                paths = dp_trie_variable_width(
+                    *inputs, trial, adv, by, xp, sx0, br0, trie, model=MODEL_EXACT,
+                    box_mean_w=bw, lm_scale=scale, beam_k=80, top_k=5, **limits,
+                )
+                yield sx0, br0, paths
             for seed in seeds:
                 trial = seed.transform(sp) if seed != MeanFit() else sp
                 scores = dp_trie_batch_score(
@@ -824,28 +832,32 @@ def _refine_mean_trie(
 
         for sx, br, proposals in proposals_by_origin():
             for _, _, ids, _ in proposals:
-                # Different search seeds often yield the same path. Fitting
-                # always starts from the original bank, so do it only once.
-                key = (sx, br, tuple(ids))
-                if key in fitted:
-                    continue
-                fitted.add(key)
-                fit, sse, robust = fit_mean_line(obs, ids, sp, adv, grid.xs_rel + xp + sx, grid.ys_rel + by - br)
-                if sse >= cutoff:
-                    continue
-                text = "".join(charset[i] for i in ids)
-                cost = robust + scale * en_word_nll(text)
-                if cost < best_cost:
-                    best_cost = cost
-                    best = _MeanCandidate(cfg, bank, fit, sx, br, sse)
-            if best is not None and best.sse <= obs.size * 0.0015 ** 2:
+                search.consider(cfg, bank, sx, br, ids, lambda text: scale * en_word_nll(text))
+            if search.at_noise_floor():
                 break
-        if best is not None and best.sse <= obs.size * 0.0025 ** 2:
+        if search.at_noise_floor():
             break
 
-    if best is None:
+    if search.best is None:
         return None
-    cfg, bank, fit, sx, br, sse = best
+    # Fonts with similar metrics may reproduce the same word sequence at a
+    # smaller residual. Transfer the spelling without reopening a full beam.
+    anchor = search.best
+    char_ids = {ch: i for i, ch in enumerate(charset)}
+    ids = [char_ids[c] for c in anchor.text]
+    width = float(anchor.bank[1][ids].sum())
+    checked = {anchor.config["font_path"]}
+    for other in configs:
+        if other["font_path"] in checked or other["native_grid"] is not anchor.config["native_grid"]:
+            continue
+        checked.add(other["font_path"])
+        if len(checked) > 4:
+            break
+        alt = dict(anchor.config, font_path=other["font_path"], no_hint=other["no_hint"])
+        trial = get_sprites(Path(alt["font_path"]), alt["size"], alt["no_hint"], alt["b_orig"], rp, backend)
+        if abs(float(trial[1][ids].sum()) - width) <= 2:
+            search.consider(alt, trial, anchor.sx, anchor.br, ids, lambda text: scale * en_word_nll(text))
+    cfg, bank, fit, sx, br, sse, _, _ = search.best
     grid, bw = cfg["native_grid"], max(1, round(cfg["b_orig"]))
     sp, adv, g2, hg, wg, by, xp = bank
     sp = fit.transform(sp)
@@ -878,8 +890,8 @@ def _refine_mean_trie(
         paths = verified
     if not paths:
         return None
-    calibrated = dict(cfg, sx0=float(sx), base_rel=float(br), mean_fit=fit,
-                      render_params=rp, backend=backend,
+    calibrated = dict(cfg, sx0=float(sx), base_rel=float(br), mean_fit=fit, font_candidates=search.alternatives(),
+                      render_params=rp, backend=backend, search_paths=len(search.seen),
                       score=_metric_from_cost(paths[0][1], model, obs.size))
     return calibrated, (sp, adv, g2, hg, wg, by, xp), paths, sigma_obs, sigma_pos
 
@@ -898,6 +910,9 @@ def solve_proportional_lattice(
         raise ValueError("targets must contain at least one frame")
     if not charset:
         raise ValueError("charset cannot be empty")
+    uniform_grid = False
+    if native_grid is None and (calibration is None or calibration.get("native_grid") is None):
+        spec, uniform_grid = resolve_grid_phase(targets, spec)
     norm_targets = [to_luma(t) for t in targets]
     h, w = norm_targets[0].shape[:2]
     bx, by = (4.0, 4.0) if spec.kind == "pixel_scatter" else (float(spec.block_x), float(spec.block_y))
@@ -942,7 +957,7 @@ def solve_proportional_lattice(
         ng_b, obs_alphas, xs_rel, ys_rel = _extract_blur_alpha_grid(norm_targets, spec)
         cand_grids = [ng_b]
     else:
-        cand_grids, obs_alphas, xs_rel, ys_rel = _candidate_grids_for_spec(targets, spec, bx, size, allow_alt=(model != MODEL_GMM_EXACT))
+        cand_grids, obs_alphas, xs_rel, ys_rel = _candidate_grids_for_spec(targets, spec, bx, size, allow_alt=(not uniform_grid and model != MODEL_GMM_EXACT))
         if is_mean_pert or spec.kind == "pixel_scatter":
             cand_grids = [_make_uniform_grid(obs_alphas, bx, by, xs_rel, ys_rel, bx)]
 
@@ -1279,7 +1294,7 @@ def solve_proportional_lattice(
                 bound = min(bound, cost * 1.2 + 0.002)
                 screened.append(dict(font_path=str(fp), size=int(sz) if float(sz).is_integer() else sz,
                                      no_hint=nh, native_grid=grid, b_orig=bo, sx0=float(xs[idx]),
-                                     base_rel=float(ys[idx]), score=cost))
+                                     base_rel=float(ys[idx]), score=cost, phase=phase))
         return _trie_shortlist(screened)
 
     if (en_trie is not None and use_box_mean and raw_paths and n_active >= 8
@@ -1437,6 +1452,7 @@ def solve_proportional_lattice(
     if use_box_mean:
         notes.append(f"box_mean={max(1, int(round(win_bo)))}x{max(1, int(round(win_bo if abs(win_bo - bx) > 1e-4 else by)))}")
     if "mean_fit" in best_cfg:
+        notes.append(f"mean_search_paths={best_cfg['search_paths']}")
         fit = best_cfg["mean_fit"]
         notes.append(f"mean_fit=gain:{fit.gain:.5f},dx:{fit.dx:.3f},dy:{fit.dy:.3f}")
         if model == MODEL_CONTINUOUS_PSF:
@@ -1530,7 +1546,8 @@ def solve_proportional_lattice(
     return (
         RegionResult(region_id=1, box=RegionBox(x=0, y=0, w=w, h=h), spec=spec, engine=engine,
                      best_text=best_text, phys_only_text=phys_only_text, honest_text=honest_text,
-                     metrics=metrics, positions=positions, candidates=cands, notes=notes),
+                     metrics=metrics, positions=positions, candidates=cands, notes=notes,
+                     raw_engine_meta={"font_candidates": best_cfg["font_candidates"]} if "font_candidates" in best_cfg else {}),
         best_cfg,
     )
 
@@ -1603,7 +1620,7 @@ def _decode_mixed_candidate(
     )
     if not paths:
         return None
-    n_pix = max(1, int(obs_stack[0].size))
+    n_pix = max(1, int(obs_stack.size))
     in_cands = [{"text": "".join(mixed_cs[i] for i in ids), "phys_cost": float(ph), **({"alpha_rmse": math.sqrt(max(0.0, float(ph)) / n_pix)} if model == MODEL_EXACT else {})} for _, ph, ids, _ in paths]
     ranked, honest, _ = rescore_with_physical_gate(in_cands, model=model, n_active_blocks=max(1, n_active), lm_weight=lm_weight, rescorer=rescorer, lang="mixed", phys_gate=phys_gate)
     return (ranked, honest, float(ranked[0]["phys_cost"]), sp, adv, hg, wg, by_g, xp_g, mixed_cs) if ranked else None
@@ -1614,6 +1631,7 @@ def _decode_cjk_box_mean_final(
     base_y: int, x_pad: int, adv: float, sx0: int, br: int, n_chars: int, charset: str, uni: np.ndarray,
     bg_idx: dict[tuple[int, int], float], *, model: int, sigma_obs: float, sigma_pos: float,
     eff_lm_w: float, uni_bias: float, box_mean_w: int, k_slot: int = 80, top_k: int = 32,
+    audit: bool = True,
 ) -> tuple[list[tuple[float, str]], str, float, list[np.ndarray]]:
     """Exact pairwise Markov CJK box_mean decoder + fixed-context full-alphabet slot audit."""
     n_c, h_g, w_g = sprites.shape
@@ -1679,11 +1697,22 @@ def _decode_cjk_box_mean_final(
                 gv = (g2_y[c_l_arr, :, xi_l][:, None, :] + g2_y[c_r, :, xi_r][None, :, :]) if g2_y is not None else 0.0
                 var = np.maximum(1e-6, var0 + sp2 * gv)[:, :, None, :]
                 pw += np.sum(0.5 * ((d * d) / var + np.log(2.0 * math.pi * var)), axis=(2, 3)).astype(np.float32)
+        # Extend only the two winning histories per right-hand glyph. Creating
+        # every history here made a quadratic number of temporary Python lists.
+        prev_cost = np.asarray([p[0] for p in dp_paths], dtype=np.float64)
+        u = unary[t + 1, c_r].astype(np.float64)
+        scores = prev_cost[:, None] + pw + u - eff_lm_w * uni[c_r].astype(np.float64)
+        if eff_lm_w:
+            left, inverse = np.unique(c_l_arr, return_inverse=True)
+            right = c_r.tolist()
+            bonus = np.asarray([[bg_idx.get((cl, cr), 0.0) for cr in right] for cl in left.tolist()])
+            scores -= eff_lm_w * bonus[inverse]
+        winners = np.argsort(scores, axis=0, kind="stable")[:2].T
         nxt: list[tuple[float, float, list[int]]] = []
-        for j, cj_np in enumerate(c_r):
-            cj, u_r, u_pen = int(cj_np), float(unary[t + 1, int(cj_np)]), -eff_lm_w * float(uni[int(cj_np)])
-            cands_j = sorted(((prev_sc + float(pw[i_prev, j]) + u_r + u_pen - eff_lm_w * bg_idx.get((prev_seq[-1], cj), 0.0), prev_ph + float(pw[i_prev, j]) + u_r, prev_seq + [cj]) for i_prev, (prev_sc, prev_ph, prev_seq) in enumerate(dp_paths)), key=lambda item: item[0])
-            nxt.extend(cands_j[:2])
+        for j, cj in enumerate(c_r.tolist()):
+            for i in winners[j]:
+                _, ph, seq = dp_paths[i]
+                nxt.append((float(scores[i, j]), ph + float(pw[i, j]) + float(u[j]), seq + [cj]))
         nxt.sort(key=lambda item: item[0])
         dp_paths = nxt[: max(top_k, k_eff * 2)]
     dp_paths.sort(key=lambda item: item[0])
@@ -1696,6 +1725,8 @@ def _decode_cjk_box_mean_final(
             if len(out) >= top_k:
                 break
     phys_only_text = "".join(charset[i] for i in (min(dp_paths, key=lambda item: item[1])[2] if dp_paths else []))
+    if not audit:
+        return out, phys_only_text, float(unc_cost), []
     best_ids = dp_paths[0][2] if dp_paths else []
     pred_raw = np.zeros((n_rows, n_cols), dtype=np.float32)
     g2_raw = np.zeros((n_rows, n_cols), dtype=np.float32) if use_g2 else None
@@ -1724,6 +1755,69 @@ def _decode_cjk_box_mean_final(
     return out, phys_only_text, float(unc_cost), slot_costs
 
 
+class _CjkConfig(NamedTuple):
+    font: Path
+    size: int
+    no_hint: bool
+    grid: NativeGrid
+    sx: int
+    baseline: int
+    count: int
+    advance: float
+    obs: np.ndarray
+    params: RenderParams
+    backend: str
+
+
+@lru_cache(maxsize=4)
+def _cjk_priors(charset: str):
+    lm = LanguageModel("zh")
+    uni = np.array([lm.unigram_logp(ch) for ch in charset], dtype=np.float32)
+    index = {ch: i for i, ch in enumerate(charset)}
+    pairs = {(index[p[0]], index[p[1]]): float(v) * 0.25 for p, v in lm._zh_bigrams.items()
+             if len(p) == 2 and p[0] in index and p[1] in index}
+    return lm, uni, pairs
+
+
+def _refine_cjk_means(winners: dict[Path, tuple[float, _CjkConfig]], obs: np.ndarray,
+                      charset: str, uni: np.ndarray, bg_idx: dict[tuple[int, int], float],
+                      lm: LanguageModel, lm_weight: float, initial_sse: float,
+                      bm_for_grid: Callable[[NativeGrid], tuple[int, int]]) -> MeanSearch:
+    """Fit the shortlisted fonts on the same grid before committing to a CJK spelling."""
+    search = MeanSearch(obs, initial_sse, charset)
+    cmap = {ch: i for i, ch in enumerate(charset)}
+    scale = 2.0 * _MEAN_SEARCH_SIGMA ** 2 * lm_weight
+
+    def propose(cfg, bank, candidate_sp, sx, br, n, adv):
+        grid = cfg["native_grid"]
+        paths, _, _, _ = _decode_cjk_box_mean_final(
+            obs, grid.xs_rel, grid.ys_rel, candidate_sp, None, bank[5], bank[6], adv, sx, br, n,
+            charset, uni, bg_idx, model=MODEL_EXACT, sigma_obs=0, sigma_pos=0,
+            eff_lm_w=scale, uni_bias=0.5, box_mean_w=bm_for_grid(grid)[1], k_slot=48, top_k=6, audit=False,
+        )
+        for _, text in paths:
+            search.consider(cfg, bank, sx, br, [cmap[ch] for ch in text],
+                            lambda t: -scale * lm.score_sequence(t), advance=adv)
+
+    ranked = sorted(winners.values(), key=lambda pair: pair[0])
+    for _, source in ranked:
+        fp, sz, nh, grid, sx, br, n, adv, _, rp, backend = source
+        if grid is not ranked[0][1].grid:
+            continue  # The residual scale and samples must be identical.
+        bank = render_sprite_bank(fp, float(sz), charset, no_hint=nh, backend=backend, params=rp,
+                                  box_mean=bm_for_grid(grid))
+        cfg = dict(font_path=str(fp), size=sz, no_hint=nh, native_grid=grid, source=source)
+        propose(cfg, bank, bank[0], sx, br, n, adv)
+        if search.at_noise_floor():
+            break
+    # Correct an initially confused character in the fitted coordinate system.
+    best = search.best
+    if best is not None and not search.at_noise_floor():
+        propose(best.config, best.bank, best.fit.transform(best.bank[0]), best.sx, best.br,
+                len(best.text), best.config["source"].advance)
+    return search
+
+
 def solve_cjk_or_mixed_lattice(
     targets: list[np.ndarray], spec: DegradationSpec, *, font_paths: list[Path] | None = None,
     size: int | None = None, count: int | None = None, pert_r: int | None = None,
@@ -1735,6 +1829,9 @@ def solve_cjk_or_mixed_lattice(
     """Unified CJK slot / mixed CJK+ASCII+punct lattice decoder backed by Rust cjk_slot_batch."""
     if not targets:
         raise ValueError("targets must contain at least one frame")
+    uniform_grid = False
+    if native_grid is None and (calibration is None or calibration.get("native_grid") is None):
+        spec, uniform_grid = resolve_grid_phase(targets, spec)
     norm_targets = [to_luma(t) for t in targets]
     h, w = norm_targets[0].shape[:2]
     bx = float(spec.block_x)
@@ -1755,7 +1852,7 @@ def solve_cjk_or_mixed_lattice(
     else:
         obs_alphas, xs_rel, ys_rel, _, _ = extract_active_alpha_grids(targets, spec)
         cand_grids = [_make_uniform_grid(obs_alphas, bx, float(spec.block_y), xs_rel, ys_rel, bx)]
-        if calibration is None and spec.kind != "pixel_scatter":
+        if calibration is None and not uniform_grid and spec.kind != "pixel_scatter":
             fitted = fit_native_grid(targets, spec, max_candidates=5)
             base_resid = next((g.edge_resid for g in fitted if not g.is_alternating and abs(g.scale_x - 1.0) < 1e-3), 999.0)
             alt_cands = sorted((fg for fg in fitted if fg.is_alternating and fg.edge_resid <= 0.65 and fg.edge_resid + 0.15 < base_resid), key=lambda fg: (0 if (fg.scale_x <= 1.05 and fg.edge_resid <= 0.25) else 1, round(fg.edge_resid, 3)))
@@ -1767,10 +1864,7 @@ def solve_cjk_or_mixed_lattice(
     n_pix = max(1, int(obs_alpha0.size))
     h_blk, obs_bits, n_active = _empirical_bit_budget(obs_alpha0)
     charset = build_mixed_charset("zh", top_n_cjk=top_n_chars)
-    lm = LanguageModel("zh")
-    uni = np.array([lm.unigram_logp(ch) for ch in charset], dtype=np.float32)
-    c_to_i = {ch: idx for idx, ch in enumerate(charset)}
-    bg_idx = {(c_to_i[p[0]], c_to_i[p[1]]): float(v) * 0.25 for p, v in lm._zh_bigrams.items() if len(p) == 2 and p[0] in c_to_i and p[1] in c_to_i}
+    lm, uni, bg_idx = _cjk_priors(charset)
     use_grad2, use_box_mean = (model == MODEL_CONTINUOUS_PSF), spec.kind in ("mean_srgb", "mean_linear", "jittered_mean")
     use_rescorer = rescorer if rescorer is not None else build_rescorer(lm_weight=lm_weight)
     pen_n, native_ok = (0.8 if model != MODEL_EXACT else (0.001 if use_box_mean else 0.015)), has_native_core()
@@ -1846,6 +1940,7 @@ def solve_cjk_or_mixed_lattice(
 
     s1_ranked.sort(key=lambda t: t[0])
     best_cfg_score, best_tuple, seen_s2 = INF_COST, None, set()
+    font_winners = {}
     for _, fp, sz, _nh1, g_cur, sx0_c, br_c, n_ch_c in s1_ranked[: (1 if calibration is not None else 3)]:
         obs_st = np.stack(g_cur.obs_alphas, axis=0).astype(np.float32)
         nh_opts = (bool(calibration["no_hint"]),) if calibration is not None else ((False, True) if fp.suffix.lower() == ".otf" else (False,))
@@ -1864,23 +1959,38 @@ def solve_cjk_or_mixed_lattice(
                 adv = float(np.median(adv_f[: min(50, len(adv_f))]))
                 n_opts = [int(count)] if count is not None else sorted({max(1, n_ch_c - 1), n_ch_c, n_ch_c + 1})
                 j_sx, j_br, j_nc = zip(*[(sx0, br, n_ch) for br in range(max(4, br_c - 2), br_c + 3) for sx0 in range(max(-(bm_w2 // 2), sx0_c - 2), sx0_c + 3) for n_ch in n_opts])
-                tots, _, _ = cjk_slot_batch(obs_st, g_cur.xs_rel, g_cur.ys_rel, sp_f, by_f, xp_f, adv, np.array(j_sx, dtype=np.int32), np.array(j_br, dtype=np.int32), np.array(j_nc, dtype=np.int32), grad2=g2_f, model=model, pert_r=use_pert_r, sigma_obs=sigma_obs, sigma_pos=sigma_pos, pen_n=pen_n, box_mean_w=bm_w2, k_slot=64, best_bound=(best_cfg_score + 1e-3 if best_cfg_score < INF_COST * 0.5 else INF_COST))
+                tots, _, _ = cjk_slot_batch(obs_st, g_cur.xs_rel, g_cur.ys_rel, sp_f, by_f, xp_f, adv, np.array(j_sx, dtype=np.int32), np.array(j_br, dtype=np.int32), np.array(j_nc, dtype=np.int32), grad2=g2_f, model=model, pert_r=use_pert_r, sigma_obs=sigma_obs, sigma_pos=sigma_pos, pen_n=pen_n, box_mean_w=bm_w2, k_slot=64, best_bound=(best_cfg_score + (0.015 if use_box_mean else 1e-3) if best_cfg_score < INF_COST * 0.5 else INF_COST))
                 bi = int(np.argmin(tots))
-                if float(tots[bi]) < best_cfg_score:
-                    best_cfg_score = float(tots[bi])
-                    best_tuple = (fp, r_sz, nh, g_cur, j_sx[bi], j_br[bi], j_nc[bi], adv, obs_st, pen_n, rp_c, bk_c)
+                score = float(tots[bi])
+                if score >= INF_COST * 0.5:
+                    continue
+                cfg = _CjkConfig(fp, r_sz, nh, g_cur, j_sx[bi], j_br[bi], j_nc[bi], adv, obs_st, rp_c, bk_c)
+                if fp not in font_winners or score < font_winners[fp][0]:
+                    font_winners[fp] = score, cfg
+                if score < best_cfg_score:
+                    best_cfg_score, best_tuple = score, cfg
 
     assert best_tuple is not None
-    win_fp, win_sz, win_nh, win_g, win_sx0, win_br, win_n, win_adv, win_obs_st, _, win_rp, win_backend = best_tuple
-    n_pix, win_bm = max(1, int(win_obs_st[0].size)), _bm_for_grid(win_g)
-    if model == MODEL_EXACT and calibration is None:
-        raw_rmse = math.sqrt(max(0.0, best_cfg_score - pen_n * win_n) / n_pix)
-        if raw_rmse > 0.008:
-            rp_r, bk_r, sx_r, br_r, r_rmse = refine_render_params(win_obs_st, win_g, win_fp, float(win_sz), charset, win_sx0, win_br, no_hint=win_nh, best_rmse=raw_rmse, is_cjk=True, n_chars=win_n, adv_override=win_adv, box_mean=win_bm)
-            if r_rmse + 0.001 < raw_rmse:
-                win_rp, win_backend, win_sx0, win_br = rp_r, bk_r, sx_r, br_r
+    win_fp, win_sz, win_nh, win_g, win_sx0, win_br, win_n, win_adv, win_obs_st, win_rp, win_backend = best_tuple
+    n_pix, win_bm = max(1, int(win_obs_st.size)), _bm_for_grid(win_g)
+    raw_sse = max(0.0, best_cfg_score - pen_n * win_n)
+    raw_rmse = math.sqrt(raw_sse / n_pix)
+    search = None
+    if (model == MODEL_EXACT and spec.kind in ("mean_srgb", "mean_linear") and n_active >= 8
+            and 0.0015 < raw_rmse < 0.06):
+        search = _refine_cjk_means(font_winners, win_obs_st, charset, uni, bg_idx, lm,
+                                   lm_weight, raw_sse, _bm_for_grid)
+    proposal = search.best if search is not None else None
+    if proposal is not None:
+        win_fp, win_sz, win_nh, win_g, win_sx0, win_br, win_n, win_adv, win_obs_st, win_rp, win_backend = proposal.config["source"]
+    elif model == MODEL_EXACT and calibration is None and raw_rmse > 0.008:
+        rp_r, bk_r, sx_r, br_r, r_rmse = refine_render_params(win_obs_st, win_g, win_fp, float(win_sz), charset, win_sx0, win_br, no_hint=win_nh, best_rmse=raw_rmse, is_cjk=True, n_chars=win_n, adv_override=win_adv, box_mean=win_bm)
+        if r_rmse + 0.001 < raw_rmse:
+            win_rp, win_backend, win_sx0, win_br = rp_r, bk_r, sx_r, br_r
 
     sp_w, adv_w, g2_w, hg_w, wg_w, by_w, xp_w = render_sprite_bank(win_fp, float(win_sz), charset, no_hint=win_nh, backend=win_backend, params=win_rp, box_mean=win_bm, compute_grad2=use_grad2)
+    if proposal is not None:
+        sp_w = proposal.fit.transform(sp_w)
     win_adv = float(np.median(adv_w[: min(50, len(adv_w))]))
     eff_lm_w = (float(lm_weight) * 2.0 * (0.005 ** 2)) if (model == MODEL_EXACT and use_box_mean) else (lm_weight if model != MODEL_EXACT else lm_weight * 0.015)
     uni_bias = 0.15 if model != MODEL_EXACT else 0.5
@@ -1900,19 +2010,36 @@ def solve_cjk_or_mixed_lattice(
     ]
     if win_bm is not None:
         notes.append(f"box_mean={win_bm[1]}x{win_bm[0]}")
+    if proposal is not None:
+        notes.append(f"mean_fit=gain:{proposal.fit.gain:.5f},dx:{proposal.fit.dx:.3f},dy:{proposal.fit.dy:.3f}")
+        notes.append(f"mean_search_paths={len(search.seen)}")
     if win_rp != RenderParams():
         notes.append(f"render_params=emb:{win_rp.embolden:.2f},gam:{win_rp.gamma:.2f},dx:{win_rp.subpixel_dx:.2f},dy:{win_rp.subpixel_dy:.2f}")
 
     in_cands = [{"text": txt, "phys_cost": float(win_unc + ph), **({"alpha_rmse": math.sqrt(max(0.0, float(win_unc + ph)) / n_pix)} if model == MODEL_EXACT else {})} for ph, txt in v_cands]
+    if proposal is not None:
+        # Verify the fitted spelling independently of top-k truncation and keep
+        # all subsequent sentence rescoring inside the full-observation gate.
+        in_cands = [c for c in in_cands if c["phys_cost"] < search.cutoff and c["text"] != proposal.text]
+        in_cands.append(dict(text=proposal.text, phys_cost=proposal.sse, alpha_rmse=math.sqrt(proposal.sse / n_pix)))
+        phys_only_text = min(in_cands, key=lambda c: c["phys_cost"])["text"]
     best_exact_rmse = min((float(c["alpha_rmse"]) for c in in_cands), default=0.0) if (model == MODEL_EXACT and in_cands) else 0.0
     eff_zh_pg = phys_gate if phys_gate is not None else (max(0.003, 0.35 * best_exact_rmse) if (model == MODEL_EXACT and use_box_mean and in_cands) else None)
-    ranked, honest_text, _ = rescore_with_physical_gate(in_cands, model=model, n_active_blocks=max(1, n_active), lm_weight=lm_weight, rescorer=use_rescorer, lang="zh", phys_gate=eff_zh_pg, notes=notes)
+    posterior_sigma = None
+    if model == MODEL_EXACT and use_box_mean and n_active >= max(8, 4 * win_n):
+        declared = (spec.noise_std + 0.6 * spec.dither_bound) / 255.0
+        posterior_sigma = max(0.020, 2.5 * best_exact_rmse * math.sqrt(win_obs_st[0].size / n_active), declared)
+        notes.append(f"posterior_sigma={posterior_sigma:.5f}")
+    ranked, honest_text, _ = rescore_with_physical_gate(
+        in_cands, model=model, n_active_blocks=max(1, n_active), lm_weight=lm_weight,
+        rescorer=use_rescorer, lang="zh", phys_gate=eff_zh_pg, notes=notes, posterior_sigma=posterior_sigma,
+    )
     best_text = ranked[0]["text"] if ranked else phys_only_text
     best_phys_total = float(ranked[0]["phys_cost"]) if ranked else float(win_unc)
     best_total_cost = float(ranked[0]["total_cost"]) if ranked else best_phys_total
     psf_floor = _excess_psf_floor(win_obs_st, sigma_obs) if model == MODEL_CONTINUOUS_PSF else 0.0
     cjk_ex_nll = (best_phys_total - psf_floor) / max(1, n_active * win_obs_st.shape[0]) if model == MODEL_CONTINUOUS_PSF else None
-    positions, honest_text = _merge_cjk_slot_and_seq_positions(best_text, phys_only_text, ranked, slot_costs, charset, model, sigma_obs, fit_alpha_rmse=math.sqrt(max(0.0, best_phys_total) / n_pix) if model == MODEL_EXACT else 0.0, excess_nll=cjk_ex_nll)
+    positions, honest_text = _merge_cjk_slot_and_seq_positions(best_text, phys_only_text, ranked, slot_costs, charset, model, sigma_obs, fit_alpha_rmse=math.sqrt(max(0.0, best_phys_total) / n_pix) if model == MODEL_EXACT else 0.0, excess_nll=cjk_ex_nll, posterior_sigma=posterior_sigma)
     used_mixed = False
     if allow_mixed:
         m_res = _decode_mixed_candidate(win_obs_st, win_g, win_fp, win_sz, win_nh, win_rp, win_backend, win_sx0, win_br, model=model, pert_r=use_pert_r, sigma_obs=sigma_obs, sigma_pos=sigma_pos, lm_weight=lm_weight, rescorer=use_rescorer, phys_gate=phys_gate, n_active=n_active, box_mean=win_bm)
@@ -1926,10 +2053,12 @@ def solve_cjk_or_mixed_lattice(
                 positions, honest_text = _audit_variable_width_positions(best_text, _positions_from_ranked(ranked, best_text, m_best), win_obs_st, win_g.xs_rel, win_g.ys_rel, sp_m, adv_m, None, by_m, xp_m, mixed_cs, int(win_sx0), int(win_br), model=model, pert_r=use_pert_r, sigma_obs=sigma_obs, sigma_pos=sigma_pos, fit_alpha_rmse=math.sqrt(max(0.0, m_phys) / n_pix) if model == MODEL_EXACT else 0.0, excess_nll=m_ex_nll, additive=use_box_mean)
                 sp_w, adv_w, hg_w, wg_w, by_w, xp_w, charset, used_mixed = sp_m, adv_m, hg_m, wg_m, by_m, xp_m, mixed_cs, True
 
-    det_rmse, _ = _render_full_line_alpha(best_text, win_obs_st[0], sp_w, adv_w, hg_w, wg_w, by_w, xp_w, charset, float(win_sx0), float(win_br), win_g.xs_rel, win_g.ys_rel, additive=use_box_mean)
+    det_rmse, prediction = _render_full_line_alpha(best_text, win_obs_st[0], sp_w, adv_w, hg_w, wg_w, by_w, xp_w, charset, float(win_sx0), float(win_br), win_g.xs_rel, win_g.ys_rel, additive=use_box_mean)
+    if model == MODEL_EXACT:
+        det_rmse = math.sqrt(float(np.mean((win_obs_st - prediction) ** 2)))
     engine = (("unmosaic.mixed_point" if model == MODEL_EXACT else "unmosaic.mixed_perturbed") if used_mixed else ("unmosaic.cjk_point" if model == MODEL_EXACT else "unmosaic.cjk_perturbed"))
     is_ll = model != MODEL_EXACT
-    cands = [CandidateResult(text=str(c["text"]), score=round(-float(c["phys_cost"]) if is_ll else det_rmse * 255.0, 4), engine=engine, is_log_lik=is_ll) for c in ranked[:8]]
+    cands = [CandidateResult(text=str(c["text"]), score=round(-float(c["phys_cost"]) if is_ll else 255.0 * math.sqrt(max(0.0, c["phys_cost"]) / n_pix), 4), engine=engine, is_log_lik=is_ll) for c in ranked[:8]]
     metrics = ResidualMetrics(rmse=round(det_rmse * 255.0, 4), mae=round(det_rmse * 178.5, 4), max_err=round(det_rmse * 255.0, 4), log_likelihood=round(-best_phys_total, 4) if is_ll else None)
     notes.append(f"alpha_rmse={det_rmse:.4f}")
     excess_nll_per_active = ((best_phys_total - _excess_psf_floor(win_obs_st, sigma_obs)) / max(1, n_active * win_obs_st.shape[0])) if model == MODEL_CONTINUOUS_PSF else None
@@ -1943,10 +2072,13 @@ def solve_cjk_or_mixed_lattice(
         "excess_nll_per_active": excess_nll_per_active, "alpha_rmse": float(det_rmse), "n_active": int(n_active),
         "native_grid": win_g, "render_params": win_rp, "backend": win_backend, "model": model,
     }
+    if proposal is not None and not used_mixed:
+        meta.update(mean_fit=proposal.fit, font_candidates=search.alternatives())
     return (
         RegionResult(region_id=1, box=RegionBox(x=0, y=0, w=w, h=h), spec=spec, engine=engine,
                      best_text=best_text, phys_only_text=phys_only_text, honest_text=honest_text,
-                     metrics=metrics, positions=positions, candidates=cands, variants=get_variants(best_text), notes=notes),
+                     metrics=metrics, positions=positions, candidates=cands, variants=get_variants(best_text), notes=notes,
+                     raw_engine_meta={"font_candidates": meta["font_candidates"]} if "font_candidates" in meta else {}),
         meta,
     )
 

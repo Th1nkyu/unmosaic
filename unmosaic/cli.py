@@ -114,7 +114,9 @@ def _build_parser() -> argparse.ArgumentParser:
     pd.add_argument("--format", choices=("text", "json"), default="text")
     pb = sub.add_parser("bench", help="Run the 6-quadrant anti-inverse-crime benchmark suite.")
     pb.add_argument("--quick", action="store_true")
-    pb.add_argument("--perturbations", action="store_true", help="Measure small-font accuracy under contrast, subpixel and block noise changes.")
+    suites = pb.add_mutually_exclusive_group()
+    suites.add_argument("--bilingual", action="store_true", help="Measure English and Chinese decoding with unknown grid phase and pitch.")
+    suites.add_argument("--perturbations", action="store_true", help="Measure small-font accuracy under contrast, subpixel and block noise changes.")
     pb.add_argument("--out", type=Path, default=None)
     sub.add_parser("check", help="Verify local binaries, Python deps, Node, fonts, and Rust core.")
     return p
@@ -145,8 +147,10 @@ def main(argv: list[str] | None = None) -> int:
         print(rep.to_json(), end="") if args.format == "json" else _print_report_text(rep)
         return 0
     if args.command == "bench":
-        from unmosaic.bench import run_benchmark, run_perturbation_benchmark
+        from unmosaic.bench import run_benchmark, run_bilingual_benchmark, run_perturbation_benchmark
         benchmark = run_perturbation_benchmark if args.perturbations else run_benchmark
+        if args.bilingual:
+            benchmark = run_bilingual_benchmark
         benchmark(quick=args.quick, out_path=args.out)
         return 0
     return 1

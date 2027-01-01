@@ -14,7 +14,7 @@ from PIL import Image
 from unmosaic.adapters import run_mosaic_lens, run_unpixel, run_wechat_mosaic
 from unmosaic.cjk_blur import solve_cjk_blur_line
 from unmosaic.kernel import apply_forward, to_luma
-from unmosaic.paths import UNPIXEL_DIR, WECHAT_MOSAIC_DIR, resolve_font
+from unmosaic.paths import FONTS_DIR, UNPIXEL_DIR, WECHAT_MOSAIC_DIR, resolve_font
 from unmosaic.pipeline import solve
 from unmosaic.raster import render_line
 from unmosaic.schema import DegradationSpec
@@ -69,15 +69,63 @@ def run_perturbation_benchmark(quick: bool = False, out_path: Path | None = None
                               edits=_edit_distance(pred, truth), rmse=reg.metrics.rmse,
                               seconds=round(elapsed, 3), notes=reg.notes))
 
+    return _summarize_cases(cases, [c[0] for c in conditions], 728, quick, out_path)
+
+
+def run_bilingual_benchmark(quick: bool = False, out_path: Path | None = None) -> dict[str, Any]:
+    """Decode cropped lines using the measured pitch and phase, with no size hint."""
+    from unmosaic.detect import probe_region_degradation
+    from unmosaic.lattice import solve_cjk_or_mixed_lattice, solve_proportional_lattice
+
+    fonts = {"en": [resolve_font("en", family_hint=f) for f in ("arial", "segoe ui", "segoe ui variable")],
+             "zh": [resolve_font("zh", explicit=FONTS_DIR / f) for f in ("msyh.ttc", "simhei.ttf", "simsun.ttc")]}
+    samples = [("en", "can you hear that", 14, 9, 0), ("zh", "时间过得快", 22, 8, 1),
+               ("en", "a bird in the tree", 14, 9, 1), ("zh", "我们一起回家", 26, 8, 2),
+               ("en", "please close the gate", 15, 7, 2), ("zh", "今天有空", 20, 6, 0)]
+    rng = np.random.default_rng(19217)
+    cases = []
+    for lang, truth, size, b, font_idx in samples[:2] if quick else samples:
+        fp = fonts[lang][font_idx]
+        width, height = b * 40, b * 8
+        clean = render_line(truth, fp, size, width, height, x=17, baseline=32, fg=12)
+        for axis, delta in enumerate((-0.30, 0.35)):
+            clean = (1 - abs(delta)) * clean + abs(delta) * np.roll(clean, int(np.sign(delta)), axis=axis)
+        cells = clean.reshape(8, b, 40, b).mean(axis=(1, 3))
+        cells = np.rint(cells + rng.normal(0, 0.8, cells.shape)).clip(0, 255)
+        left, top = int(rng.integers(1, b)), int(rng.integers(1, b))
+        obs = cells.repeat(b, 0).repeat(b, 1)[top:, left:]
+        start = time.perf_counter()
+        spec = probe_region_degradation(obs)
+        if lang == "en":
+            reg, cal = solve_proportional_lattice([obs], spec, charset="abcdefghijklmnopqrstuvwxyz0123456789 ",
+                                                 font_paths=fonts[lang], lang="en", lm_weight=0.2)
+        else:
+            reg, cal = solve_cjk_or_mixed_lattice([obs], spec, font_paths=fonts[lang], top_n_chars=1000)
+        elapsed = time.perf_counter() - start
+        pred = reg.best_text.strip()
+        grid = [reg.spec.block_x, reg.spec.block_y, reg.spec.offset_x, reg.spec.offset_y]
+        expected = [b, b, b - left, b - top]
+        cases.append(dict(condition=lang, truth=truth, predicted=pred, honest=reg.honest_text,
+                          font=fp.name, size=size, expected_grid=expected, grid=grid, grid_ok=grid == expected,
+                          selected_font=Path(cal["font_path"]).name, selected_size=cal["size"],
+                          edits=_edit_distance(pred, truth), rmse=reg.metrics.rmse, seconds=round(elapsed, 3),
+                          notes=reg.notes, font_candidates=reg.raw_engine_meta.get("font_candidates", [])))
+    return _summarize_cases(cases, ["en", "zh"], 19217, quick, out_path)
+
+
+def _summarize_cases(cases: list[dict[str, Any]], groups: list[str], seed: int,
+                     quick: bool, out_path: Path | None) -> dict[str, Any]:
     summary = {}
-    for name in [c[0] for c in conditions] + ["all"]:
+    for name in groups + ["all"]:
         group = [c for c in cases if name == "all" or c["condition"] == name]
         hits = sum(c["edits"] == 0 for c in group)
         cer = sum(c["edits"] for c in group) / sum(len(c["truth"]) for c in group)
         seconds = sum(c["seconds"] for c in group)
         summary[name] = dict(hits=hits, count=len(group), char_error_rate=round(cer, 5), seconds=round(seconds, 3))
         print(f"{name:<12} {hits}/{len(group)} exact   CER {cer:6.2%}   {seconds:.2f}s")
-    result = dict(seed=728, quick=quick, summary=summary, cases=cases)
+        if "grid_ok" in group[0]:
+            summary[name]["grid_hits"] = sum(c["grid_ok"] for c in group)
+    result = dict(seed=seed, quick=quick, summary=summary, cases=cases)
     if out_path is not None:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -168,6 +216,15 @@ def run_benchmark(quick: bool = False, out_path: Path | None = None) -> dict[str
         q3_pt_img = _save_gray(apply_forward(q3_clean, DegradationSpec(kind="point_sample", block_x=20, block_y=20, sample_dx=0.5, sample_dy=0.5)), tmp / "q3_pt.png")
         q3_ml_res = run_mosaic_lens(q3_pt_img, font=zh_font, size=48, x=16.0, baseline=60.0, advance=50.0, count=4, block=20, row=0, rows=4, offset=(10.0, 10.0), alphabet_name="han")
         q3_ml = _char_acc(q3_ml_res.get("best_text", ""), q3_pt_truth)
+        # Measure our own decoder on the saved point-sampled image. The other
+        # engine has an independent result and receives explicit placement.
+        from unmosaic.lattice import solve_cjk_or_mixed_lattice
+        q3_point, _ = solve_cjk_or_mixed_lattice(
+            [to_luma(np.asarray(Image.open(q3_pt_img).convert("RGB")))],
+            DegradationSpec(kind="point_sample", block_x=20, block_y=20),
+            font_paths=[zh_font], size=48, count=4,
+        )
+        q3_pt = _char_acc(q3_point.best_text, q3_pt_truth)
 
         # Cross-renderer test: DirectWrite clean -> mean mosaic -> JPEG Q=85
         q3_dw_clean = render_line(q3_pt_truth, zh_font, size=36, width=168, height=56, x=12.0, baseline=42.0, advance=36.0, backend="directwrite")
@@ -179,12 +236,12 @@ def run_benchmark(quick: bool = False, out_path: Path | None = None) -> dict[str
             font_path=zh_font, size=36, x=12.0, baseline=42.0, advance=36.0, count=4,
             alphabet_name="custom", extra_chars=extra_zh, lang="zh", lm_weight=0.15,
         )
-        q3_um_avg = (q3_um_green + q3_ml + _char_acc(q3_um_dw.best_text, q3_pt_truth)) / 3.0
+        q3_um_avg = (q3_um_green + q3_pt + _char_acc(q3_um_dw.best_text, q3_pt_truth)) / 3.0
         quadrants["Q3_zh_mosaic"] = {
             "unpixel": {"supported": False, "exact_char_acc": 0.0},
             "mosaic-lens": {"supported": True, "exact_char_acc": round(q3_ml, 4)},
             "wechat-mosaic": {"supported": True, "exact_char_acc": round(q3_wm_green, 4)},
-            "unmosaic": {"supported": True, "exact_char_acc": round(q3_um_avg, 4), "green": round(q3_um_green, 4), "point_sample": round(q3_ml, 4), "dw_jpeg_cross_renderer": round(_char_acc(q3_um_dw.best_text, q3_pt_truth), 4)},
+            "unmosaic": {"supported": True, "exact_char_acc": round(q3_um_avg, 4), "green": round(q3_um_green, 4), "point_sample": round(q3_pt, 4), "point_sample_engine": q3_point.engine, "dw_jpeg_cross_renderer": round(_char_acc(q3_um_dw.best_text, q3_pt_truth), 4)},
         }
 
         # --- Q4: ZH Gaussian Blur (Pillow rendered, clean + JPEG Q=90) ---

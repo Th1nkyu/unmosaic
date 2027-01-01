@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
@@ -42,6 +42,44 @@ def measure_peak_centroids(profile: np.ndarray, rel_thresh: float = 0.12) -> np.
         w = profile[sl].astype(np.float64)
         peaks.append(float(np.sum(sl * w) / max(1e-6, float(np.sum(w)))))
     return np.asarray(peaks, dtype=np.float64)
+
+
+def edge_phase(profile: np.ndarray, pitch: int) -> tuple[int, float]:
+    """Estimate the boundary phase from repeated edges, including partial first cells."""
+    if pitch < 2 or profile.size < pitch + 1:
+        return 0, 0.0
+    excess = np.maximum(profile - np.median(profile), 0.0)
+    # Difference i straddles boundary i+1. Clip an isolated strong border so
+    # that at least two different grid lines must support the same phase.
+    nonzero = excess[excess > 0.05 * excess.max()]
+    if nonzero.size < 2:
+        return 0, 0.0
+    votes = np.minimum(excess, np.median(nonzero) * 2)
+    phase = (np.arange(len(profile)) + 1) % pitch
+    mass = np.bincount(phase, weights=votes, minlength=pitch)
+    k = int(mass.argmax())
+    if np.count_nonzero((phase == k) & (votes > votes.max() * 0.1)) < 2:
+        return 0, 0.0
+    return k, float(mass[k] / max(1e-8, mass.sum()))
+
+
+def resolve_grid_phase(targets: list[np.ndarray], spec: DegradationSpec) -> tuple[DegradationSpec, bool]:
+    """Infer unspecified integer offsets. Preserve measured fractional or explicit offsets."""
+    if spec.kind not in ("mean_srgb", "mean_linear", "point_sample", "stochastic_point"):
+        return spec, False
+    shifts = {}
+    uniform = True
+    for axis, pitch, key in ((1, spec.block_x, "offset_x"), (0, spec.block_y, "offset_y")):
+        if abs(pitch - round(pitch)) > 1e-6 or pitch < 3 or pitch > targets[0].shape[axis]:
+            uniform = False
+            continue
+        profile = np.mean([_axis_profile([frame], axis) for frame in targets], axis=0)
+        offset, support = edge_phase(profile, round(pitch))
+        previous = getattr(spec, key) % pitch
+        if previous == 0 and offset and support >= 0.65:
+            shifts[key] = float(offset)
+        uniform &= support >= 0.98 and offset == shifts.get(key, previous)
+    return (replace(spec, **shifts) if shifts else spec), uniform
 
 
 def _uniform_centers(length: int, b: float, off: float) -> np.ndarray:
@@ -131,13 +169,18 @@ def _sample_active_alpha_at_centers(arrs: list[np.ndarray], spec: DegradationSpe
     sampled = []
     for raw_a in arrs:
         arr = np.asarray(raw_a, dtype=np.float32)
-        out = np.zeros((ys_c.size, xs_c.size, 3) if is_rgb else (ys_c.size, xs_c.size), dtype=np.float32)
-        for ri, cy in enumerate(sample_y):
-            y0, y1 = max(0, cy - half), min(h, cy + half + 1)
-            for ki, cx in enumerate(sample_x):
-                x0, x1 = max(0, cx - half), min(w, cx + half + 1)
-                patch = arr[y0:y1, x0:x1, :3] if is_rgb else arr[y0:y1, x0:x1]
-                out[ri, ki] = np.median(patch, axis=(0, 1)) if is_rgb else float(np.median(patch))
+        if is_rgb:
+            arr = arr[..., :3]
+        delta = np.arange(-half, half + 1)
+        yy = sample_y[:, None] + delta
+        xx = sample_x[:, None] + delta
+        # Median over the true clipped patches, without repeating edge pixels.
+        inside = (yy.min() >= 0 and yy.max() < h and xx.min() >= 0 and xx.max() < w)
+        if not inside:
+            arr = np.pad(arr, [(half, half), (half, half)] + ([(0, 0)] if is_rgb else []), constant_values=np.nan)
+            yy, xx = yy + half, xx + half
+        patches = arr[yy[:, None, :, None], xx[None, :, None, :]]
+        out = (np.median if inside else np.nanmedian)(patches, axis=(2, 3))
         sampled.append(out)
     is_dil = spec.kind in ("mean_srgb", "mean_linear", "jittered_mean", "gaussian_blur")
     if is_rgb:

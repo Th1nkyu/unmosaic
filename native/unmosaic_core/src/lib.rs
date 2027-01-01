@@ -531,14 +531,14 @@ fn flush_open_cols(obs: &ObsView, k_open: usize, carry: &[f32], use_g2: bool, mp
 
 #[allow(clippy::too_many_arguments)]
 fn solve_dp_box_mean(
-    obs: &ObsView, sp: &SpriteView, sp_y_pre: Option<(&[f32], &[f32])>, xr: &[i32], yr: &[i32], adv: &[f32], sx0: i32, br: i32,
+    obs: &ObsView, sp: &SpriteView, sp_y_pre: Option<(&[f32], &[f32], i32)>, xr: &[i32], yr: &[i32], adv: &[f32], sx0: i32, br: i32,
     mp: ModelParams, q: i32, open_right: bool, k_keep: usize, dfa: &DfaSpec, bw_in: i32,
     beam_k: usize, max_len: usize, record_paths: bool, gb: Option<&AtomicU32>, g_slack: f32, sc: &mut Scratch,
 ) -> (f32, Vec<(f32, f32, Vec<i32>, i32)>) {
     if obs.n_cols == 0 || obs.n_rows == 0 || adv.is_empty() { return (INF_COST, Vec::new()); }
     let bw = bw_in.max(1);
     let half_l = bw / 2;
-    let (g_min_l, _) = find_sprite_x_bounds(sp, bw);
+    let g_min_l = sp_y_pre.map_or_else(|| find_sprite_x_bounds(sp, bw).0, |p| p.2);
     let xs_int: Vec<i32> = xr.iter().map(|&v| sx0 + v).collect();
     let ys_int: Vec<i32> = yr.iter().map(|&v| sp.base_y - br + v).collect();
     let (r_u, c_u, nc, wg_u, use_g2) = (obs.n_rows, obs.n_cols, sp.n_c, sp.w_g, mp.model == MODEL_CONTINUOUS_PSF);
@@ -555,7 +555,7 @@ fn solve_dp_box_mean(
     let max_adv = adv.iter().map(|&a| (a as f64).max(1.0)).fold(1.0f64, f64::max);
     let max_b = (max_x as f64 * q as f64).ceil() as usize + (max_adv * q as f64).ceil().max(12.0) as usize + 8;
     let owned_sp;
-    let (sp_y, g2_y): (&[f32], &[f32]) = if let Some(pair) = sp_y_pre { pair } else { owned_sp = build_sp_y(sp, &ys_int, use_g2); (&owned_sp.0, &owned_sp.1) };
+    let (sp_y, g2_y): (&[f32], &[f32]) = if let Some((s, g, _)) = sp_y_pre { (s, g) } else { owned_sp = build_sp_y(sp, &ys_int, use_g2); (&owned_sp.0, &owned_sp.1) };
     let can_prune = dfa.subseq.is_empty() && dfa.n_forb == 0 && dfa.suff.is_empty() && unigram_nonneg(dfa.uni, dfa.lm_weight);
     let gb_eff = if !record_paths && can_prune && !open_right { gb } else { None };
     let raw_cap = if record_paths || !dfa.unconstrained() { (beam_k.max(k_keep) * 2).max(16) } else { beam_k.max(4) };
@@ -742,7 +742,7 @@ fn score_cjk_slot_job(obs: &ObsView, sp: &SpriteView, psf: Option<&PsfTables>, x
 }
 
 #[allow(clippy::too_many_arguments)]
-fn score_cjk_box_mean_job(obs: &ObsView, sp: &SpriteView, xr: &[i32], yr: &[i32], adv: f32, sx0: i32, br: i32, n_chars: usize, mp: ModelParams, pen_n: f32, k_slot: usize, g_min_l: i32, g_max_r: i32) -> (f32, f32) {
+fn score_cjk_box_mean_job(obs: &ObsView, sp: &SpriteView, xr: &[i32], yr: &[i32], adv: f32, sx0: i32, br: i32, n_chars: usize, mp: ModelParams, pen_n: f32, k_slot: usize, g_min_l: i32, g_max_r: i32, max_alpha: &[f32], bound: f32) -> (f32, f32) {
     let c_shift = cell_shift_total(obs, mp);
     if n_chars == 0 { let u = (0..obs.n_cols).map(|k| mp.bg_col_cost(obs, k)).sum::<f32>() + c_shift; return (u, u); }
     let (nc, r_u, adv_f) = (sp.n_c, obs.n_rows, (adv as f64).max(1.0));
@@ -771,10 +771,17 @@ fn score_cjk_box_mean_job(obs: &ObsView, sp: &SpriteView, xr: &[i32], yr: &[i32]
     let use_g2 = mp.model == MODEL_CONTINUOUS_PSF;
     let col_max = if mp.model == MODEL_EXACT {
         let mut cm = vec![0.0f32; sp.w_g * r_u];
-        for ci in 0..nc { for xi in 0..sp.w_g { for r in 0..r_u { let v = sp.alpha(ci, ys_int[r], xi as i32); let d = &mut cm[xi * r_u + r]; if v > *d { *d = v; } } } }
+        for (r, &y) in ys_int.iter().enumerate() {
+            if y >= 0 && (y as usize) < sp.h_g {
+                for xi in 0..sp.w_g { cm[xi * r_u + r] = max_alpha[y as usize * sp.w_g + xi]; }
+            }
+        }
         cm
     } else { Vec::new() };
     let k_eff = k_slot.clamp(1, nc);
+    // Background and unary columns are disjoint. Every remaining SSE is nonnegative.
+    let mut lower = unc + pen_n * n_chars as f32;
+    if lower > bound { return (INF_COST, unc); }
     let mut unary_all = vec![vec![0.0f32; nc]; n_chars];
     let mut tops = Vec::with_capacity(n_chars);
     let (mut lb_buf, mut idx_buf, mut pred_buf, mut g2_buf) = (vec![0.0f32; nc], (0..nc).collect::<Vec<_>>(), vec![0.0f32; r_u], if use_g2 { vec![0.0f32; r_u] } else { Vec::new() });
@@ -792,6 +799,8 @@ fn score_cjk_box_mean_job(obs: &ObsView, sp: &SpriteView, xr: &[i32], yr: &[i32]
             }
         }
         if mp.model == MODEL_EXACT {
+            lower += unary_all[t].iter().copied().fold(INF_COST, f32::min);
+            if lower > bound { return (INF_COST, unc); }
             let add_lb = |lb: &mut [f32], cols: &[(usize, i32, i32)], right: bool| {
                 for &(k, xl, xr_) in cols {
                     let (xs_, xo) = if right { (xr_, xl) } else { (xl, xr_) };
@@ -807,7 +816,10 @@ fn score_cjk_box_mean_job(obs: &ObsView, sp: &SpriteView, xr: &[i32], yr: &[i32]
             if t + 1 < n_chars { add_lb(&mut lb_buf, &pair_cols[t], false); }
         }
         idx_buf.clear(); idx_buf.extend(0..nc);
-        idx_buf.sort_by(|&a, &b| lb_buf[a].partial_cmp(&lb_buf[b]).unwrap_or(std::cmp::Ordering::Equal));
+        // Break equal-cost ties in alphabet order, including at the cutoff.
+        let cmp = |&a: &usize, &b: &usize| lb_buf[a].total_cmp(&lb_buf[b]).then(a.cmp(&b));
+        if k_eff < nc { idx_buf.select_nth_unstable_by(k_eff, cmp); }
+        idx_buf[..k_eff].sort_unstable_by(cmp);
         tops.push(idx_buf[..k_eff].to_vec());
     }
     let mut dp: Vec<f32> = tops[0].iter().map(|&ci| unary_all[0][ci]).collect();
@@ -816,6 +828,7 @@ fn score_cjk_box_mean_job(obs: &ObsView, sp: &SpriteView, xr: &[i32], yr: &[i32]
         for (jr, &cr) in tops[t + 1].iter().enumerate() {
             let (ur, mut best) = (unary_all[t + 1][cr], INF_COST);
             for (jl, &cl) in tops[t].iter().enumerate() {
+                if mp.model == MODEL_EXACT && dp[jl] + ur >= best { continue; }
                 let mut pw = 0.0f32;
                 for &(k, xl, xr_) in &pair_cols[t] {
                     for r in 0..r_u { pred_buf[r] = sp.alpha(cl, ys_int[r], xl) + sp.alpha(cr, ys_int[r], xr_); }
@@ -856,14 +869,14 @@ fn fill_trie_trans(trie: &TrieView, u: usize, lead: u8, cd: usize, n_c: usize, l
 
 #[allow(clippy::too_many_arguments)]
 fn solve_dp_trie_box_mean(
-    obs: &ObsView, sp: &SpriteView, sp_y_pre: Option<(&[f32], &[f32])>, xr: &[i32], yr: &[i32], adv: &[f32], sx0: i32, br: i32,
+    obs: &ObsView, sp: &SpriteView, sp_y_pre: Option<(&[f32], &[f32], i32)>, xr: &[i32], yr: &[i32], adv: &[f32], sx0: i32, br: i32,
     mp: ModelParams, q: i32, open_right: bool, pref: &[i32], suff: &[i32], trie: &TrieView,
     lm_scale: f32, bw_in: i32, beam_k: usize, max_len: usize, record_paths: bool, gb: Option<&AtomicU32>, g_slack: f32, sc: &mut Scratch,
 ) -> (f32, Vec<(f32, f32, Vec<i32>)>) {
     if obs.n_cols == 0 || obs.n_rows == 0 || adv.is_empty() || trie.n_nodes == 0 { return (INF_COST, Vec::new()); }
     let bw = bw_in.max(1);
     let half_l = bw / 2;
-    let (g_min_l, _) = find_sprite_x_bounds(sp, bw);
+    let g_min_l = sp_y_pre.map_or_else(|| find_sprite_x_bounds(sp, bw).0, |p| p.2);
     let xs_int: Vec<i32> = xr.iter().map(|&v| sx0 + v).collect();
     let ys_int: Vec<i32> = yr.iter().map(|&v| sp.base_y - br + v).collect();
     let (r_u, c_u, wg_u, use_g2) = (obs.n_rows, obs.n_cols, sp.w_g, mp.model == MODEL_CONTINUOUS_PSF);
@@ -879,7 +892,7 @@ fn solve_dp_trie_box_mean(
     let q = q.max(1);
     let max_b = (max_x as f64 * q as f64).ceil() as usize + (adv.iter().map(|&a| (a as f64).max(1.0)).fold(1.0f64, f64::max) * q as f64).ceil().max(12.0) as usize + 8;
     let owned_sp;
-    let (sp_y, g2_y): (&[f32], &[f32]) = if let Some(pair) = sp_y_pre { pair } else { owned_sp = build_sp_y(sp, &ys_int, use_g2); (&owned_sp.0, &owned_sp.1) };
+    let (sp_y, g2_y): (&[f32], &[f32]) = if let Some((s, g, _)) = sp_y_pre { (s, g) } else { owned_sp = build_sp_y(sp, &ys_int, use_g2); (&owned_sp.0, &owned_sp.1) };
     let can_prune = suff.is_empty() && lm_scale >= 0.0;
     let gb_eff = if !record_paths && can_prune && !open_right { gb } else { None };
     let (bk, raw_cap) = (beam_k.max(8), (beam_k.max(8) * 3).max(24));
@@ -1230,13 +1243,14 @@ pub extern "C" fn unmosaic_dp_box_mean_batch_score(
         let (mp, max_l, use_g2) = (ModelParams::new(model, pr, so, sp_s), (c as usize * 3).max(32), model == MODEL_CONTINUOUS_PSF);
         let gb = seed_gb(out[0], open_r, cell_shift_total(&obs, mp));
         let gb_opt = if nj >= 4 && open_r == 0 { Some(&gb) } else { None };
+        let g_min_l = if bm_w > 0 { find_sprite_x_bounds(&sp, bm_w).0 } else { 0 };
         let mut br_cache: HashMap<i32, (Vec<f32>, Vec<f32>)> = HashMap::new();
         for &br_v in brs { br_cache.entry(br_v).or_insert_with(|| { let ys: Vec<i32> = yr.iter().map(|&v| sp.base_y - br_v + v).collect(); build_sp_y(&sp, &ys, use_g2) }); }
         par_for_chunks(out, mt, |start, ch| {
             let mut sc = Scratch::default();
             for (li, d) in ch.iter_mut().enumerate() {
                 let ji = start + li;
-                let pair = br_cache.get(&brs[ji]).map(|(a, b)| (a.as_slice(), b.as_slice()));
+                let pair = br_cache.get(&brs[ji]).map(|(a, b)| (a.as_slice(), b.as_slice(), g_min_l));
                 *d = solve_dp_box_mean(&obs, &sp, pair, xr, yr, adv, sxs[ji], brs[ji], mp, q, open_r != 0, 1, &dfa, bm_w, bk.max(4) as usize, max_l, false, gb_opt, 0.0, &mut sc).0;
             }
         });
@@ -1284,12 +1298,24 @@ pub extern "C" fn unmosaic_cjk_box_mean_batch(
         let (obs, xr, yr, sp) = unpack_obs_sp!(obs_p, m, r, c, xr_p, yr_p, sp_p, g2_p, nc, hg, wg, by, xp, model);
         let (sxs, brs, ncs, out_t) = unsafe { (slice::from_raw_parts(sx_p, nj as usize), slice::from_raw_parts(br_p, nj as usize), slice::from_raw_parts(ncs_p, nj as usize), slice::from_raw_parts_mut(out_t_p, nj as usize)) };
         let (mp, (gml, gmr)) = (ModelParams::new(model, pr, so, sp_s), find_sprite_x_bounds(&sp, bm_w.max(1)));
+        // The glyph envelope is independent of the baseline, origin and length.
+        let mut max_alpha = Vec::new();
+        if model == MODEL_EXACT {
+            let stride = sp.h_g * sp.w_g;
+            max_alpha.resize(stride, 0.0f32);
+            for glyph in sp.sprites.chunks_exact(stride) {
+                for (v, &x) in max_alpha.iter_mut().zip(glyph) { *v = v.max(x); }
+            }
+        }
+        let bound = if model == MODEL_EXACT && nj > 1 && out_t[0] < INF_COST * 0.5 {
+            out_t[0] + 1e-5 * (1.0 + out_t[0].abs())
+        } else { f32::INFINITY };
         if nj == 1 {
-            let (tot, unc) = score_cjk_box_mean_job(&obs, &sp, xr, yr, adv, sxs[0], brs[0], ncs[0].max(0) as usize, mp, pen_n, ks.max(1) as usize, gml, gmr);
+            let (tot, unc) = score_cjk_box_mean_job(&obs, &sp, xr, yr, adv, sxs[0], brs[0], ncs[0].max(0) as usize, mp, pen_n, ks.max(1) as usize, gml, gmr, &max_alpha, bound);
             out_t[0] = tot; if !out_unc_p.is_null() { unsafe { *out_unc_p = unc }; } return 0;
         }
         par_for_chunks(out_t, mt, |start, ch| {
-            for (li, d) in ch.iter_mut().enumerate() { let ji = start + li; *d = score_cjk_box_mean_job(&obs, &sp, xr, yr, adv, sxs[ji], brs[ji], ncs[ji].max(0) as usize, mp, pen_n, ks.max(1) as usize, gml, gmr).0; }
+            for (li, d) in ch.iter_mut().enumerate() { let ji = start + li; *d = score_cjk_box_mean_job(&obs, &sp, xr, yr, adv, sxs[ji], brs[ji], ncs[ji].max(0) as usize, mp, pen_n, ks.max(1) as usize, gml, gmr, &max_alpha, bound).0; }
         });
         0
     })).unwrap_or(-99)
@@ -1315,6 +1341,7 @@ pub extern "C" fn unmosaic_dp_trie_batch_score(
         let gb = seed_gb(out[0], open_r, cell_shift_total(&obs, mp));
         let gb_opt = if np >= 4 && open_r == 0 { Some(&gb) } else { None };
         let psf = if bm_w > 0 { None } else { PsfTables::build(&sp, mp) };
+        let g_min_l = if bm_w > 0 { find_sprite_x_bounds(&sp, bm_w).0 } else { 0 };
         let mut br_cache: HashMap<i32, (Vec<f32>, Vec<f32>)> = HashMap::new();
         if bm_w > 0 {
             for &br_v in brs { br_cache.entry(br_v).or_insert_with(|| { let ys: Vec<i32> = yr.iter().map(|&v| sp.base_y - br_v + v).collect(); build_sp_y(&sp, &ys, use_g2) }); }
@@ -1324,7 +1351,7 @@ pub extern "C" fn unmosaic_dp_trie_batch_score(
             for (li, d) in ch.iter_mut().enumerate() {
                 let ji = start + li;
                 *d = if bm_w > 0 {
-                    let pair = br_cache.get(&brs[ji]).map(|(a, b)| (a.as_slice(), b.as_slice()));
+                    let pair = br_cache.get(&brs[ji]).map(|(a, b)| (a.as_slice(), b.as_slice(), g_min_l));
                     solve_dp_trie_box_mean(&obs, &sp, pair, xr, yr, adv, sxs[ji], brs[ji], mp, q, open_r != 0, &[], &[], &trie, lm_sc, bm_w, bku, max_l, false, gb_opt, 0.0, &mut sc).0
                 } else { solve_dp_trie_point(&obs, &sp, psf.as_ref(), xr, yr, adv, sxs[ji], brs[ji], mp, q, open_r != 0, &[], &[], &trie, lm_sc, bku, max_l, false, gb_opt, 0.0, &mut sc).0 };
             }

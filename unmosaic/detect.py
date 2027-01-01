@@ -9,6 +9,7 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
+from unmosaic.grid import edge_phase, measure_peak_centroids
 from unmosaic.kernel import block_boxes, to_luma
 from unmosaic.schema import DegradationSpec, RegionBox
 
@@ -20,28 +21,33 @@ def _estimate_block_axis(profile: np.ndarray, min_b: int = 3, max_b: int = 40) -
     max_b = min(max_b, n // 2)
     g_mean, total = float(np.mean(profile)) + 1e-6, float(np.sum(profile)) + 1e-6
     best_b, best_off, best_sc = 8, 0, 0.0
+    boundaries = np.arange(1, n + 1)
+    full_pitch = None
+    strongest = float(profile.max())
     for b in range(min_b, max_b + 1):
-        for off in range(b):
-            idxs = np.arange(off + b - 1, n, b)
-            if idxs.size < 2:
-                continue
-            sc = (float(np.sum(profile[idxs])) / total) * (float(np.mean(profile[idxs])) / g_mean)
-            if sc > best_sc + 1e-6:
-                best_b, best_off, best_sc = b, off, sc
+        phase = boundaries % b
+        mass = np.bincount(phase, weights=profile, minlength=b)
+        count = np.bincount(phase, minlength=b)
+        scores = np.where(count >= 2, mass ** 2 / (total * g_mean * count), 0.0)
+        off = int(scores.argmax())
+        # A harmonic may align only the two darkest strokes. Prefer the
+        # largest pitch explaining essentially every visible grid boundary.
+        if mass[off] >= 0.98 * total and mass[off] > 1.05 * strongest:
+            full_pitch = b, off, float(scores[off])
+        if scores[off] > best_sc + 1e-6:
+            best_b, best_off, best_sc = b, off, float(scores[off])
+    if full_pitch is not None:
+        best_b, best_off, best_sc = full_pitch
+    offset, support = edge_phase(profile, best_b)
+    if support >= 0.65:
+        best_off = offset
     return float(best_b), float(best_off), float(best_sc)
 
 
 def _refine_float_period(profile: np.ndarray, approx_b: float, approx_off: float) -> tuple[float, float]:
     if profile.size < 8 or approx_b < 3.0 or float(profile.max()) * 0.12 <= 1e-6:
         return approx_b, approx_off
-    above = np.where(profile > float(profile.max()) * 0.12)[0]
-    if above.size < 4:
-        return approx_b, approx_off
-    peaks: list[float] = []
-    for grp in np.split(above, np.where(np.diff(above) > 1)[0] + 1):
-        sl = grp if grp.size <= 3 else np.arange(max(int(grp[0]), int(grp[int(np.argmax(profile[grp]))]) - 1), min(int(grp[-1]) + 1, int(grp[int(np.argmax(profile[grp]))]) + 2), dtype=np.int64)
-        w = profile[sl]
-        peaks.append(float(np.sum(sl * w) / max(1e-6, float(np.sum(w)))))
+    peaks = measure_peak_centroids(profile)
     aligned = [p for p in peaks if min(((p + 1.0) - approx_off) % approx_b, approx_b - ((p + 1.0) - approx_off) % approx_b) <= 0.35 * approx_b]
     if len(aligned) < 4:
         return approx_b, approx_off
@@ -51,7 +57,8 @@ def _refine_float_period(profile: np.ndarray, approx_b: float, approx_off: float
         return approx_b, approx_off
     b_fit, p0_fit = np.polyfit(ks, arr_p, 1)
     if float(np.max(np.abs(arr_p - (b_fit * ks + p0_fit)))) < 0.65 and abs(b_fit - approx_b) < 0.85 and b_fit >= 3.0:
-        return float(b_fit), float((p0_fit + 1.0) % b_fit)
+        phase = (p0_fit + 1.0) % b_fit
+        return float(b_fit), 0.0 if abs(phase - b_fit) < 1e-6 else float(phase)
     return approx_b, approx_off
 
 

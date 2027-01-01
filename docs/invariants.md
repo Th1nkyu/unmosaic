@@ -31,6 +31,14 @@ The word decoder refits lines with at least eight active blocks and initial alph
 
 The robust screening loss caps the contribution of at most one isolated observation. Acceptance requires a reduction of more than 15% in the full sum of squared errors, including the suspected outlier. The solver rechecks candidates using the requested likelihood model. For exact fits, the estimated noise affects posterior probabilities and masking while leaving candidate order and the physical gate unchanged. Regression coverage is in [test_mean_fit.py](../tests/test_mean_fit.py).
 
+### Grid phase and cross-font search
+
+For an integer pitch, the difference at index `i` votes for a boundary at `i + 1` modulo the pitch. At least two separate boundaries must support an inferred offset. Only zero offsets are eligible. A convincing uniform grid skips the more expensive alternating-grid search. Tests cover cropped grids, a single strong border and a fractional pitch in [test_bilingual.py](../tests/test_bilingual.py).
+
+For CJK box means the Rust batch computes the pixelwise maximum of the glyph bank once. Each origin samples this same envelope at its own baseline. A partial lower bound sums the uncovered background cost, fixed length penalty and each processed slot's minimum unary cost. Those columns are disjoint. Omitted pair costs are nonnegative under squared error. Pruning with this bound is restricted to batched exact scoring with an explicit finite cutoff. Partial selection breaks equal scores by the original character index.
+
+English and CJK lines share [MeanSearch](../unmosaic/mean_fit.py). Its duplicate key includes the font, size, hinting, grid identity, origin and glyph sequence. Each proposal has to pass the original all-frame SSE gate before its robust loss and language penalty can participate in the cross-font comparison. The stopping tolerance uses the faint observations at the grid boundary and is capped at 0.85 gray levels. CJK uses this refinement for exact means with at least eight active blocks and initial alpha RMSE between 0.0015 and 0.06. The final CJK slot audit covers the full requested alphabet.
+
 ## Details (Proof Sketches & Counterexamples)
 
 - **`I1` (Admissible `open_col_lb`):** *Counterexample:* earlier `k0_init` / `new_ko` added `+ half_r + 1` on already box-meaned sprites, double-counting the kernel radius (`seq=[0]: 2.3198 vs 1.3734`), and the `under` term in `open_col_lb` could exceed true remaining residual with overlapping dense non-negative sprites. *Fix:* `k0_init = searchsorted(xs_int, g_min_l)`, `new_ko = searchsorted(xs_int, np_int + g_min_l)`, and pure `over^2` lower bound (since adding future non-negative ink can only increase `vc`, never reduce `max(0, vc - obs)^2`).
