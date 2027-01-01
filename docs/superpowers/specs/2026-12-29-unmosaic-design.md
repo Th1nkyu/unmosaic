@@ -42,7 +42,7 @@ Every `RegionResult` exposes three distinct views:
 ## 5. Non-Goals & License Boundary
 - Zero-mutual-information redactions (solid opaque fill, independent pure noise), thick oil-paint overwrites, faces, and generic video.
 - Custom Web GUI or custom unified MCP server in v1 (upstream HTML tools and `bin/unpixel-mcp.exe` remain directly usable).
-- Bundling or redistributing upstream code under `engines/` (gitignored; this repository's own code is MIT-NC).
+- Bundling or redistributing upstream code under `engines/` (gitignored; this repository's own code is MITNC-1.0 / MIT + NO CLAUDE).
 
 ## 6. Default Parameters & Thresholds
 - Workspace: repository root.

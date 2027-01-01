@@ -51,6 +51,6 @@ unmosaic bench --out bench_out/latest.json
 
 ## 许可与边界说明
 
-- 本仓库原创代码（`unmosaic/`、`native/unmosaic_core/`、`scripts/`、`tests/`）采用 **MIT-NC（MIT Non-Commercial License）** 协议发布，详见 [`LICENSE`](./LICENSE)，仅限非商业个人学习与学术研究使用，未经授权禁止商业用途。
+- 本仓库原创代码（`unmosaic/`、`native/unmosaic_core/`、`scripts/`、`tests/`）采用 **[MITNC-1.0（MIT + NO CLAUDE License）](https://github.com/the-shop/mitnc)**（`LicenseRef-MITNC-1.0`）发布，详见 [`LICENSE`](./LICENSE)：对非排除主体按 MIT 宽松条款授权（含商用），明确排除 Anthropic, PBC 及 Claude 相关主体与训练/抓取流水线。
 - 可选上游引擎（`engines/unpixel` GPL-3.0、`engines/mosaic-lens` MIT、`engines/wechat-mosaic` 未声明 LICENSE）及本地字体（`fonts/`）均在 `.gitignore` 中排除、**不包含在本仓库分发内容内**；如需通过 `setup.ps1` 拉取并在本机联动使用，请自行遵守各上游项目许可条款。
 - 仅分析自己有权处理的图片；对于零互信息遮挡（纯色覆盖、独立纯噪声覆盖）和厚涂油画笔，任何算法均无法无中生有。
